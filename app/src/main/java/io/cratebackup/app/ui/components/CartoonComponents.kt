@@ -6,6 +6,9 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.util.LruCache
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -24,7 +27,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,14 +39,21 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,26 +77,52 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.ui.theme.CrateColors
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 
 /**
- * 卡通纸箱风格硬投影卡片。
- *
- * 绘制 2.dp 清晰墨线描边与右下角硬质偏移投影，支持点击时的弹跳按压反馈。
+ * 将卡通浅色语义容器色自动映射到当前四态（卡通浅/深、MD3浅/深）的高对比表面色。
+ */
+@Composable
+private fun resolveAdaptiveSurfaceColor(requestedColor: Color): Color {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    return when (requestedColor) {
+        CrateColors.CreamCard -> scheme.surfaceContainerLow
+        CrateColors.KraftPaperSurface -> scheme.surfaceContainer
+        CrateColors.KraftPaperDeep -> scheme.surfaceContainerHigh
+        CrateColors.KraftPaperLight -> scheme.background
+        CrateColors.StampGreenLight -> semantics.successContainer
+        CrateColors.DangerRedLight -> scheme.errorContainer
+        CrateColors.TapeAmber -> semantics.accentContainer
+        else -> if (requestedColor.alpha < 0.9f && requestedColor != Color.Transparent) {
+            scheme.primaryContainer.copy(alpha = 0.52f)
+        } else {
+            requestedColor
+        }
+    }
+}
+
+/**
+ * 四态自适应卡片组件（卡通浅/深、MD3浅/深全自动高对比）。
  *
  * @param modifier 外部布局修饰符。
- * @param containerColor 卡片内部底色。
- * @param borderColor 描边墨线颜色。
- * @param shadowColor 偏移硬投影颜色。
+ * @param containerColor 语义表面色（内部自动适配当前深浅色与主题风格）。
+ * @param borderColor 卡通模式描边色（默认取当前语义高对比边框色）。
+ * @param shadowColor 卡通模式硬投影色（默认取当前语义投影色）。
  * @param cornerRadius 圆角半径。
  * @param shadowOffset 偏移阴影距离。
  * @param borderWidth 描边线宽。
- * @param onClick 可选点击回调；非空时启用按压弹跳效果。
+ * @param onClick 可选点击回调。
  * @param contentPadding 内容内边距。
  * @param content 卡片内部组合内容。
  */
@@ -95,8 +130,8 @@ import java.util.Locale
 fun CartoonCard(
     modifier: Modifier = Modifier,
     containerColor: Color = CrateColors.CreamCard,
-    borderColor: Color = CrateColors.InkOutline,
-    shadowColor: Color = CrateColors.InkOutline,
+    borderColor: Color = Color.Unspecified,
+    shadowColor: Color = Color.Unspecified,
     cornerRadius: Dp = 18.dp,
     shadowOffset: Dp = 3.dp,
     borderWidth: Dp = 2.dp,
@@ -104,6 +139,58 @@ fun CartoonCard(
     contentPadding: PaddingValues = PaddingValues(14.dp),
     content: @Composable BoxScope.() -> Unit
 ) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val semantics = LocalCrateSemanticColors.current
+    val resolvedBg by animateColorAsState(
+        targetValue = resolveAdaptiveSurfaceColor(containerColor),
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "cardBg"
+    )
+
+    if (isMd3) {
+        val md3Shape = RoundedCornerShape(20.dp)
+        if (onClick != null) {
+            Card(
+                onClick = onClick,
+                modifier = modifier.animateContentSize(
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                ),
+                shape = md3Shape,
+                colors = CardDefaults.cardColors(
+                    containerColor = resolvedBg,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            ) {
+                Box(modifier = Modifier.padding(contentPadding), content = content)
+            }
+        } else {
+            Card(
+                modifier = modifier,
+                shape = md3Shape,
+                colors = CardDefaults.cardColors(
+                    containerColor = resolvedBg,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+            ) {
+                Box(modifier = Modifier.padding(contentPadding), content = content)
+            }
+        }
+        return
+    }
+
+    val effectiveBorder = if (borderColor == Color.Unspecified || borderColor == CrateColors.InkOutline) {
+        semantics.borderColor
+    } else {
+        borderColor
+    }
+    val effectiveShadow = if (shadowColor == Color.Unspecified || shadowColor == CrateColors.InkOutline) {
+        semantics.shadowColor
+    } else {
+        shadowColor
+    }
+
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val animatedOffset by animateDpAsState(
@@ -115,12 +202,15 @@ fun CartoonCard(
 
     Box(
         modifier = modifier
+            .animateContentSize(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+            )
             .padding(end = shadowOffset, bottom = shadowOffset)
             .drawBehind {
                 val offsetPx = shadowOffset.toPx()
                 val radiusPx = cornerRadius.toPx()
                 drawRoundRect(
-                    color = shadowColor,
+                    color = effectiveShadow,
                     topLeft = Offset(offsetPx, offsetPx),
                     size = size,
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
@@ -128,8 +218,8 @@ fun CartoonCard(
             }
             .offset(x = animatedOffset, y = animatedOffset)
             .clip(shape)
-            .background(containerColor, shape)
-            .border(BorderStroke(borderWidth, borderColor), shape)
+            .background(resolvedBg, shape)
+            .border(BorderStroke(borderWidth, effectiveBorder), shape)
             .then(
                 if (onClick != null) {
                     Modifier.clickable(
@@ -141,22 +231,23 @@ fun CartoonCard(
                     Modifier
                 }
             )
-            .padding(contentPadding),
-        content = content
-    )
+            .padding(contentPadding)
+    ) {
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+            content()
+        }
+    }
 }
 
 /**
- * 卡通触感按压按钮。
- *
- * 按下时按钮实体向右下角压低并贴合墨色硬投影，提供极具手工感的按压反馈。
+ * 四态自适应主操作按钮（卡通按压硬投影 / MD3 标准按钮）。
  *
  * @param text 按钮主文案。
  * @param onClick 点击事件回调。
  * @param modifier 外部修饰符。
  * @param enabled 是否可点击。
- * @param containerColor 按钮背景色。
- * @param contentColor 按钮图标与文字色。
+ * @param containerColor 语义背景色。
+ * @param contentColor 卡通浅色文字色（深色与 MD3 下自动保持高对比）。
  * @param leadingIcon 可选前置图标。
  * @param shadowOffset 硬投影偏移量。
  */
@@ -167,10 +258,70 @@ fun CartoonButton(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     containerColor: Color = CrateColors.TapeAmber,
-    contentColor: Color = CrateColors.InkOutline,
+    contentColor: Color = Color.Unspecified,
     leadingIcon: ImageVector? = null,
     shadowOffset: Dp = 3.dp
 ) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+
+    val isTonal = containerColor == CrateColors.KraftPaperSurface ||
+        containerColor == CrateColors.KraftPaperLight ||
+        containerColor == CrateColors.KraftPaperDeep
+    val isDanger = containerColor == CrateColors.DangerRed
+
+    if (isMd3) {
+        val shape = RoundedCornerShape(16.dp)
+        if (isTonal) {
+            FilledTonalButton(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = modifier,
+                shape = shape,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                if (leadingIcon != null) {
+                    Icon(imageVector = leadingIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+        } else {
+            Button(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = modifier,
+                shape = shape,
+                colors = if (isDanger) {
+                    ButtonDefaults.buttonColors(
+                        containerColor = scheme.error,
+                        contentColor = scheme.onError
+                    )
+                } else {
+                    ButtonDefaults.buttonColors(
+                        containerColor = scheme.primary,
+                        contentColor = scheme.onPrimary
+                    )
+                },
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                if (leadingIcon != null) {
+                    Icon(imageVector = leadingIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+        }
+        return
+    }
+
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressShift by animateDpAsState(
@@ -179,14 +330,30 @@ fun CartoonButton(
         label = "cartoonButtonShift"
     )
     val pressScale by animateFloatAsState(
-        targetValue = if (isPressed && enabled) 0.985f else 1f,
+        targetValue = if (isPressed && enabled) 0.97f else 1f,
         animationSpec = spring(dampingRatio = 0.7f, stiffness = 900f),
         label = "cartoonButtonScale"
     )
     val cornerRadius = 16.dp
     val shape = RoundedCornerShape(cornerRadius)
-    val effectiveBg = if (enabled) containerColor else CrateColors.KraftPaperDeep
-    val effectiveContent = if (enabled) contentColor else CrateColors.InkMuted
+    val resolvedBg = when {
+        !enabled -> scheme.surfaceContainerHigh
+        isDanger -> scheme.error
+        isTonal -> scheme.surfaceContainer
+        containerColor == CrateColors.TapeAmber -> semantics.accentContainer
+        containerColor == CrateColors.AcrylicMint -> CrateColors.AcrylicMint
+        else -> resolveAdaptiveSurfaceColor(containerColor)
+    }
+    val resolvedContent = when {
+        !enabled -> semantics.mutedText
+        isDanger -> scheme.onError
+        isTonal -> scheme.onSurface
+        containerColor == CrateColors.TapeAmber -> semantics.onAccentContainer
+        containerColor == CrateColors.AcrylicMint -> CrateColors.InkOutline
+        contentColor != Color.Unspecified -> contentColor
+        else -> scheme.onSurface
+    }
+    val borderStrokeColor = if (enabled) semantics.borderColor else semantics.mutedText
 
     Box(
         modifier = modifier
@@ -199,7 +366,7 @@ fun CartoonButton(
                 val offsetPx = shadowOffset.toPx()
                 val radiusPx = cornerRadius.toPx()
                 drawRoundRect(
-                    color = if (enabled) CrateColors.InkOutline else CrateColors.InkMuted,
+                    color = if (enabled) semantics.shadowColor else semantics.mutedText,
                     topLeft = Offset(offsetPx, offsetPx),
                     size = size,
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
@@ -207,8 +374,8 @@ fun CartoonButton(
             }
             .offset(x = pressShift, y = pressShift)
             .clip(shape)
-            .background(effectiveBg, shape)
-            .border(2.dp, if (enabled) CrateColors.InkOutline else CrateColors.InkMuted, shape)
+            .background(resolvedBg, shape)
+            .border(2.dp, borderStrokeColor, shape)
             .clickable(
                 enabled = enabled,
                 interactionSource = interactionSource,
@@ -226,7 +393,7 @@ fun CartoonButton(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = effectiveContent,
+                    tint = resolvedContent,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
@@ -234,7 +401,7 @@ fun CartoonButton(
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelLarge.copy(
-                    color = effectiveContent,
+                    color = resolvedContent,
                     fontWeight = FontWeight.ExtraBold
                 )
             )
@@ -243,11 +410,11 @@ fun CartoonButton(
 }
 
 /**
- * 卡通描边小标签芯片。
+ * 四态自适应标签芯片（自动保证浅色与深色模式高对比度文字与描边）。
  *
  * @param text 标签文本。
- * @param containerColor 背景色。
- * @param contentColor 文字与图标颜色。
+ * @param containerColor 语义背景色。
+ * @param contentColor 可选前景文字色（默认依据语义背景自动选择高对比前景色）。
  * @param modifier 外部修饰符。
  * @param icon 可选前置图标。
  * @param onClick 可选点击回调。
@@ -256,24 +423,42 @@ fun CartoonButton(
 fun CartoonChip(
     text: String,
     containerColor: Color = CrateColors.KraftPaperSurface,
-    contentColor: Color = CrateColors.InkOutline,
+    contentColor: Color = Color.Unspecified,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
     onClick: (() -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val shape = RoundedCornerShape(if (isMd3) 12.dp else 10.dp)
+
+    val (bg, fg) = when (containerColor) {
+        CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
+        CrateColors.StampGreenLight, CrateColors.AcrylicMint -> semantics.successContainer to semantics.onSuccessContainer
+        CrateColors.DangerRedLight -> scheme.errorContainer to scheme.onErrorContainer
+        CrateColors.KraftPaperSurface, CrateColors.KraftPaperDeep -> scheme.surfaceContainerHigh to scheme.onSurface
+        else -> {
+            val resolvedBg = resolveAdaptiveSurfaceColor(containerColor)
+            val resolvedFg = if (contentColor != Color.Unspecified && contentColor != CrateColors.InkOutline && contentColor != CrateColors.InkSecondary) {
+                contentColor
+            } else {
+                scheme.onSurface
+            }
+            resolvedBg to resolvedFg
+        }
+    }
+
     Surface(
         modifier = modifier
             .clip(shape)
-            .then(
-                if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier
-            ),
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         shape = shape,
-        color = containerColor,
-        border = BorderStroke(1.5.dp, CrateColors.InkOutline)
+        color = bg,
+        border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -281,15 +466,15 @@ fun CartoonChip(
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = contentColor,
+                    tint = fg,
                     modifier = Modifier.size(13.dp)
                 )
             }
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelMedium.copy(
-                    color = contentColor,
-                    fontWeight = FontWeight.Bold
+                    color = fg,
+                    fontWeight = if (isMd3) FontWeight.SemiBold else FontWeight.Bold
                 )
             )
         }
@@ -297,79 +482,74 @@ fun CartoonChip(
 }
 
 /**
- * 应用图标内存 LRU 缓存，避免列表滚动时重复从 PackageManager 解码导致掉帧。
+ * 面向千级应用列表的受限并发图标解码器与 180 项 LRU 内存缓存。
+ *
+ * 通过 `Semaphore(permits = 4)` 限制并发 `PackageManager.getApplicationIcon` 解码数，
+ * 并严格下采样至 `96×96 px`，防止快速滑动 1,000 个应用时出现线程风暴或显存抖动。
  */
 private object AppIconMemoryCache {
-    /** 最多缓存 120 个应用图标位图。 */
-    private val cache = LruCache<String, ImageBitmap>(120)
+    /** 目标图标统一像素边长（96×96 px，兼顾 3x 屏幕清晰度与低显存占用）。 */
+    private const val TARGET_ICON_PX = 96
+
+    /** 最多缓存 180 个已解码应用图标位图。 */
+    private val cache = LruCache<String, ImageBitmap>(180)
+
+    /** 并发图标解码信号量（最多 4 个后台解码协程同时运行）。 */
+    private val decodeSemaphore = Semaphore(permits = 4)
 
     /**
      * 读取缓存中的应用图标。
-     *
-     * @param packageName 应用包名。
-     * @return 命中的位图，未命中返回 null。
      */
     fun get(packageName: String): ImageBitmap? = synchronized(cache) {
         cache.get(packageName)
     }
 
     /**
-     * 写入应用图标到缓存。
+     * 在受限并发下异步加载、严格下采样至 `96×96 px` 并写入 LRU 缓存。
      *
-     * @param packageName 应用包名。
-     * @param bitmap 已解码的位图。
+     * @param context Android 上下文。
+     * @param packageName 目标应用包名。
+     * @return 成功返回 [ImageBitmap]，失败返回 null。
      */
-    fun put(packageName: String, bitmap: ImageBitmap) {
-        synchronized(cache) {
-            cache.put(packageName, bitmap)
-        }
-    }
-}
-
-/**
- * 将 Android [Drawable] 安全转换为指定尺寸的 [ImageBitmap]。
- *
- * @param drawable 源图标 Drawable。
- * @param sizePx 目标正方形像素边长。
- * @return 转换后的 [ImageBitmap]。
- */
-private fun drawableToImageBitmap(drawable: Drawable, sizePx: Int = 96): ImageBitmap {
-    if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
-        val src = drawable.bitmap
-        if (src.width <= sizePx * 2 && src.height <= sizePx * 2) {
-            return src.asImageBitmap()
-        }
-    }
-    val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap)
-    drawable.setBounds(0, 0, sizePx, sizePx)
-    drawable.draw(canvas)
-    return bitmap.asImageBitmap()
-}
-
-/**
- * 在 IO 线程安全加载应用图标并写入 LRU 缓存。
- *
- * @param context Android 上下文。
- * @param packageName 应用包名。
- * @return 成功返回 [ImageBitmap]，包不存在或加载异常返回 null。
- */
-private suspend fun loadAppIconBitmap(context: Context, packageName: String): ImageBitmap? {
-    AppIconMemoryCache.get(packageName)?.let { return it }
-    return withContext(Dispatchers.IO) {
-        runCatching {
-            val drawable = context.packageManager.getApplicationIcon(packageName)
-            drawableToImageBitmap(drawable).also { bitmap ->
-                AppIconMemoryCache.put(packageName, bitmap)
+    suspend fun loadOrDecode(context: Context, packageName: String): ImageBitmap? {
+        get(packageName)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            decodeSemaphore.withPermit {
+                get(packageName)?.let { return@withPermit it }
+                runCatching {
+                    val drawable = context.packageManager.getApplicationIcon(packageName)
+                    drawableToDownscaledImageBitmap(drawable, TARGET_ICON_PX).also { bitmap ->
+                        synchronized(cache) {
+                            cache.put(packageName, bitmap)
+                        }
+                    }
+                }.getOrNull()
             }
-        }.getOrNull()
+        }
+    }
+
+    /**
+     * 将任意尺寸 [Drawable] 严格缩放为 `sizePx × sizePx` 的 [ImageBitmap]。
+     */
+    private fun drawableToDownscaledImageBitmap(drawable: Drawable, sizePx: Int): ImageBitmap {
+        if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
+            val src = drawable.bitmap
+            if (src.width == sizePx && src.height == sizePx) {
+                return src.asImageBitmap()
+            }
+            val scaled = Bitmap.createScaledBitmap(src, sizePx, sizePx, true)
+            return scaled.asImageBitmap()
+        }
+        val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, sizePx, sizePx)
+        drawable.draw(canvas)
+        return bitmap.asImageBitmap()
     }
 }
 
 /**
- * 异步加载并带缓存的应用图标组件。
- *
- * 加载中或包名不可解析时展示卡通风格 Android 占位图标，避免主线程阻塞。
+ * 异步加载并带 180 项 LRU 缓存与 4 路并发限流的应用图标组件。
  *
  * @param packageName 目标应用包名。
  * @param contentDescription 无障碍描述文本。
@@ -386,13 +566,15 @@ fun AppIconImage(
     fallbackColor: Color = CrateColors.CardboardLight
 ) {
     val context = LocalContext.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val semantics = LocalCrateSemanticColors.current
     var iconBitmap by remember(packageName) {
         mutableStateOf(AppIconMemoryCache.get(packageName))
     }
 
     LaunchedEffect(packageName) {
         if (iconBitmap == null) {
-            iconBitmap = loadAppIconBitmap(context, packageName)
+            iconBitmap = AppIconMemoryCache.loadOrDecode(context, packageName)
         }
     }
 
@@ -401,8 +583,16 @@ fun AppIconImage(
         modifier = modifier
             .size(size)
             .clip(shape)
-            .background(if (iconBitmap == null) fallbackColor else Color.Transparent)
-            .border(1.5.dp, CrateColors.InkOutline, shape),
+            .background(
+                if (iconBitmap == null) {
+                    if (isMd3) MaterialTheme.colorScheme.surfaceContainerHigh else fallbackColor.copy(alpha = 0.55f)
+                } else {
+                    Color.Transparent
+                }
+            )
+            .then(
+                if (isMd3) Modifier else Modifier.border(1.5.dp, semantics.borderColor, shape)
+            ),
         contentAlignment = Alignment.Center
     ) {
         val loaded = iconBitmap
@@ -418,7 +608,7 @@ fun AppIconImage(
             Icon(
                 imageVector = Icons.Rounded.Android,
                 contentDescription = contentDescription,
-                tint = CrateColors.InkOutline,
+                tint = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.size(size * 0.58f)
             )
         }
@@ -426,10 +616,7 @@ fun AppIconImage(
 }
 
 /**
- * ChaCha20-Poly1305 加密口令输入弹窗。
- *
- * 用于打包备份未配置默认口令或恢复/校验加密归档时向用户安全收集口令；
- * 绝不将口令写入日志。
+ * 密码保护口令输入弹窗（适配四态浅/深色主题）。
  *
  * @param title 弹窗标题。
  * @param subtitle 说明文案。
@@ -450,26 +637,28 @@ fun PassphraseDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = CrateColors.CreamCard,
-        shape = RoundedCornerShape(22.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(24.dp),
         icon = {
             Icon(
                 imageVector = Icons.Rounded.Lock,
                 contentDescription = null,
-                tint = CrateColors.CardboardDark
+                tint = MaterialTheme.colorScheme.primary
             )
         },
         title = {
             Text(
                 text = title,
-                style = MaterialTheme.typography.titleLarge
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = passphrase,
@@ -497,9 +686,9 @@ fun PassphraseDialog(
                     },
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CrateColors.InkOutline,
-                        unfocusedBorderColor = CrateColors.CardboardDark,
-                        cursorColor = CrateColors.InkOutline
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                        cursorColor = MaterialTheme.colorScheme.primary
                     )
                 )
             }
@@ -523,46 +712,44 @@ fun PassphraseDialog(
 }
 
 /**
- * 将字节数格式化为易读的存储容量字符串（B / KB / MB / GB）。
+ * 将字节数格式化为易读的存储容量字符串（支持 B / KB / MB / GB / TB，绝不发生 Int 溢出）。
  *
- * @param bytes 字节数。
- * @return 格式化后的容量字符串。
+ * @param bytes 64 位字节数。
+ * @return 格式化后的容量文本（GB/TB 保留两位小数）。
  */
 fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     val kb = 1024.0
     val mb = kb * 1024.0
     val gb = mb * 1024.0
+    val tb = gb * 1024.0
+    val value = bytes.toDouble()
     return when {
-        bytes >= gb -> String.format(Locale.US, "%.2f GB", bytes / gb)
-        bytes >= mb -> String.format(Locale.US, "%.1f MB", bytes / mb)
-        bytes >= kb -> String.format(Locale.US, "%.0f KB", bytes / kb)
+        value >= tb -> String.format(Locale.US, "%.2f TB", value / tb)
+        value >= gb -> String.format(Locale.US, "%.2f GB", value / gb)
+        value >= mb -> String.format(Locale.US, "%.1f MB", value / mb)
+        value >= kb -> String.format(Locale.US, "%.0f KB", value / kb)
         else -> "$bytes B"
     }
 }
 
 /**
  * 将吞吐速率（字节/秒）格式化为带单位的速率字符串。
- *
- * @param bytesPerSec 每秒处理字节数。
- * @return 格式化后的速率文本。
  */
 fun formatSpeed(bytesPerSec: Long): String {
     if (bytesPerSec <= 0L) return "0 MB/s"
     val mb = 1024.0 * 1024.0
     val kb = 1024.0
+    val value = bytesPerSec.toDouble()
     return when {
-        bytesPerSec >= mb -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / mb)
-        bytesPerSec >= kb -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / kb)
+        value >= mb -> String.format(Locale.US, "%.1f MB/s", value / mb)
+        value >= kb -> String.format(Locale.US, "%.0f KB/s", value / kb)
         else -> "$bytesPerSec B/s"
     }
 }
 
 /**
  * 将毫秒级时间戳格式化为易读的本地日期时间字符串。
- *
- * @param epochMs UTC 毫秒时间戳。
- * @return `yyyy-MM-dd HH:mm` 格式字符串。
  */
 fun formatTimestamp(epochMs: Long): String {
     if (epochMs <= 0L) return "--"

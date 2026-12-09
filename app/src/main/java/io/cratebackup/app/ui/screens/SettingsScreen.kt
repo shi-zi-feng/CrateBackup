@@ -21,8 +21,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Icon
@@ -31,7 +33,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -40,7 +41,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.ui.components.CartoonButton
@@ -57,9 +58,10 @@ import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
- * 工坊设置界面。
+ * 工坊设置界面（完整适配卡通纸箱工坊与 Material Design 3 浅/深色主题）。
  *
  * 提供以下完整配置项：
+ * - 界面主题风格实时切换（`卡通纸箱工坊` / `Material Design 3`）。
  * - 随时切换 Root 全量模式 / 无 Root 轻享模式 + 实时重新检测 Root 按钮。
  * - zstd 压缩等级切换（极速 / 均衡 / 高压缩）。
  * - ChaCha20-Poly1305 归档加密开关与默认口令掩码输入。
@@ -68,22 +70,28 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
  * - 底部展示 CrateBackup 版本与 Rust 原生引擎版本号。
  *
  * @param uiState 全局 UI 状态快照。
+ * @param onUpdateThemeStyle 切换界面主题风格回调。
  * @param onCheckRoot 重新检测 Root 权限回调。
  * @param onUpdateBackupMode 切换备份模式回调。
  * @param onUpdateCompressionLevel 切换压缩等级回调。
  * @param onUpdateEncryption 更新加密开关与默认口令回调。
+ * @param onUpdateIncrementalEnabled 切换 Rust BLAKE3 增量备份开关回调。
  * @param onUpdateIncludeSystemApps 切换是否显示系统应用回调。
  * @param onUpdateBackupDirectory 更新备份目录与 SAF Tree URI 回调。
+ * @param onOpenTransferHub 打开局域网互传 / FTP / 性能压测实验室回调。
  */
 @Composable
 fun SettingsScreen(
     uiState: CrateBackupUiState,
+    onUpdateThemeStyle: (AppThemeStyle) -> Unit,
     onCheckRoot: () -> Unit,
     onUpdateBackupMode: (BackupMode) -> Unit,
     onUpdateCompressionLevel: (CompressionLevel) -> Unit,
     onUpdateEncryption: (enabled: Boolean, passphrase: String) -> Unit,
+    onUpdateIncrementalEnabled: (Boolean) -> Unit,
     onUpdateIncludeSystemApps: (Boolean) -> Unit,
-    onUpdateBackupDirectory: (dirPath: String, treeUri: String?) -> Unit
+    onUpdateBackupDirectory: (dirPath: String, treeUri: String?) -> Unit,
+    onOpenTransferHub: () -> Unit
 ) {
     val context = LocalContext.current
     val settings = uiState.settings
@@ -110,15 +118,69 @@ fun SettingsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CrateColors.KraftPaperLight)
+            .background(MaterialTheme.colorScheme.background)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
             text = "工坊设置",
-            style = MaterialTheme.typography.headlineMedium
+            style = MaterialTheme.typography.headlineMedium,
+            color = MaterialTheme.colorScheme.onBackground
         )
+
+        // 0. 界面主题风格设置（实时热切换 卡通纸箱工坊 / Material Design 3）。
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Palette,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "界面主题风格",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AppThemeStyle.entries.forEach { style ->
+                        val selected = settings.themeStyle == style
+                        CartoonButton(
+                            text = style.label,
+                            containerColor = if (selected) {
+                                CrateColors.TapeAmber
+                            } else {
+                                CrateColors.KraftPaperSurface
+                            },
+                            modifier = Modifier.weight(1f),
+                            onClick = { onUpdateThemeStyle(style) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = if (settings.themeStyle == AppThemeStyle.MATERIAL_YOU) {
+                        "当前为 Material Design 3：Android 12+ 自动启用莫奈动态取色并跟随系统深浅色。"
+                    } else {
+                        "当前为卡通纸箱工坊：温暖牛皮纸底色与手绘墨线卡片风格。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
 
         // 1. 备份模式设置（随时切换 Root / 无Root + 重新检测）。
         CartoonCard(
@@ -181,16 +243,17 @@ fun SettingsScreen(
 
                 Text(
                     text = if (settings.mode == BackupMode.ROOT) {
-                        "当前为 Root 全量模式：将打包 APK + /data/data 私有数据 + OBB。"
+                        "当前为完整模式：备份应用本体、应用数据与登录状态及分身空间。"
                     } else {
-                        "当前为无 Root 轻享模式：将打包主 APK + Split APK + 可读外部文件。"
+                        "当前为轻享模式：备份应用安装包与可读外部文件。"
                     },
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
 
-        // 2. zstd 压缩等级选择。
+        // 2. 压缩模式选择（极速 / 均衡 / 省空间）。
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -198,7 +261,7 @@ fun SettingsScreen(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "zstd 压缩等级",
+                    text = "压缩模式",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
                 )
                 Row(
@@ -207,8 +270,13 @@ fun SettingsScreen(
                 ) {
                     CompressionLevel.entries.forEach { level ->
                         val selected = settings.compressionLevel == level
+                        val friendlyLabel = when (level) {
+                            CompressionLevel.FAST -> "极速"
+                            CompressionLevel.BALANCED -> "均衡"
+                            CompressionLevel.ULTRA -> "省空间"
+                        }
                         CartoonButton(
-                            text = "${level.label} (L${level.zstdLevel})",
+                            text = friendlyLabel,
                             containerColor = if (selected) {
                                 CrateColors.TapeAmber
                             } else {
@@ -222,7 +290,7 @@ fun SettingsScreen(
             }
         }
 
-        // 3. ChaCha20-Poly1305 归档加密设置。
+        // 3. 密码保护设置。
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -236,21 +304,23 @@ fun SettingsScreen(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = CrateColors.InkOutline
+                            tint = MaterialTheme.colorScheme.onSurface
                         )
                         Column {
                             Text(
-                                text = "ChaCha20-Poly1305 加密",
+                                text = "密码保护",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
                             )
                             Text(
-                                text = "使用随机盐值与 AEAD 保护备份归档隐私",
-                                style = MaterialTheme.typography.bodyMedium
+                                text = "为备份文件设置加密密码，防止隐私泄露",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -258,11 +328,7 @@ fun SettingsScreen(
                         checked = settings.encryptionEnabled,
                         onCheckedChange = { enabled ->
                             onUpdateEncryption(enabled, passphraseDraft)
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = CrateColors.StampGreen
-                        )
+                        }
                     )
                 }
 
@@ -293,8 +359,8 @@ fun SettingsScreen(
                         },
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = CrateColors.InkOutline,
-                            unfocusedBorderColor = CrateColors.CardboardDark
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
                         )
                     )
                     CartoonButton(
@@ -323,15 +389,82 @@ fun SettingsScreen(
                         "默认应用外部专属归档目录"
                     },
                     style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 CartoonButton(
-                    text = "通过系统目录选择器更改 (SAF)",
+                    text = "选择自定义目录",
                     leadingIcon = Icons.Rounded.FolderOpen,
                     containerColor = CrateColors.KraftPaperSurface,
                     onClick = { dirPicker.launch(null) }
                 )
+            }
+        }
+
+        // 4.5. 智能增量备份开关与局域网/FTP 传输入口。
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "智能增量备份",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                    )
+                    Text(
+                        text = "仅打包新增或变动文件并跳过未改动数据，还原时自动合并",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = settings.incrementalEnabled,
+                    onCheckedChange = onUpdateIncrementalEnabled
+                )
+            }
+        }
+
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            onClick = onOpenTransferHub,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "局域网与 FTP 传输",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                        )
+                        Text(
+                            text = "局域网自动发现互传 · FTP 远程备份",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                CartoonChip(text = "进入", containerColor = CrateColors.TapeAmber)
             }
         }
 
@@ -352,22 +485,19 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
                     )
                     Text(
-                        text = "开启后打包工坊轮播将包含系统预装应用",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "开启后应用选择列表将包含系统预装应用",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Switch(
                     checked = settings.includeSystemApps,
-                    onCheckedChange = onUpdateIncludeSystemApps,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = CrateColors.StampGreen
-                    )
+                    onCheckedChange = onUpdateIncludeSystemApps
                 )
             }
         }
 
-        // 6. 底部引擎与版本信息页脚。
+        // 6. 底部简洁版本信息页脚。
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.KraftPaperSurface,
@@ -375,12 +505,13 @@ fun SettingsScreen(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "CrateBackup · 高级备份 v1.0.0",
+                    text = "CrateBackup v1.0",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = "Rust 引擎：${uiState.rustEngineVersion.ifBlank { "cratebackup-core (loading...)" }}",
-                    style = MaterialTheme.typography.labelMedium
+                    text = "高级备份 · 安全、极速、温暖的本地备份工坊",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

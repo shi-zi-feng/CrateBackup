@@ -3,23 +3,29 @@ package io.cratebackup.app
 import io.cratebackup.app.data.AppIconPaletteExtractor
 import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.BackupPipelineRepository
+import io.cratebackup.app.data.BatchedRootStageResult
 import io.cratebackup.app.data.ExternalStageResult
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.ShellCommandResult
 import io.cratebackup.app.data.StagePacingConfig
+import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppCategory
 import io.cratebackup.app.domain.AppItem
+import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
+import io.cratebackup.app.nativebridge.IncrementalBackupResult
 import io.cratebackup.app.nativebridge.NativeCreateBackupResult
 import io.cratebackup.app.nativebridge.NativeRestoreBackupResult
 import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
+import io.cratebackup.app.viewmodel.CrateBackupUiState
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
 import java.io.File
 import kotlinx.coroutines.test.runTest
@@ -108,10 +114,7 @@ class BackupPipelineAndPaletteTest {
         assertEquals(
             listOf(
                 BackupStage.SCANNING,
-                BackupStage.SLICING,
-                BackupStage.PACKING_BOX,
-                BackupStage.SEALING,
-                BackupStage.DISPATCHING
+                BackupStage.SLICING
             ),
             observedStages
         )
@@ -160,6 +163,7 @@ class BackupPipelineAndPaletteTest {
             hasPrivateData = true
         )
 
+        var packingHookTriggered = false
         val backupOutcome = repo.backupSingleApp(
             app = systemCloneApp,
             index = 1,
@@ -173,12 +177,15 @@ class BackupPipelineAndPaletteTest {
             cancelFlagFile = cancelFlag,
             completedPackages = emptySet(),
             failedPackages = emptyMap(),
+            onPackingComplete = { packingHookTriggered = true },
             onStateUpdate = {}
         )
 
         val record = backupOutcome.record
         assertNotNull(record)
-        assertTrue(fakeRoot.forceStoppedUsers.contains(999 to "com.miui.notes"))
+        assertTrue(packingHookTriggered)
+        assertTrue(backupOutcome.sourceBytesProcessed > 0L)
+        assertTrue(fakeRoot.batchedStagedUsers.contains(999 to "com.miui.notes"))
         assertTrue(fakeEngine.lastArchiveEntries.contains("data_ce"))
         assertTrue(fakeEngine.lastArchiveEntries.contains("data_de"))
         assertTrue(fakeEngine.lastArchiveEntries.contains("meta"))
@@ -346,6 +353,323 @@ class BackupPipelineAndPaletteTest {
     }
 
     /**
+     * 验证批量结束终态 [CrateBackupViewModel.buildBatchTerminalState] 保留累计字节总量、64/64 分片与压缩对比摘要，
+     * 并验证解耦后默认 [StagePacingConfig] 为零人工睡眠阻塞。
+     */
+    @Test
+    fun completedBatchTerminalState_preservesBytesAndDefaultPacingIsZeroSleep() {
+        val terminal = CrateBackupViewModel.buildBatchTerminalState(
+            totalApps = 2,
+            completedPackages = setOf("0:app.a", "0:app.b"),
+            failedPackages = emptyMap(),
+            cancelled = false,
+            batchProcessedBytes = 29_300_000L,
+            batchTotalBytes = 29_300_000L,
+            batchCompressedBytes = 18_800_000L,
+            avgSpeedBytesPerSec = 5_800_000L
+        )
+
+        assertEquals(BackupStage.COMPLETED, terminal.stage)
+        assertFalse(terminal.isRunning)
+        assertEquals(64, terminal.chunkIndex)
+        assertEquals(1f, terminal.progressFraction)
+        assertEquals(29_300_000L, terminal.bytesProcessed)
+        assertEquals(29_300_000L, terminal.totalBytes)
+        assertEquals(5_800_000L, terminal.speedBytesPerSec)
+        assertTrue(terminal.statusMessage.contains("全部 2 个应用已封箱归档"))
+        assertTrue(terminal.statusMessage.contains("→"))
+
+        val defaultPacing = StagePacingConfig()
+        assertEquals(0L, defaultPacing.scanningHoldMs)
+        assertEquals(0L, defaultPacing.packingBoxHoldMs)
+        assertEquals(0L, defaultPacing.sealingHoldMs)
+        assertEquals(0L, defaultPacing.dispatchingHoldMs)
+    }
+
+    /**
+     * 验证 [CrateBackupViewModel.groupArchivesIntoSessions] 按 `sessionId` 聚合批次并兼容旧归档按天分桶，
+     * 且验证 [AppIconPaletteExtractor.normalizePixelGrid] 输出 16 格全不透明 ARGB 像素色阵。
+     */
+    @Test
+    fun backupSessionGroupingAndIconPixelGridNormalization_workCorrectly() {
+        val batchA1 = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_a_1",
+            packageName = "pkg.a",
+            appName = "应用A",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = "/tmp/a.cbak",
+            archiveSizeBytes = 1000L,
+            blake3Hash = "h1",
+            encrypted = true,
+            createdAtEpochMs = 1_765_300_000_000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            sessionId = "batch_latest",
+            sessionLabel = "2026-12-09 17:15 备份"
+        )
+        val batchA2 = batchA1.copy(
+            id = "u0_b_2",
+            packageName = "pkg.b",
+            appName = "应用B",
+            archiveSizeBytes = 2000L,
+            encrypted = false,
+            createdAtEpochMs = 1_765_300_010_000L
+        )
+        val legacy = batchA1.copy(
+            id = "u0_c_3",
+            packageName = "pkg.c",
+            appName = "旧版应用",
+            backupMode = BackupMode.NON_ROOT,
+            archiveSizeBytes = 500L,
+            encrypted = false,
+            createdAtEpochMs = 1_700_000_000_000L,
+            sessionId = "",
+            sessionLabel = ""
+        )
+
+        val sessions = CrateBackupViewModel.groupArchivesIntoSessions(listOf(legacy, batchA1, batchA2))
+        assertEquals(2, sessions.size)
+        assertEquals("batch_latest", sessions[0].sessionId)
+        assertEquals("2026-12-09 17:15 备份", sessions[0].label)
+        assertEquals(2, sessions[0].archives.size)
+        assertEquals(3000L, sessions[0].totalSizeBytes)
+        assertEquals(1, sessions[0].encryptedCount)
+        assertEquals(BackupMode.ROOT, sessions[0].backupMode)
+        assertTrue(sessions[1].sessionId.startsWith("legacy_"))
+        assertEquals(1, sessions[1].archives.size)
+
+        // 验证 4×4 图标像素网格归一化：透明角提升为不透明 0xFF 暖牛皮纸兜底，实色保持不变
+        val rawPixels = IntArray(16) { idx ->
+            if (idx == 0) 0x00000000 else 0xFF33AAFF.toInt()
+        }
+        val normalized = AppIconPaletteExtractor.normalizePixelGrid(rawPixels, gridSize = 4)
+        assertEquals(16, normalized.size)
+        assertTrue(normalized.all { ((it ushr 24) and 0xFF) == 0xFF })
+        assertEquals(0xFF33AAFF.toInt(), normalized[1])
+    }
+
+    /**
+     * 验证 [AppBackupScope] 细粒度备份内容控制：
+     * 1. 仅数据模式（`includeApk = false, includeData = true`）不打包 `apks/`，设置 `includesApk = false`，
+     *    且 Root 还原时跳过 `pm install` 直接恢复私有数据与权限；
+     * 2. 仅本体模式（`includeApk = true, includeData = false`）仅打包 `apks/`，不触发 Root 数据暂存。
+     */
+    @Test
+    fun appBackupScope_dataOnlyAndApkOnly_behaveCleanly() = runTest {
+        val fakeApk = tempFolder.newFile("scope_demo.apk").apply { writeBytes(ByteArray(256)) }
+        val outputDir = tempFolder.newFolder("out_scope")
+        val workCache = tempFolder.newFolder("work_scope")
+        val catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_scope.json"))
+        val cancelFlag = File(tempFolder.root, "cancel_scope.flag")
+
+        val fakeRoot = FakeRootShellHelper(failApkInstall = false)
+        val fakeEngine = FakeBackupNativeEngine()
+        val repo = BackupPipelineRepository(
+            workCacheDir = workCache,
+            nativeEngine = fakeEngine,
+            rootShellHelper = fakeRoot,
+            catalogStore = catalogStore
+        )
+
+        val app = AppItem(
+            packageName = "com.demo.scope",
+            appName = "范围测试",
+            versionName = "2.0",
+            versionCode = 20L,
+            apkPaths = listOf(fakeApk.absolutePath),
+            estimatedSizeBytes = 1024L,
+            isSystemApp = false,
+            accentColors = AppIconPaletteExtractor.DEFAULT_ACRYLIC_PALETTE,
+            apkSizeBytes = 256L,
+            dataSizeBytes = 768L
+        )
+        val rootSettings = BackupSettings(
+            oobeCompleted = true,
+            mode = BackupMode.ROOT,
+            backupDirPath = outputDir.absolutePath
+        )
+
+        // 1. 仅数据备份
+        val dataOnlyOutcome = repo.backupSingleApp(
+            app = app,
+            index = 1,
+            totalApps = 1,
+            settings = rootSettings,
+            effectivePassphrase = null,
+            cancelFlagFile = cancelFlag,
+            completedPackages = emptySet(),
+            failedPackages = emptyMap(),
+            scope = AppBackupScope(includeApk = false, includeData = true),
+            onStateUpdate = {}
+        )
+        val dataRecord = dataOnlyOutcome.record
+        assertNotNull(dataRecord)
+        assertFalse(dataRecord!!.includesApk)
+        assertTrue(dataRecord.includesPrivateData)
+        assertFalse(fakeEngine.lastArchiveEntries.any { it.startsWith("apks/") })
+        assertTrue(fakeEngine.lastArchiveEntries.contains("data_ce"))
+
+        // 仅数据归档在 Root 还原时应跳过 APK 安装，直接恢复 CE/DE 私有数据
+        val restoreRes = repo.restoreArchive(
+            archive = dataRecord,
+            activeMode = BackupMode.ROOT,
+            passphrase = null,
+            onProgress = { _, _ -> }
+        )
+        assertTrue(restoreRes.success)
+        assertEquals(0, fakeRoot.apkInstallCalls)
+        assertTrue(fakeRoot.restoredCeDeUsers.contains(0 to "com.demo.scope"))
+
+        // 2. 仅本体备份
+        val stagedCountBefore = fakeRoot.batchedStagedUsers.size
+        val apkOnlyOutcome = repo.backupSingleApp(
+            app = app,
+            index = 1,
+            totalApps = 1,
+            settings = rootSettings,
+            effectivePassphrase = null,
+            cancelFlagFile = cancelFlag,
+            completedPackages = emptySet(),
+            failedPackages = emptyMap(),
+            scope = AppBackupScope(includeApk = true, includeData = false),
+            onStateUpdate = {}
+        )
+        val apkRecord = apkOnlyOutcome.record
+        assertNotNull(apkRecord)
+        assertTrue(apkRecord!!.includesApk)
+        assertFalse(apkRecord.includesPrivateData)
+        assertTrue(fakeEngine.lastArchiveEntries.contains("apks/base.apk"))
+        assertEquals(stagedCountBefore, fakeRoot.batchedStagedUsers.size)
+    }
+
+    /**
+     * 验证 [BackupPipelineRepository.resolveIncrementalChain] 能够准确构造 `[base, inc1, inc2]` 有序增量还原链，
+     * 并在遇到异常环引用时安全终止不死循环。
+     */
+    @Test
+    fun resolveIncrementalChain_ordersBaseToTargetAndGuardsCycles() {
+        val base = io.cratebackup.app.domain.ArchiveRecord(
+            id = "base",
+            packageName = "pkg.inc",
+            appName = "增量测试",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = "/tmp/base.cbak",
+            archiveSizeBytes = 1000L,
+            blake3Hash = "h0",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            isIncremental = false,
+            parentArchiveId = null
+        )
+        val inc1 = base.copy(
+            id = "inc1",
+            archivePath = "/tmp/inc1.cbak",
+            isIncremental = true,
+            parentArchiveId = "base"
+        )
+        val inc2 = base.copy(
+            id = "inc2",
+            archivePath = "/tmp/inc2.cbak",
+            isIncremental = true,
+            parentArchiveId = "inc1"
+        )
+
+        val chain = BackupPipelineRepository.resolveIncrementalChain(inc2, listOf(inc2, base, inc1))
+        assertEquals(listOf("base", "inc1", "inc2"), chain.map { it.id })
+
+        // 构造环路并确认不会死循环
+        val cyclicA = base.copy(id = "cycA", isIncremental = true, parentArchiveId = "cycB")
+        val cyclicB = base.copy(id = "cycB", isIncremental = true, parentArchiveId = "cycA")
+        val cyclicChain = BackupPipelineRepository.resolveIncrementalChain(cyclicA, listOf(cyclicA, cyclicB))
+        assertEquals(2, cyclicChain.size)
+    }
+
+    /**
+     * 验证 [AppSortField] / [SortDirection] 默认排序状态与两轮连续增量备份的 `indexPath` + `parentArchiveId` 链接行为。
+     */
+    @Test
+    fun sortEnumsAndTwoRunIncrementalBackup_chainIndexAndParentCorrectly() = runTest {
+        assertEquals("按大小", AppSortField.SIZE.label)
+        assertEquals("按名称", AppSortField.NAME.label)
+        assertEquals("降序", SortDirection.DESC.label)
+        assertEquals("升序", SortDirection.ASC.label)
+        val defaultState = CrateBackupUiState()
+        assertEquals(AppSortField.SIZE, defaultState.sortField)
+        assertEquals(SortDirection.DESC, defaultState.sortDirection)
+
+        val fakeApk = tempFolder.newFile("inc_app.apk").apply { writeBytes(ByteArray(128)) }
+        val outputDir = tempFolder.newFolder("out_inc_two")
+        val workCache = tempFolder.newFolder("work_inc_two")
+        val catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_inc_two.json"))
+        val cancelFlag = File(tempFolder.root, "cancel_inc_two.flag")
+
+        val fakeEngine = FakeBackupNativeEngine()
+        val repo = BackupPipelineRepository(
+            workCacheDir = workCache,
+            nativeEngine = fakeEngine,
+            rootShellHelper = RootShellHelper(),
+            catalogStore = catalogStore
+        )
+        val app = AppItem(
+            packageName = "com.inc.two",
+            appName = "两轮增量",
+            versionName = "1.0",
+            versionCode = 10L,
+            apkPaths = listOf(fakeApk.absolutePath),
+            estimatedSizeBytes = 128L,
+            isSystemApp = false,
+            accentColors = AppIconPaletteExtractor.DEFAULT_ACRYLIC_PALETTE,
+            apkSizeBytes = 128L,
+            dataSizeBytes = 0L
+        )
+        val settings = BackupSettings(
+            oobeCompleted = true,
+            mode = BackupMode.NON_ROOT,
+            backupDirPath = outputDir.absolutePath,
+            incrementalEnabled = true
+        )
+
+        // 第一轮：无基线索引 -> 生成全量基线并落盘 indexPath
+        val run1 = repo.backupSingleApp(
+            app = app,
+            index = 1,
+            totalApps = 1,
+            settings = settings,
+            effectivePassphrase = null,
+            cancelFlagFile = cancelFlag,
+            completedPackages = emptySet(),
+            failedPackages = emptyMap(),
+            onStateUpdate = {}
+        )
+        val rec1 = run1.record
+        assertNotNull(rec1)
+        assertFalse(rec1!!.isIncremental)
+        assertNotNull(rec1.indexPath)
+        assertTrue(File(rec1.indexPath!!).exists())
+
+        // 第二轮：自动命中第一轮的 indexPath -> 生成增量包并链接 parentArchiveId
+        val run2 = repo.backupSingleApp(
+            app = app,
+            index = 1,
+            totalApps = 1,
+            settings = settings,
+            effectivePassphrase = null,
+            cancelFlagFile = cancelFlag,
+            completedPackages = emptySet(),
+            failedPackages = emptyMap(),
+            onStateUpdate = {}
+        )
+        val rec2 = run2.record
+        assertNotNull(rec2)
+        assertTrue(rec2!!.isIncremental)
+        assertEquals(rec1.id, rec2.parentArchiveId)
+        assertEquals(12, rec2.skippedFilesCount)
+        assertNotNull(rec2.indexPath)
+    }
+
+    /**
      * 验证像素调色板提取器能从多色图标像素中抽取出 3~4 个具区分度的高亮色，并对纯灰图安全回落。
      */
     @Test
@@ -415,6 +739,44 @@ class BackupPipelineAndPaletteTest {
             )
         }
 
+        override fun createIncrementalBackup(
+            manifestJson: String,
+            sourcePaths: List<String>,
+            archiveEntries: List<String>,
+            baseIndexPath: String?,
+            outputPath: String,
+            indexOutputPath: String,
+            compressionLevel: Int,
+            passphrase: String?,
+            cancelFlagPath: String,
+            callback: BackupProgressCallback
+        ): IncrementalBackupResult {
+            val outFile = File(outputPath).apply {
+                parentFile?.mkdirs()
+                writeText("FAKE_INC:$manifestJson", Charsets.UTF_8)
+            }
+            File(indexOutputPath).apply {
+                parentFile?.mkdirs()
+                writeText("""{"schema_version":1,"entries":[]}""", Charsets.UTF_8)
+            }
+            val isInc = !baseIndexPath.isNullOrBlank() && File(baseIndexPath).exists()
+            callback.onProgress(64, 64, 128L, 128L, 4096L)
+            return IncrementalBackupResult(
+                ok = true,
+                archivePath = outFile.absolutePath,
+                archiveSize = outFile.length(),
+                blake3 = if (isInc) "blake3_inc_2" else "blake3_base_1",
+                encrypted = !passphrase.isNullOrEmpty(),
+                filesCount = if (isInc) 1 else 13,
+                skippedFiles = if (isInc) 12 else 0,
+                totalScannedFiles = 13,
+                savedBytes = if (isInc) 1024L else 0L,
+                elapsedMs = 10L,
+                avgSpeedBytesPerSec = 4096L,
+                isIncremental = isInc
+            )
+        }
+
         /**
          * 模拟校验归档文件并返回有效状态。
          */
@@ -480,9 +842,9 @@ class BackupPipelineAndPaletteTest {
     ) : RootShellHelper() {
 
         /**
-         * 记录已执行 `forceStopPackage` 的 `(userId, packageName)` 列表。
+         * 记录已执行单次批处理暂存 `stageAllBackupDataBatched` 的 `(userId, packageName)` 列表。
          */
-        val forceStoppedUsers = mutableListOf<Pair<Int, String>>()
+        val batchedStagedUsers = mutableListOf<Pair<Int, String>>()
 
         /**
          * 记录已执行 `restorePrivateDataCeAndDe` 的 `(userId, packageName)` 列表。
@@ -494,48 +856,33 @@ class BackupPipelineAndPaletteTest {
          */
         val regrantedPermissions = mutableListOf<String>()
 
-        override suspend fun forceStopPackage(userId: Int, packageName: String): ShellCommandResult {
-            forceStoppedUsers.add(userId to packageName)
-            return ShellCommandResult(0, "", "")
-        }
-
-        override suspend fun stagePrivateDataCe(
-            userId: Int,
-            packageName: String,
-            stagingDestDir: File,
-            callerUid: Int
-        ): Boolean {
-            stagingDestDir.mkdirs()
-            File(stagingDestDir, "shared_prefs.xml").writeText("<map/>", Charsets.UTF_8)
-            return true
-        }
-
-        override suspend fun stagePrivateDataDe(
-            userId: Int,
-            packageName: String,
-            stagingDestDir: File,
-            callerUid: Int
-        ): Boolean {
-            stagingDestDir.mkdirs()
-            File(stagingDestDir, "de_state.bin").writeBytes(ByteArray(8))
-            return true
-        }
-
-        override suspend fun stageExternalMediaDirs(
+        override suspend fun stageAllBackupDataBatched(
             userId: Int,
             packageName: String,
             stagingRootDir: File,
             callerUid: Int
-        ): ExternalStageResult = ExternalStageResult()
+        ): BatchedRootStageResult {
+            batchedStagedUsers.add(userId to packageName)
+            val ceDir = File(stagingRootDir, "data_ce").apply { mkdirs() }
+            File(ceDir, "shared_prefs.xml").writeText("<map/>", Charsets.UTF_8)
+            val deDir = File(stagingRootDir, "data_de").apply { mkdirs() }
+            File(deDir, "de_state.bin").writeBytes(ByteArray(8))
+            return BatchedRootStageResult(
+                hasCe = true,
+                hasDe = true,
+                external = ExternalStageResult(),
+                grantedPermissions = listOf("android.permission.POST_NOTIFICATIONS"),
+                plaintextSsaid = "feedface12345678"
+            )
+        }
 
-        override suspend fun queryGrantedRuntimePermissions(
-            userId: Int,
-            packageName: String
-        ): List<String> = listOf("android.permission.POST_NOTIFICATIONS")
-
-        override suspend fun readPlaintextSsaidOrNull(userId: Int, packageName: String): String = "feedface12345678"
+        /**
+         * 记录 `installApksAsRoot` 被调用的次数，便于断言仅数据归档还原时跳过 APK 安装。
+         */
+        var apkInstallCalls: Int = 0
 
         override suspend fun installApksAsRoot(userId: Int, apkFiles: List<File>): ShellCommandResult {
+            apkInstallCalls++
             return if (failApkInstall) {
                 ShellCommandResult(1, "", "INSTALL_FAILED_VERSION_DOWNGRADE")
             } else {

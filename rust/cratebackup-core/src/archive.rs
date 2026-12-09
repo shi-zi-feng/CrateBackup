@@ -14,10 +14,18 @@ use crate::error::{CoreError, CoreResult};
 use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
 /// tar 内部清单文件的固定归档路径。
-const MANIFEST_ENTRY_PATH: &str = "manifest.json";
+pub(crate) const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 
-/// 流式复制缓冲区大小（64 KiB），兼顾吞吐与取消响应及时性。
-const COPY_BUF_SIZE: usize = 64 * 1024;
+/// 流式复制缓冲区大小（256 KiB），减少系统调用与 JNI 回调边界开销，同时保持及时取消响应。
+pub(crate) const COPY_BUF_SIZE: usize = 256 * 1024;
+
+/// 预压缩文件占比阈值（百分比）：达到 80% 时自动降低 zstd 压缩等级避免无谓重压。
+const PRECOMPRESSED_RATIO_THRESHOLD_PERCENT: u128 = 80;
+
+/// 视为已压缩格式的常见文件扩展名（小写匹配）。
+const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
+    "apk", "obb", "zip", "png", "webp", "mp4", "jpg", "jpeg", "so",
+];
 
 /// 备份创建接口返回结构体（与 JNI JSON 契约一一对应）。
 #[derive(Debug, Serialize)]
@@ -198,19 +206,19 @@ impl RestoreBackupResult {
 }
 
 /// 待打包的单个归档条目描述。
-struct PlannedEntry {
+pub(crate) struct PlannedEntry {
     /// 本地磁盘源路径（文件或空目录）。
-    source_path: PathBuf,
+    pub(crate) source_path: PathBuf,
     /// tar 归档内部的标准化相对路径（使用 `/` 分隔）。
-    archive_path: String,
+    pub(crate) archive_path: String,
     /// 是否为空目录条目。
-    is_dir: bool,
+    pub(crate) is_dir: bool,
     /// 文件字节大小（目录为 0）。
-    size: u64,
+    pub(crate) size: u64,
 }
 
 /// 边写入边计算 BLAKE3 哈希与写入总字节数的流式包装器。
-struct HashingWriter<W: Write> {
+pub(crate) struct HashingWriter<W: Write> {
     /// 底层输出流。
     inner: W,
     /// 增量 BLAKE3 哈希计算器。
@@ -221,7 +229,7 @@ struct HashingWriter<W: Write> {
 
 impl<W: Write> HashingWriter<W> {
     /// 创建带 BLAKE3 实时哈希能力的写入器。
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             hasher: blake3::Hasher::new(),
@@ -230,7 +238,7 @@ impl<W: Write> HashingWriter<W> {
     }
 
     /// 完成写入并返回底层写入器、十六进制 BLAKE3 摘要及总字节数。
-    fn into_inner_and_hash(mut self) -> io::Result<(W, String, u64)> {
+    pub(crate) fn into_inner_and_hash(mut self) -> io::Result<(W, String, u64)> {
         self.inner.flush()?;
         let hash_hex = self.hasher.finalize().to_hex().to_string();
         Ok((self.inner, hash_hex, self.bytes_written))
@@ -289,11 +297,11 @@ impl<R: Read> Read for HashingReader<R> {
 }
 
 /// 结合进度追踪与取消检测的流式读取包装器（用于恢复阶段实时上报读取进度）。
-struct TrackingReader<'a, 'b, R: Read> {
+pub(crate) struct TrackingReader<'a, 'b, R: Read> {
     /// 底层归档文件读取流。
-    inner: R,
+    pub(crate) inner: R,
     /// 进度与取消追踪器。
-    tracker: &'a mut ProgressTracker<'b>,
+    pub(crate) tracker: &'a mut ProgressTracker<'b>,
 }
 
 impl<'a, 'b, R: Read> Read for TrackingReader<'a, 'b, R> {
@@ -313,7 +321,7 @@ impl<'a, 'b, R: Read> Read for TrackingReader<'a, 'b, R> {
 }
 
 /// 根据加密选项分发底层写入流（明文直通或 ChaCha20-Poly1305 分帧加密）。
-enum PayloadWriter<W: Write> {
+pub(crate) enum PayloadWriter<W: Write> {
     /// 明文模式：直接写入 zstd 压缩流。
     Plain(W),
     /// 加密模式：经由 ChaCha20-Poly1305 分帧加密器写入底层流。
@@ -322,7 +330,7 @@ enum PayloadWriter<W: Write> {
 
 impl<W: Write> PayloadWriter<W> {
     /// 结束载荷流（加密模式会写出终结认证帧）并交还底层写入器。
-    fn finish(self) -> io::Result<W> {
+    pub(crate) fn finish(self) -> io::Result<W> {
         match self {
             PayloadWriter::Plain(mut w) => {
                 w.flush()?;
@@ -352,7 +360,7 @@ impl<W: Write> Write for PayloadWriter<W> {
 }
 
 /// 根据归档头标志分发底层读取流（明文直通或 ChaCha20-Poly1305 分帧解密）。
-enum PayloadReader<R: Read> {
+pub(crate) enum PayloadReader<R: Read> {
     /// 明文模式：直接读取 zstd 压缩流。
     Plain(R),
     /// 加密模式：经由 ChaCha20-Poly1305 分帧解密器读取。
@@ -428,7 +436,7 @@ pub fn create_backup(
     let mut tracker = ProgressTracker::new(total_bytes, cancel_checker, callback);
     let active_passphrase = passphrase.filter(|p| !p.is_empty());
     let encrypted = active_passphrase.is_some();
-    let zstd_level = compression_level.clamp(1, 19);
+    let zstd_level = select_effective_zstd_level(compression_level, &planned);
 
     let write_res = write_backup_to_temp(
         &tmp_path,
@@ -505,8 +513,13 @@ fn write_backup_to_temp(
         PayloadWriter::Plain(hashing_writer)
     };
 
-    let zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
+    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
+    // 启用多线程 zstd 压缩（2..=4 线程），若运行环境不支持则静默降级为单线程
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4) as u32)
+        .unwrap_or(2);
+    let _ = zstd_encoder.multithread(worker_threads);
 
     let mut tar_builder = tar::Builder::new(zstd_encoder);
 
@@ -555,8 +568,8 @@ fn write_backup_to_temp(
     Ok((blake3_hex, archive_size))
 }
 
-/// 将单个本地文件以流式方式追加至 tar 归档，并在每个 64 KiB 块读取时上报进度与检查取消。
-fn append_file_with_progress<W: Write>(
+/// 将单个本地文件以流式方式追加至 tar 归档，并在每个 256 KiB 块读取时上报进度与检查取消。
+pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
     archive_path: &str,
@@ -820,7 +833,7 @@ pub fn restore_backup(
 }
 
 /// 根据归档头与可选口令构造明文或解密载荷读取流。
-fn build_payload_reader<R: Read>(
+pub(crate) fn build_payload_reader<R: Read>(
     reader: R,
     header: &ArchiveHeader,
     passphrase: Option<&str>,
@@ -848,7 +861,7 @@ fn build_payload_reader<R: Read>(
 }
 
 /// 将解码/解密过程中的 `std::io::Error` 映射为语义精确的 `CoreError`。
-fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
+pub(crate) fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
     if err.kind() == io::ErrorKind::Interrupted && err.to_string() == "cancelled" {
         return CoreError::Cancelled;
     }
@@ -865,7 +878,7 @@ fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
 }
 
 /// 展开所有输入源路径（支持单文件与递归目录），生成确定性排序的打包计划。
-fn plan_backup_entries(
+pub(crate) fn plan_backup_entries(
     source_paths: &[String],
     archive_entries: &[String],
     cancel_checker: &CancelChecker,
@@ -990,7 +1003,7 @@ fn normalize_archive_entry(raw: &str) -> CoreResult<String> {
 }
 
 /// 校验并清理归档相对路径，严禁 `..`、绝对根路径或磁盘前缀（防范 Zip-Slip）。
-fn sanitize_relative_path(raw: &str) -> CoreResult<PathBuf> {
+pub(crate) fn sanitize_relative_path(raw: &str) -> CoreResult<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let mut out = PathBuf::new();
     for comp in Path::new(&normalized).components() {
@@ -1006,7 +1019,7 @@ fn sanitize_relative_path(raw: &str) -> CoreResult<PathBuf> {
 }
 
 /// 将临时文件原子替换至目标路径（兼容 Windows 已存在目标文件的覆盖语义）。
-fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> CoreResult<()> {
+pub(crate) fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> CoreResult<()> {
     #[cfg(windows)]
     {
         if dst_path.exists() {
@@ -1015,4 +1028,63 @@ fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> CoreResult<()> {
     }
     fs::rename(tmp_path, dst_path)?;
     Ok(())
+}
+
+/// 根据输入条目中已压缩格式（如 `.apk`/`.obb`/`.zip`/`.so` 等）的字节占比动态选择 zstd 压缩等级。
+///
+/// - 首先将 `requested_level` 钳制在 `1..=19` 合法范围内。
+/// - 若已压缩文件占比达到 80% 及以上且请求等级高于 2：
+///   - 当 `requested_level <= 3` 时降为等级 `1`；
+///   - 其余情况封顶为等级 `2`，避免在已压缩 ZIP/APK 数据上浪费多核 CPU 时间。
+/// - 当可压缩数据（如 SQLite、XML、JSON）占比超过 20% 时，完整保留调用方请求的压缩等级。
+pub(crate) fn select_effective_zstd_level(requested_level: i32, planned: &[PlannedEntry]) -> i32 {
+    let clamped = requested_level.clamp(1, 19);
+    let mut total_file_bytes: u128 = 0;
+    let mut precompressed_bytes: u128 = 0;
+
+    for entry in planned {
+        if entry.is_dir {
+            continue;
+        }
+        let sz = entry.size as u128;
+        total_file_bytes = total_file_bytes.saturating_add(sz);
+        if is_precompressed_path(&entry.archive_path) {
+            precompressed_bytes = precompressed_bytes.saturating_add(sz);
+        }
+    }
+
+    if total_file_bytes > 0
+        && precompressed_bytes.saturating_mul(100)
+            >= total_file_bytes.saturating_mul(PRECOMPRESSED_RATIO_THRESHOLD_PERCENT)
+    {
+        if clamped <= 3 {
+            return 1;
+        }
+        if clamped > 2 {
+            return 2;
+        }
+    }
+    clamped
+}
+
+/// 判断归档条目路径的扩展名是否属于常见已压缩格式（大小写不敏感）。
+fn is_precompressed_path(path: &str) -> bool {
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    PRECOMPRESSED_EXTENSIONS.contains(&lower.as_str())
+}
+
+#[cfg(test)]
+impl PlannedEntry {
+    /// 供单元测试构造模拟打包条目的辅助构造器。
+    pub(crate) fn mock_file(archive_path: &str, size: u64) -> Self {
+        Self {
+            source_path: PathBuf::from(archive_path),
+            archive_path: archive_path.to_string(),
+            is_dir: false,
+            size,
+        }
+    }
 }

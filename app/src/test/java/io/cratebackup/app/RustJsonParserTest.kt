@@ -115,4 +115,82 @@ class RustJsonParserTest {
         assertEquals(150L, result.elapsedMs)
         assertNull(result.error)
     }
+
+    /**
+     * 验证增量打包、增量链还原、FTP 测试/传输、局域网发现/接收以及 4 套件性能压测 JSON 解析。
+     */
+    @Test
+    fun parseIncrementalFtpLanAndBenchmarkResponses_parseAllFields() {
+        val incRaw = """
+            {
+              "ok": true,
+              "archivePath": "/data/inc1.cbak",
+              "archiveSize": 4096,
+              "blake3": "inc_hash",
+              "encrypted": false,
+              "filesCount": 3,
+              "skippedFiles": 97,
+              "totalScannedFiles": 100,
+              "savedBytes": 5000000,
+              "elapsedMs": 80,
+              "avgSpeedBytesPerSec": 12000000,
+              "isIncremental": true
+            }
+        """.trimIndent()
+        val inc = RustJsonResultParser.parseIncrementalBackup(incRaw)
+        assertTrue(inc.ok)
+        assertTrue(inc.isIncremental)
+        assertEquals(97, inc.skippedFiles)
+        assertEquals(5_000_000L, inc.savedBytes)
+
+        val ftpTest = RustJsonResultParser.parseFtpTest(
+            """{"ok":true,"latencyMs":12,"serverBanner":"220 CrateFTP Ready"}"""
+        )
+        assertTrue(ftpTest.ok)
+        assertEquals(12L, ftpTest.latencyMs)
+        assertTrue(ftpTest.serverBanner.contains("CrateFTP"))
+
+        val transfer = RustJsonResultParser.parseTransferStats(
+            """{"ok":true,"bytesTransferred":1048576,"elapsedMs":10,"avgSpeedBytesPerSec":104857600,"blake3":"abc","peerAck":true}"""
+        )
+        assertTrue(transfer.ok)
+        assertTrue(transfer.peerAck)
+        assertEquals(1_048_576L, transfer.bytesTransferred)
+
+        val peers = RustJsonResultParser.parseLanDiscoverUdp(
+            """{"ok":true,"peers":[{"deviceName":"Pixel 9","host":"192.168.1.20","tcpPort":45872,"protocol":1}]}"""
+        )
+        assertEquals(1, peers.size)
+        assertEquals("Pixel 9", peers.first().deviceName)
+        assertEquals("UDP", peers.first().source)
+
+        val bench = RustJsonResultParser.parseBenchmarkReport(
+            """
+            {
+              "ok": true,
+              "scale": "quick",
+              "totalElapsedMs": 450,
+              "results": [
+                {
+                  "suite": "incremental",
+                  "workload": "small_files",
+                  "filesCount": 500,
+                  "totalBytes": 8000000,
+                  "outputBytes": 400000,
+                  "elapsedMs": 95,
+                  "throughputMBps": 84.2,
+                  "compressionRatio": 0.05,
+                  "skippedFiles": 475,
+                  "blake3Verified": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(bench.ok)
+        assertEquals(1, bench.results.size)
+        assertEquals("incremental", bench.results.first().suite)
+        assertEquals(475, bench.results.first().skippedFiles)
+        assertTrue(bench.results.first().blake3Verified)
+    }
 }

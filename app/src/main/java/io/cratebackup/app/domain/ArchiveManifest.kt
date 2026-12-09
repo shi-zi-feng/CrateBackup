@@ -28,6 +28,7 @@ import org.json.JSONObject
  * @property preservesLoginMeta 是否采集并封存了登录态元信息。
  * @property grantedPermissions 备份时该应用在目标用户空间已授予的运行时权限列表。
  * @property ssaid 若系统 `settings_ssaid.xml` 为可读明文 XML 时记录的该应用 SSAID（Android 12+ ABX 二进制格式下为空，避免破坏系统文件）。
+ * @property includesApk 归档中是否包含应用本体 APK（仅数据备份时为 `false`，还原时将跳过 APK 安装步骤）。
  */
 data class ArchiveManifest(
     val schemaVersion: Int = 2,
@@ -48,7 +49,8 @@ data class ArchiveManifest(
     val isSystemApp: Boolean = false,
     val preservesLoginMeta: Boolean = false,
     val grantedPermissions: List<String> = emptyList(),
-    val ssaid: String? = null
+    val ssaid: String? = null,
+    val includesApk: Boolean = true
 ) {
 
     /**
@@ -73,6 +75,7 @@ data class ArchiveManifest(
         obj.put("includesPrivateData", includesPrivateData)
         obj.put("includesDeviceEncryptedData", includesDeviceEncryptedData)
         obj.put("includesExternalData", includesExternalData)
+        obj.put("includesApk", includesApk)
         obj.put("userId", userId)
         obj.put("userLabel", userLabel)
         obj.put("isSystemApp", isSystemApp)
@@ -137,7 +140,8 @@ data class ArchiveManifest(
                     isSystemApp = obj.optBoolean("isSystemApp", false),
                     preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false),
                     grantedPermissions = grantedPerms,
-                    ssaid = ssaid
+                    ssaid = ssaid,
+                    includesApk = obj.optBoolean("includesApk", true)
                 )
             } catch (_: Exception) {
                 null

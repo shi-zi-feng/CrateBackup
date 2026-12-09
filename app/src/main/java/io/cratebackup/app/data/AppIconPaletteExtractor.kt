@@ -27,6 +27,90 @@ object AppIconPaletteExtractor {
 
     private const val SAMPLE_SIZE_PX = 24
     private const val MAX_COLORS = 4
+    private const val DEFAULT_GRID_SIZE = 4
+    private const val KRAFT_FALLBACK_R = 0xE8
+    private const val KRAFT_FALLBACK_G = 0xD5
+    private const val KRAFT_FALLBACK_B = 0xB7
+
+    /**
+     * 将真实应用图标渲染并采样为 `gridSize × gridSize`（默认 4×4 = 16 格）的行优先不透明 ARGB 像素色阵。
+     *
+     * 对图标四角透明或半透明像素自动与暖色牛皮纸基色混合并提升不透明度至 `0xFF`，
+     * 保证前端 2.5D 切片粒子与实体卡通亚克力立方体始终饱满鲜明、不发虚。
+     * 建议在 `Dispatchers.Default` 后台线程调用；内部创建的临时 [Bitmap] 均在 `finally` 中及时回收。
+     *
+     * @param drawable 应用图标 Drawable；为 `null` 时返回由默认亚克力色板填充的 16 格色阵。
+     * @param gridSize 网格边长，默认 `4`（产出 16 个颜色值）。
+     * @return 长度为 `gridSize * gridSize` 的不透明 ARGB 颜色列表（行优先 `0..15`）。
+     */
+    fun extractIconPixelGrid(drawable: Drawable?, gridSize: Int = DEFAULT_GRID_SIZE): List<Int> {
+        val safeGrid = gridSize.coerceIn(2, 8)
+        val totalCells = safeGrid * safeGrid
+        if (drawable == null) {
+            return List(totalCells) { idx -> DEFAULT_ACRYLIC_PALETTE[idx % DEFAULT_ACRYLIC_PALETTE.size] }
+        }
+
+        var intermediateBitmap: Bitmap? = null
+        var gridBitmap: Bitmap? = null
+        return try {
+            val sourceBitmap = if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
+                drawable.bitmap
+            } else {
+                Bitmap.createBitmap(SAMPLE_SIZE_PX, SAMPLE_SIZE_PX, Bitmap.Config.ARGB_8888).also { bmp ->
+                    intermediateBitmap = bmp
+                    val canvas = Canvas(bmp)
+                    drawable.setBounds(0, 0, canvas.width, canvas.height)
+                    drawable.draw(canvas)
+                }
+            }
+            val scaled = Bitmap.createScaledBitmap(sourceBitmap, safeGrid, safeGrid, true).also {
+                if (it !== sourceBitmap) gridBitmap = it
+            }
+            val pixels = IntArray(totalCells)
+            scaled.getPixels(pixels, 0, safeGrid, 0, 0, safeGrid, safeGrid)
+            normalizePixelGrid(pixels, safeGrid)
+        } catch (_: Throwable) {
+            List(totalCells) { idx -> DEFAULT_ACRYLIC_PALETTE[idx % DEFAULT_ACRYLIC_PALETTE.size] }
+        } finally {
+            gridBitmap?.recycle()
+            intermediateBitmap?.recycle()
+        }
+    }
+
+    /**
+     * 对已采样的网格像素数组执行透明边缘混合与鲜明度归一化，确保全部格子输出不透明（`0xFF`）RGB 颜色。
+     *
+     * 该纯函数不依赖 Android [Bitmap]，可直接用于 JVM 单元测试验证。
+     *
+     * @param pixels 长度为 `gridSize * gridSize` 的原始 ARGB 像素数组。
+     * @param gridSize 网格边长，默认 `4`。
+     * @return 行优先排列的不透明 ARGB 颜色列表。
+     */
+    fun normalizePixelGrid(pixels: IntArray, gridSize: Int = DEFAULT_GRID_SIZE): List<Int> {
+        val totalCells = (gridSize.coerceAtLeast(1)) * (gridSize.coerceAtLeast(1))
+        if (pixels.isEmpty()) {
+            return List(totalCells) { idx -> DEFAULT_ACRYLIC_PALETTE[idx % DEFAULT_ACRYLIC_PALETTE.size] }
+        }
+        return List(totalCells) { idx ->
+            val raw = pixels.getOrElse(idx) { 0 }
+            val alpha = (raw ushr 24) and 0xFF
+            if (alpha < 48) {
+                // 极透明边角使用暖色牛皮纸/亚克力柔和兜底，保证实体方块轮廓完整
+                (0xFF shl 24) or (KRAFT_FALLBACK_R shl 16) or (KRAFT_FALLBACK_G shl 8) or KRAFT_FALLBACK_B
+            } else if (alpha < 255) {
+                val r = (raw ushr 16) and 0xFF
+                val g = (raw ushr 8) and 0xFF
+                val b = raw and 0xFF
+                val inv = 255 - alpha
+                val blendedR = ((r * alpha + KRAFT_FALLBACK_R * inv) / 255).coerceIn(0, 255)
+                val blendedG = ((g * alpha + KRAFT_FALLBACK_G * inv) / 255).coerceIn(0, 255)
+                val blendedB = ((b * alpha + KRAFT_FALLBACK_B * inv) / 255).coerceIn(0, 255)
+                (0xFF shl 24) or (blendedR shl 16) or (blendedG shl 8) or blendedB
+            } else {
+                (0xFF shl 24) or (raw and 0x00FFFFFF)
+            }
+        }
+    }
 
     /**
      * 从 Android [Drawable] 中采样提取 3~4 个高亮 ARGB 颜色。

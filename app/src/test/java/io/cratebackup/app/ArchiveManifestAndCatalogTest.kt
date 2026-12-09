@@ -116,7 +116,14 @@ class ArchiveManifestAndCatalogTest {
             userLabel = "分身 #999",
             isSystemApp = true,
             includesPrivateData = true,
-            preservesLoginMeta = true
+            preservesLoginMeta = true,
+            sessionId = "batch_2000",
+            sessionLabel = "2026-12-09 17:15 备份",
+            iconPixelGrid = List(16) { idx -> (0xFF000000.toInt() or (idx * 0x111111)) },
+            isIncremental = true,
+            parentArchiveId = "u0_pkg.a_100",
+            indexPath = "/tmp/pkg.b.index.json",
+            skippedFilesCount = 42
         )
 
         store.upsertRecord(rec1)
@@ -130,6 +137,19 @@ class ArchiveManifestAndCatalogTest {
         assertTrue(loaded[0].isSystemApp)
         assertTrue(loaded[0].includesPrivateData)
         assertTrue(loaded[0].preservesLoginMeta)
+        assertEquals("batch_2000", loaded[0].sessionId)
+        assertEquals("2026-12-09 17:15 备份", loaded[0].sessionLabel)
+        assertEquals(16, loaded[0].iconPixelGrid.size)
+        assertEquals(0xFF000000.toInt(), loaded[0].iconPixelGrid.first())
+        assertTrue(loaded[0].isIncremental)
+        assertEquals("u0_pkg.a_100", loaded[0].parentArchiveId)
+        assertEquals("/tmp/pkg.b.index.json", loaded[0].indexPath)
+        assertEquals(42, loaded[0].skippedFilesCount)
+        // 验证旧格式无 sessionId/iconPixelGrid/增量字段时向后兼容默认值
+        assertEquals("", loaded[1].sessionId)
+        assertTrue(loaded[1].iconPixelGrid.isEmpty())
+        assertEquals(false, loaded[1].isIncremental)
+        assertNull(loaded[1].parentArchiveId)
 
         // 更新校验状态并确认落盘文件包含 UTF-8 中文文本
         store.updateVerifyState("u0_pkg.a_100", VerifyState.VALID)

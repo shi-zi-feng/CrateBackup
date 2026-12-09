@@ -7,58 +7,65 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import io.cratebackup.app.ui.theme.CrateColors
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * 单个沿抛物线飞行的亚克力数据切片粒子槽位（可复用对象，避免逐帧分配）。
+ * 单个沿抛物线飞行的亚克力图标像素切片槽位（可复用对象，零逐帧堆分配）。
  *
- * @property active 当前槽位是否处于激活飞行中。
- * @property voxelIndex 目标体素索引（`0..63`，对应 4×4×4 立方体）。
- * @property progress 归一化飞行进度（`0f..1f`）。
- * @property durationSec 飞行总时长（秒）。
- * @property startNorm 起点归一化舞台坐标（相对于舞台宽高 `0..1`）。
- * @property controlNorm 二次贝塞尔抛物线控制点归一化坐标。
- * @property targetVoxelX 目标体素 X 索引（`0..3`）。
- * @property targetVoxelY 目标体素 Y 索引（`0..3`）。
- * @property targetVoxelZ 目标体素 Z 索引（`0..3`）。
- * @property color 亚克力切片主色（提取自当前应用图标色板）。
- * @property spinSpeedDeg 每秒旋转角速度（度）。
- * @property initialAngleDeg 初始倾角（度）。
+ * 同时支持双向飞行：
+ * - 正向（`reverse = false`）：从顶部 4×4 图标像素格剥离 -> 抛物线飞向左下角 4×4×4 立方体体素槽位。
+ * - 反向（`reverse = true`）：从左下角 4×4×4 立方体剥离 -> 抛物线向上飞入顶部 4×4 图标像素格完成拼图还原。
  */
 class SliceParticleSlot(
     var active: Boolean = false,
+    var reverse: Boolean = false,
     var voxelIndex: Int = 0,
+    var iconCellIndex: Int = 0,
     var progress: Float = 0f,
-    var durationSec: Float = 0.42f,
-    var startNorm: Offset = Offset(0.5f, 0.08f),
-    var controlNorm: Offset = Offset(0.28f, 0.02f),
-    var targetVoxelX: Int = 0,
-    var targetVoxelY: Int = 0,
-    var targetVoxelZ: Int = 0,
+    var durationSec: Float = 0.36f,
+    var iconOriginNorm: Offset = Offset(0.5f, 0.14f),
+    var controlArcLift: Float = 0.08f,
+    var controlSpreadX: Float = 0f,
+    var voxelX: Int = 0,
+    var voxelY: Int = 0,
+    var voxelZ: Int = 0,
     var color: Color = Color(0xFF4FD4E4),
     var spinSpeedDeg: Float = 240f,
     var initialAngleDeg: Float = 0f
 )
 
 /**
- * 抛物线切片粒子物理系统。
+ * 双向抛物线亚克力像素切片物理系统。
  *
- * 管理固定容量的 [SliceParticleSlot] 对象池：当 Rust 备份进度 `chunkIndex` 推进（`0..64`）时，
- * 切片从顶部扫描区剥离并沿二次贝塞尔抛物线轨迹（带重力拱度、轻微旋转与尾迹发光点）
- * 飞向左下角的 4×4×4 等轴测亚克力像素立方体精准落位。
+ * 管理固定容量的 [SliceParticleSlot] 对象池，支持：
+ * - 正向打包：将顶部实时 4×4 应用图标像素格逐块切割，携带真实图标像素色与高光尾迹抛入左下角立方体。
+ * - 反向恢复：将拆箱后的 4×4×4 立方体体素逐块剥离，沿向上抛物线飞入顶部 4×4 图标框重建应用图标。
  *
- * @param capacity 粒子对象池容量，默认 32 以覆盖极速打包并发飞行。
+ * @param capacity 粒子对象池容量，默认 36。
  */
 class ParabolicSliceSystem(
-    private val capacity: Int = 32
+    private val capacity: Int = 36
 ) {
-    /** 预分配的粒子槽位数组。 */
+    /** 预分配粒子槽位数组。 */
     private val slots: Array<SliceParticleSlot> = Array(capacity) { SliceParticleSlot() }
 
     /** 轮询分配指针。 */
     private var nextCursor: Int = 0
+
+    /**
+     * 查询当前是否仍有正在飞行中的亚克力切片粒子。
+     *
+     * @return 若存在至少一枚未着陆粒子返回 `true`。
+     */
+    fun hasActiveParticles(): Boolean {
+        for (i in 0 until capacity) {
+            if (slots[i].active) return true
+        }
+        return false
+    }
 
     /**
      * 清空并复位所有粒子槽位。
@@ -72,16 +79,20 @@ class ParabolicSliceSystem(
     }
 
     /**
-     * 为指定体素索引发射一枚抛物线亚克力切片粒子。
+     * 正向发射一枚从顶部 4×4 图标像素格飞向左下角立方体的亚克力切片。
      *
      * @param voxelIndex 目标体素索引（`0..63`）。
-     * @param color 切片亚克力主色。
-     * @param originNorm 发射起点归一化坐标（默认顶部居中应用扫描口）。
+     * @param iconCellIndex 源 4×4 图标格子索引（`0..15`）。
+     * @param color 真实图标像素颜色。
+     * @param iconOriginNorm 该 4×4 图标像素格在舞台中的归一化位置。
+     * @param speedMultiplier 当前动态队列倍速（`1.0f..2.4f`）。
      */
-    fun emitSlice(
+    fun emitForwardSlice(
         voxelIndex: Int,
+        iconCellIndex: Int,
         color: Color,
-        originNorm: Offset = Offset(0.50f, 0.07f)
+        iconOriginNorm: Offset,
+        speedMultiplier: Float = 1f
     ) {
         val idx = voxelIndex.coerceIn(0, 63)
         val slot = acquireSlot()
@@ -90,38 +101,77 @@ class ParabolicSliceSystem(
         val vx = rem % 4
         val vy = rem / 4
 
-        // 使用确定性伪随机扰动，让连续切片呈现自然散射的抛物线扇面。
         val seedAngle = (idx * 1.618034f) * 2f * PI.toFloat()
-        val spreadX = cos(seedAngle) * 0.055f
-        val arcLift = 0.05f + ((idx % 5) * 0.018f)
-
         slot.active = true
+        slot.reverse = false
         slot.voxelIndex = idx
+        slot.iconCellIndex = iconCellIndex.coerceIn(0, 15)
         slot.progress = 0f
-        slot.durationSec = 0.34f + (idx % 4) * 0.03f
-        slot.startNorm = Offset(
-            x = (originNorm.x + spreadX * 0.5f).coerceIn(0.25f, 0.75f),
-            y = originNorm.y
-        )
-        slot.controlNorm = Offset(
-            x = (originNorm.x * 0.45f + 0.14f + spreadX).coerceIn(0.08f, 0.55f),
-            y = (originNorm.y - arcLift).coerceAtLeast(-0.08f)
-        )
-        slot.targetVoxelX = vx
-        slot.targetVoxelY = vy
-        slot.targetVoxelZ = vz
+        slot.durationSec = ((0.30f + (idx % 4) * 0.025f) / speedMultiplier.coerceIn(0.8f, 3f))
+            .coerceIn(0.11f, 0.40f)
+        slot.iconOriginNorm = iconOriginNorm
+        slot.controlSpreadX = cos(seedAngle) * 0.05f
+        slot.controlArcLift = 0.08f + (idx % 4) * 0.02f
+        slot.voxelX = vx
+        slot.voxelY = vy
+        slot.voxelZ = vz
         slot.color = color
-        slot.spinSpeedDeg = if (idx % 2 == 0) 260f else -220f
-        slot.initialAngleDeg = (idx * 29f) % 360f
+        slot.spinSpeedDeg = if (idx % 2 == 0) 240f else -210f
+        slot.initialAngleDeg = (idx * 27f) % 360f
     }
 
     /**
-     * 推进所有激活粒子的物理帧更新，并在粒子抵达终点时触发回调。
+     * 反向发射一枚从左下角立方体向上飞往顶部 4×4 图标格重建图标的亚克力切片。
+     *
+     * @param voxelIndex 源体素索引（`0..63`）。
+     * @param iconCellIndex 目标 4×4 图标格子索引（`0..15`）。
+     * @param color 该体素的真实图标像素颜色。
+     * @param iconTargetNorm 目标图标格子在舞台中的归一化位置。
+     * @param speedMultiplier 当前动态队列倍速。
+     */
+    fun emitReverseSlice(
+        voxelIndex: Int,
+        iconCellIndex: Int,
+        color: Color,
+        iconTargetNorm: Offset,
+        speedMultiplier: Float = 1f
+    ) {
+        val idx = voxelIndex.coerceIn(0, 63)
+        val slot = acquireSlot()
+        val vz = idx / 16
+        val rem = idx % 16
+        val vx = rem % 4
+        val vy = rem / 4
+
+        val seedAngle = (idx * 1.618034f) * 2f * PI.toFloat()
+        slot.active = true
+        slot.reverse = true
+        slot.voxelIndex = idx
+        slot.iconCellIndex = iconCellIndex.coerceIn(0, 15)
+        slot.progress = 0f
+        slot.durationSec = ((0.30f + (idx % 4) * 0.025f) / speedMultiplier.coerceIn(0.8f, 3f))
+            .coerceIn(0.11f, 0.40f)
+        slot.iconOriginNorm = iconTargetNorm
+        slot.controlSpreadX = cos(seedAngle) * 0.06f
+        slot.controlArcLift = 0.11f + (idx % 4) * 0.02f
+        slot.voxelX = vx
+        slot.voxelY = vy
+        slot.voxelZ = vz
+        slot.color = color
+        slot.spinSpeedDeg = if (idx % 2 == 0) -240f else 220f
+        slot.initialAngleDeg = (idx * 31f) % 360f
+    }
+
+    /**
+     * 推进所有激活粒子的物理帧更新，并在粒子抵达终点时回调通知。
      *
      * @param dtSec 帧间隔时间（秒）。
-     * @param onLanded 粒子抵达目标体素索引时的回调。
+     * @param onLanded 粒子着陆回调：参数依次为 `reverse`、`voxelIndex`、`iconCellIndex`、`color`。
      */
-    fun step(dtSec: Float, onLanded: (voxelIndex: Int, color: Color) -> Unit) {
+    fun step(
+        dtSec: Float,
+        onLanded: (reverse: Boolean, voxelIndex: Int, iconCellIndex: Int, color: Color) -> Unit
+    ) {
         for (i in 0 until capacity) {
             val slot = slots[i]
             if (!slot.active) continue
@@ -129,13 +179,13 @@ class ParabolicSliceSystem(
             if (slot.progress >= 1f) {
                 slot.active = false
                 slot.progress = 1f
-                onLanded(slot.voxelIndex, slot.color)
+                onLanded(slot.reverse, slot.voxelIndex, slot.iconCellIndex, slot.color)
             }
         }
     }
 
     /**
-     * 在 Compose [DrawScope] 中无堆分配绘制所有飞行中的亚克力切片与尾迹。
+     * 在 Compose [DrawScope] 中零堆分配绘制所有飞行中的实心卡通亚克力切片与尾迹。
      *
      * @param drawScope Canvas 绘制作用域。
      * @param cubeOriginX 左下角亚克力立方体投影原点 X。
@@ -157,40 +207,44 @@ class ParabolicSliceSystem(
             val slot = slots[i]
             if (!slot.active) continue
 
-            // 计算该粒子目标体素在屏幕上的精准等轴测投影落点。
             IsometricMath.project(
-                gx = slot.targetVoxelX + 0.5f,
-                gy = slot.targetVoxelY + 0.5f,
-                gz = slot.targetVoxelZ + 0.5f,
+                gx = slot.voxelX + 0.5f,
+                gy = slot.voxelY + 0.5f,
+                gz = slot.voxelZ + 0.5f,
                 originX = cubeOriginX,
                 originY = cubeOriginY,
                 unitX = voxelUnit,
                 unitZ = voxelUnit,
                 out = scratch.pt
             )
-            val p2 = Offset(scratch.pt[0], scratch.pt[1])
-            val p0 = Offset(slot.startNorm.x * stageW, slot.startNorm.y * stageH)
-            val p1 = Offset(slot.controlNorm.x * stageW, slot.controlNorm.y * stageH)
+            val voxelPt = Offset(scratch.pt[0], scratch.pt[1])
+            val iconPt = Offset(slot.iconOriginNorm.x * stageW, slot.iconOriginNorm.y * stageH)
 
-            // 绘制 3 枚渐变发光尾迹光点。
+            val p0 = if (slot.reverse) voxelPt else iconPt
+            val p2 = if (slot.reverse) iconPt else voxelPt
+            val p1 = Offset(
+                x = (p0.x * 0.48f + p2.x * 0.52f) + slot.controlSpreadX * stageW,
+                y = minOf(p0.y, p2.y) - slot.controlArcLift * stageH
+            )
+
+            // 3 枚渐变发光尾迹光点。
             for (trailStep in 3 downTo 1) {
                 val tt = (slot.progress - trailStep * 0.055f).coerceIn(0f, 1f)
                 if (tt <= 0f) continue
                 val trailPos = IsometricMath.evalQuadraticBezier(p0, p1, p2, tt)
-                val trailRadius = voxelUnit * (0.42f - trailStep * 0.08f)
-                val trailAlpha = (0.45f - trailStep * 0.11f).coerceAtLeast(0.05f)
+                val trailRadius = voxelUnit * (0.44f - trailStep * 0.08f)
+                val trailAlpha = (0.48f - trailStep * 0.12f).coerceAtLeast(0.06f)
                 drawScope.drawCircle(
-                    color = IsometricMath.lighten(slot.color, 0.35f, alpha = trailAlpha),
+                    color = IsometricMath.lighten(slot.color, 0.30f, alpha = trailAlpha),
                     radius = trailRadius,
                     center = trailPos
                 )
             }
 
-            // 计算当前切片位置与旋转角度。
             val pos = IsometricMath.evalQuadraticBezier(p0, p1, p2, slot.progress)
             val angleDeg = slot.initialAngleDeg + slot.spinSpeedDeg * slot.progress
-            val scale = 0.72f + 0.36f * sin(slot.progress * PI.toFloat())
-            val size = voxelUnit * 0.92f * scale
+            val scale = 0.78f + 0.34f * sin(slot.progress * PI.toFloat())
+            val size = voxelUnit * 0.96f * scale
 
             drawScope.withTransform({
                 translate(left = pos.x, top = pos.y)
@@ -198,37 +252,42 @@ class ParabolicSliceSystem(
             }) {
                 // 柔和外发光光晕。
                 drawCircle(
-                    color = slot.color.copy(alpha = 0.28f),
+                    color = slot.color.copy(alpha = 0.25f),
                     radius = size * 1.05f,
                     center = Offset.Zero
                 )
 
-                // 迷你等轴测菱形亚克力切片本体。
+                // 厚实卡通亚克力方块切片（饱满填充 + 白色高光条 + 墨线描边）。
                 val path = scratch.pathA
                 path.reset()
-                path.moveTo(0f, -size * 0.75f)
-                path.lineTo(size * 0.75f, 0f)
-                path.lineTo(0f, size * 0.75f)
-                path.lineTo(-size * 0.75f, 0f)
+                path.moveTo(0f, -size * 0.72f)
+                path.lineTo(size * 0.72f, 0f)
+                path.lineTo(0f, size * 0.72f)
+                path.lineTo(-size * 0.72f, 0f)
                 path.close()
 
                 drawPath(
                     path = path,
-                    color = IsometricMath.lighten(slot.color, 0.25f, alpha = 0.88f)
+                    color = IsometricMath.lighten(slot.color, 0.18f, alpha = 0.96f)
+                )
+                drawLine(
+                    color = Color.White.copy(alpha = 0.85f),
+                    start = Offset(-size * 0.32f, -size * 0.24f),
+                    end = Offset(size * 0.24f, -size * 0.32f),
+                    strokeWidth = 2.0f,
+                    cap = StrokeCap.Round
                 )
                 drawPath(
                     path = path,
-                    color = Color.White.copy(alpha = 0.82f),
-                    style = Stroke(width = 1.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    color = CrateColors.InkOutline.copy(alpha = 0.85f),
+                    style = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
             }
         }
     }
 
     /**
-     * 获取下一个可用粒子槽位；若池满则复用最老槽位并避免崩溃。
-     *
-     * @return 可写入的 [SliceParticleSlot]。
+     * 获取下一个可用粒子槽位；池满时复用最老槽位避免崩溃。
      */
     private fun acquireSlot(): SliceParticleSlot {
         for (offset in 0 until capacity) {

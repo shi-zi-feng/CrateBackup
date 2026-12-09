@@ -171,6 +171,22 @@ class ArchiveCatalogStore(private val indexFile: File) {
                 obj.put("isSystemApp", record.isSystemApp)
                 obj.put("includesPrivateData", record.includesPrivateData)
                 obj.put("preservesLoginMeta", record.preservesLoginMeta)
+                obj.put("sessionId", record.sessionId)
+                obj.put("sessionLabel", record.sessionLabel)
+                obj.put("includesApk", record.includesApk)
+                obj.put("isIncremental", record.isIncremental)
+                if (!record.parentArchiveId.isNullOrBlank()) {
+                    obj.put("parentArchiveId", record.parentArchiveId)
+                }
+                if (!record.indexPath.isNullOrBlank()) {
+                    obj.put("indexPath", record.indexPath)
+                }
+                obj.put("skippedFilesCount", record.skippedFilesCount)
+                if (record.iconPixelGrid.isNotEmpty()) {
+                    val gridArray = JSONArray()
+                    record.iconPixelGrid.forEach { gridArray.put(it) }
+                    obj.put("iconPixelGrid", gridArray)
+                }
                 array.put(obj)
             }
             return array.toString(2)
@@ -206,6 +222,26 @@ class ArchiveCatalogStore(private val indexFile: File) {
                     VerifyState.valueOf(obj.optString("verifiedState", VerifyState.UNKNOWN.name))
                 }.getOrDefault(VerifyState.UNKNOWN)
 
+                val gridArray = obj.optJSONArray("iconPixelGrid")
+                val iconPixelGrid = buildList {
+                    if (gridArray != null) {
+                        for (g in 0 until gridArray.length()) {
+                            add(gridArray.optInt(g))
+                        }
+                    }
+                }
+
+                val parentId = if (obj.has("parentArchiveId") && !obj.isNull("parentArchiveId")) {
+                    obj.optString("parentArchiveId", "").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val idxPath = if (obj.has("indexPath") && !obj.isNull("indexPath")) {
+                    obj.optString("indexPath", "").takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+
                 result.add(
                     ArchiveRecord(
                         id = id,
@@ -224,7 +260,15 @@ class ArchiveCatalogStore(private val indexFile: File) {
                         userLabel = obj.optString("userLabel", "主空间").ifBlank { "主空间" },
                         isSystemApp = obj.optBoolean("isSystemApp", false),
                         includesPrivateData = obj.optBoolean("includesPrivateData", false),
-                        preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false)
+                        preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false),
+                        sessionId = obj.optString("sessionId", ""),
+                        sessionLabel = obj.optString("sessionLabel", ""),
+                        iconPixelGrid = iconPixelGrid,
+                        includesApk = obj.optBoolean("includesApk", true),
+                        isIncremental = obj.optBoolean("isIncremental", false),
+                        parentArchiveId = parentId,
+                        indexPath = idxPath,
+                        skippedFilesCount = obj.optInt("skippedFilesCount", 0)
                     )
                 )
             }

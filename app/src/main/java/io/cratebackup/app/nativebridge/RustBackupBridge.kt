@@ -102,4 +102,218 @@ object RustBackupBridge {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): String
+
+    /**
+     * 调用 Rust 引擎创建基于 BLAKE3 文件指纹的增量备份归档。
+     *
+     * 对比 [baseIndexPath] 中记录的基线文件索引，仅打包新增或变更文件，同时写出更新后的索引文件 [indexOutputPath]。
+     *
+     * @param manifestJson UTF-8 清单 JSON。
+     * @param sourcePaths 源文件路径数组。
+     * @param archiveEntries 与源路径一一对应的归档相对路径数组。
+     * @param baseIndexPath 上一次备份的索引 JSON 路径；为空时自动执行全量基线打包并生成索引。
+     * @param outputPath 输出 `.cbak` 归档路径。
+     * @param indexOutputPath 更新后的文件指纹索引输出路径。
+     * @param compressionLevel Zstandard 压缩等级（1..19）。
+     * @param passphrase 可选加密口令（严禁输出到日志）。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 实时分片与字节进度回调。
+     * @return Rust 返回的 UTF-8 JSON 结果串。
+     */
+    @JvmStatic
+    external fun nativeCreateIncrementalBackup(
+        manifestJson: String,
+        sourcePaths: Array<String>,
+        archiveEntries: Array<String>,
+        baseIndexPath: String?,
+        outputPath: String,
+        indexOutputPath: String,
+        compressionLevel: Int,
+        passphrase: String?,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 调用 Rust 引擎按序还原完整增量归档链（`[base.cbak, inc1.cbak, ...]`）并应用删除清单。
+     *
+     * @param chainArchivePaths 按从基线到目标有序排列的归档路径数组。
+     * @param targetDir 解包输出目标目录。
+     * @param passphrase 可选解密口令（严禁输出到日志）。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 实时还原进度回调。
+     * @return Rust 返回的 UTF-8 JSON 结果串。
+     */
+    @JvmStatic
+    external fun nativeRestoreIncrementalChain(
+        chainArchivePaths: Array<String>,
+        targetDir: String,
+        passphrase: String?,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 通过纯 Rust RFC 959 被动模式 FTP 客户端测试远程服务器连接与登录可用性。
+     *
+     * @param host FTP 服务器主机地址。
+     * @param port FTP 端口（默认 21）。
+     * @param username 登录用户名。
+     * @param password 登录密码（严禁记录日志）。
+     * @param remoteDir 远程目标目录。
+     * @return Rust 返回的 UTF-8 JSON 测试结果串。
+     */
+    @JvmStatic
+    external fun nativeFtpTestConnection(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remoteDir: String
+    ): String
+
+    /**
+     * 通过纯 Rust 高速被动模式 FTP 客户端上传本地归档文件并实时回调吞吐速率与 BLAKE3。
+     *
+     * @param host FTP 服务器主机地址。
+     * @param port FTP 端口。
+     * @param username 登录用户名。
+     * @param password 登录密码（严禁记录日志）。
+     * @param remoteDir 远程目录路径（不存在时自动尝试创建）。
+     * @param localFilePath 本地待上传文件绝对路径。
+     * @param remoteFileName 远程保存文件名。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 上传进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 传输统计结果串。
+     */
+    @JvmStatic
+    external fun nativeFtpUpload(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remoteDir: String,
+        localFilePath: String,
+        remoteFileName: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 通过纯 Rust 高速被动模式 FTP 客户端以 `.tmp` 原子方式下载远程归档并校验 BLAKE3。
+     *
+     * @param host FTP 服务器主机地址。
+     * @param port FTP 端口。
+     * @param username 登录用户名。
+     * @param password 登录密码（严禁记录日志）。
+     * @param remoteDir 远程目录路径。
+     * @param remoteFileName 远程文件名。
+     * @param localOutputPath 本地最终输出文件路径。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 下载进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 传输统计结果串。
+     */
+    @JvmStatic
+    external fun nativeFtpDownload(
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remoteDir: String,
+        remoteFileName: String,
+        localOutputPath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 通过纯 Rust `CBL1` 局域网 P2P 高速协议向目标接收端发送文件（含挑战配对码验证与 BLAKE3 确认）。
+     *
+     * @param host 接收端局域网 IP。
+     * @param port 接收端监听 TCP 端口。
+     * @param pairingCode 6 位配对码（严禁输出到日志）。
+     * @param localFilePath 本地待发送文件路径。
+     * @param displayFileName 展示给接收端的文件名。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 发送进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 发送统计结果串。
+     */
+    @JvmStatic
+    external fun nativeLanSendFile(
+        host: String,
+        port: Int,
+        pairingCode: String,
+        localFilePath: String,
+        displayFileName: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 启动纯 Rust `CBL1` 局域网 P2P 接收端监听一次传输，校验配对码与 BLAKE3 后原子落盘。
+     *
+     * @param bindPort 本地监听端口（0 表示由系统分配）。
+     * @param pairingCode 期望的配对码。
+     * @param saveDir 接收文件保存目录。
+     * @param timeoutMs 等待连接超时毫秒数。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 接收进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 接收结果串。
+     */
+    @JvmStatic
+    external fun nativeLanReceiveOnce(
+        bindPort: Int,
+        pairingCode: String,
+        saveDir: String,
+        timeoutMs: Long,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 在 UDP 45871 端口执行局域网设备主动广播发现。
+     *
+     * @param timeoutMs 监听发现响应的超时时间（毫秒）。
+     * @return Rust 返回的 UTF-8 JSON 设备列表结果串。
+     */
+    @JvmStatic
+    external fun nativeLanDiscoverUdp(timeoutMs: Long): String
+
+    /**
+     * 在 UDP 45871 端口周期性广播本机接收端信标，便于局域网内其他设备免手动输入 IP 自动发现。
+     *
+     * @param deviceName 本机设备展示名。
+     * @param tcpPort 本机 `CBL1` 接收端监听端口。
+     * @param durationMs 最大广播持续时间（毫秒）。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @return Rust 返回的 UTF-8 JSON 状态串。
+     */
+    @JvmStatic
+    external fun nativeLanBroadcastBeacon(
+        deviceName: String,
+        tcpPort: Int,
+        durationMs: Long,
+        cancelFlagPath: String
+    ): String
+
+    /**
+     * 执行纯 Rust 合成数据集 4 套件性能压测（本地全量 / 增量 / 环回 FTP / 环回局域网）。
+     *
+     * @param workDir 压测临时工作目录（结束后底层自动清理全部合成文件）。
+     * @param suite 压测套件：`local_full`、`incremental`、`ftp`、`lan` 或 `all`。
+     * @param workload 负载模型：`small_files`、`large_files`、`mixed` 或 `all`。
+     * @param scale 数据规模：`quick` 或 `standard`。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 压测进度回调。
+     * @return Rust 返回的 UTF-8 JSON 压测报告串。
+     */
+    @JvmStatic
+    external fun nativeRunBenchmarkSuite(
+        workDir: String,
+        suite: String,
+        workload: String,
+        scale: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
 }

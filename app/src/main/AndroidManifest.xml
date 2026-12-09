@@ -10,6 +10,12 @@
     <!-- 非 Root 模式下还原时调起系统安装器安装已解包的 APK -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- 局域网 P2P 传输、UDP 自动发现与 FTP 远程备份所需网络权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
     <application
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -40,6 +46,16 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!-- 预埋 adb 自动化性能压测广播接收器（Debug 与 Release 均保留） -->
+        <receiver
+            android:name="io.cratebackup.app.debug.BenchmarkTriggerReceiver"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="io.cratebackup.app.DEBUG_BENCHMARK" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

@@ -1,6 +1,8 @@
 package io.cratebackup.app
 
 import io.cratebackup.app.data.RootShellHelper
+import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.BackupSettings
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -142,6 +144,71 @@ class RootShellHelperTest {
         assertTrue(splitScript.contains("pm install-create --user 999 -r -g -S 192"))
         assertTrue(splitScript.contains("pm install-write"))
         assertTrue(splitScript.contains("pm install-commit"))
+    }
+
+    /**
+     * 验证单次 `su` 批处理暂存脚本使用 tar 管道规避 `cp -a` 携带源应用 SELinux MCS 标签的问题，
+     * 保留 `no_backup` 目录，并包含 `restorecon -RF` 与 `chcon -R` 上下文修复。
+     */
+    @Test
+    fun buildBatchedBackupStageScript_combinesAllRootStepsIntoSingleScript() {
+        val script = RootShellHelper.buildBatchedBackupStageScript(
+            userId = 999,
+            packageName = "com.tencent.mm",
+            stagingRootDirPath = "/data/user/0/io.cratebackup.app/cache/stage_u999",
+            callerUid = 10256
+        )
+        assertTrue(script.contains("am force-stop --user 999 'com.tencent.mm'"))
+        assertTrue(script.contains("tar -C '/data/user/999/com.tencent.mm'"))
+        assertTrue(script.contains("tar -C '/data/user_de/999/com.tencent.mm'"))
+        assertTrue(script.contains("tar -C '/data/media/999/Android/data/com.tencent.mm'"))
+        assertTrue(script.contains("tar -C '/data/media/999/Android/obb/com.tencent.mm'"))
+        assertTrue(script.contains("tar -C '/data/media/999/Android/media/com.tencent.mm'"))
+        assertFalse(script.contains("cp -a"))
+        assertFalse(script.contains("no_backup"))
+        assertTrue(script.contains("dumpsys package 'com.tencent.mm'"))
+        assertTrue(script.contains("head -c 4 '/data/system/users/999/settings_ssaid.xml' | grep -q '<?xm'"))
+        assertTrue(script.contains("chown -R 10256:10256 '/data/user/0/io.cratebackup.app/cache/stage_u999'"))
+        val chconIdx = script.indexOf("chcon -R")
+        val restoreconIdx = script.indexOf("restorecon -RF '/data/user/0/io.cratebackup.app/cache/stage_u999'")
+        assertTrue(chconIdx >= 0)
+        assertTrue(restoreconIdx > chconIdx)
+    }
+
+    /**
+     * 验证 `du -sk` 批量输出解析：准确聚合多用户 CE、DE 与外部 data/obb/media 大小，
+     * 且支持 30GB+（超过 32 位 `Int.MAX_VALUE`）大应用不发生整型溢出。
+     */
+    @Test
+    fun parseBatchedDuOutput_aggregatesMultiUserAndLarge30GbAppsWithoutOverflow() {
+        val thirtyTwoGbKib = 32L * 1024L * 1024L // 32 GiB in KiB
+        val stdout = """
+            $thirtyTwoGbKib	/data/user/0/com.tencent.mm
+            4096	/data/user_de/0/com.tencent.mm
+            1048576	/data/media/0/Android/data/com.tencent.mm
+            524288	/data/media/0/Android/obb/com.tencent.mm
+            2048	/data/media/0/Android/media/com.tencent.mm
+            102400	/data/user/999/com.tencent.mm
+            1024	/data/user/0/invalid_single
+            badline
+        """.trimIndent()
+
+        val map = RootShellHelper.parseBatchedDuOutput(stdout)
+        val expectedUser0 = (thirtyTwoGbKib + 4096L + 1048576L + 524288L + 2048L) * 1024L
+        assertTrue(expectedUser0 > Int.MAX_VALUE.toLong())
+        assertEquals(expectedUser0, map["0:com.tencent.mm"])
+        assertEquals(102400L * 1024L, map["999:com.tencent.mm"])
+        assertEquals(2, map.size)
+    }
+
+    /**
+     * 验证双主题枚举 [AppThemeStyle] 标签定义与 [BackupSettings] 默认主题风格。
+     */
+    @Test
+    fun appThemeStyle_hasExpectedLabelsAndDefault() {
+        assertEquals("卡通纸箱工坊", AppThemeStyle.CARTOON_CRAFT.label)
+        assertEquals("Material Design 3", AppThemeStyle.MATERIAL_YOU.label)
+        assertEquals(AppThemeStyle.CARTOON_CRAFT, BackupSettings().themeStyle)
     }
 
     /**

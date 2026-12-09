@@ -9,27 +9,28 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import io.cratebackup.app.ui.theme.CrateColors
 
 /**
- * 45° 等轴测 4×4×4（64 体素）半透明亚克力像素立方体状态容器。
+ * 45° 等轴测 4×4×4（64 体素）实心卡通亚克力像素立方体状态容器。
  *
- * 每个体素独立维护落地状态、色值与回弹动画计时器，保证每枚切片落入立方体时
- * 都能呈现 Q 弹的果冻缩放效果与晶莹剔透的亚克力玻璃折射层次。
+ * 每个体素独立维护着陆状态、真实图标像素颜色与弹性回弹计时器，支持：
+ * - 正向打包（`landVoxel`）：切片从顶部 4×4 真实图标网格飞落并逐块拼装成实心亚克力立方体。
+ * - 反向还原（`unlandVoxel`）：体素从已成型立方体逐块剥离并向上飞回图标网格重建应用图标。
  */
 class AcrylicVoxelCubeState {
-    /** 64 枚体素的着陆状态标记（`true` 表示已落位可见）。 */
+    /** 64 枚体素的着陆状态标记（`true` 表示当前存在于立方体中）。 */
     val landed: BooleanArray = BooleanArray(TOTAL_VOXELS)
 
-    /** 64 枚体素的落地弹跳进度（`0f..1f`，1f 表示弹跳完成）。 */
+    /** 64 枚体素的弹性缩放进度（`0f..1f`，1f 表示静止成型）。 */
     val popProgress: FloatArray = FloatArray(TOTAL_VOXELS)
 
-    /** 64 枚体素的亚克力基准着色。 */
+    /** 64 枚体素的卡通亚克力着色（映射自真实应用图标 4×4 像素矩阵）。 */
     val colors: Array<Color> = Array(TOTAL_VOXELS) { DEFAULT_PALETTE[it % DEFAULT_PALETTE.size] }
 
-    /** 当前已落位体素总数。 */
+    /** 当前存在于立方体中的体素总数。 */
     var landedCount: Int = 0
         private set
 
     /**
-     * 清空立方体状态，准备下一个应用的切片组装。
+     * 清空立方体状态，准备下一次切片组装。
      */
     fun reset() {
         for (i in 0 until TOTAL_VOXELS) {
@@ -41,10 +42,10 @@ class AcrylicVoxelCubeState {
     }
 
     /**
-     * 标记指定索引体素已落位并启动回弹动画。
+     * 标记指定索引体素着陆并触发 Q 弹回弹动效。
      *
      * @param voxelIndex 体素索引（`0..63`）。
-     * @param color 该体素的亚克力颜色。
+     * @param color 该体素对应的图标像素颜色。
      */
     fun landVoxel(voxelIndex: Int, color: Color) {
         val idx = voxelIndex.coerceIn(0, TOTAL_VOXELS - 1)
@@ -57,18 +58,52 @@ class AcrylicVoxelCubeState {
     }
 
     /**
-     * 立即填满所有 64 枚体素（用于快速跳入打包阶段或空闲预览）。
+     * 从立方体中剥离指定索引体素（用于反向拆箱恢复动画）。
      *
-     * @param palette 调色板颜色列表。
+     * @param voxelIndex 要剥离的体素索引（`0..63`）。
+     * @return 被剥离体素的亚克力颜色。
      */
-    fun fillAllImmediately(palette: List<Color>) {
-        val safePalette = if (palette.isEmpty()) DEFAULT_PALETTE else palette
+    fun unlandVoxel(voxelIndex: Int): Color {
+        val idx = voxelIndex.coerceIn(0, TOTAL_VOXELS - 1)
+        val c = colors[idx]
+        if (landed[idx]) {
+            landed[idx] = false
+            popProgress[idx] = 0f
+            landedCount = (landedCount - 1).coerceAtLeast(0)
+        }
+        return c
+    }
+
+    /**
+     * 立即按 4×4 真实图标像素矩阵填满全部 64 枚体素（用于打包起飞兜底或反向拆箱初始态）。
+     *
+     * @param iconGrid16 16 色真实图标像素矩阵（按行优先 `0..15`）；若为空则回退至 [fallbackPalette]。
+     * @param fallbackPalette 备用主色调列表。
+     */
+    fun fillFromIconGrid(iconGrid16: List<Color>, fallbackPalette: List<Color>) {
+        val safeFallback = if (fallbackPalette.isEmpty()) DEFAULT_PALETTE else fallbackPalette
         for (i in 0 until TOTAL_VOXELS) {
             landed[i] = true
             popProgress[i] = 1f
-            colors[i] = safePalette[i % safePalette.size]
+            colors[i] = if (iconGrid16.size >= 16) {
+                iconGrid16[i % 16]
+            } else {
+                safeFallback[i % safeFallback.size]
+            }
         }
         landedCount = TOTAL_VOXELS
+    }
+
+    /**
+     * 查询当前是否仍有体素处于落地回弹动画中。
+     *
+     * @return 若存在未回弹完成的体素返回 `true`。
+     */
+    fun hasSettlingPop(): Boolean {
+        for (i in 0 until TOTAL_VOXELS) {
+            if (landed[i] && popProgress[i] < 1f) return true
+        }
+        return false
     }
 
     /**
@@ -77,7 +112,7 @@ class AcrylicVoxelCubeState {
      * @param dtSec 帧间隔时间（秒）。
      */
     fun step(dtSec: Float) {
-        val speed = 4.2f
+        val speed = 4.8f
         for (i in 0 until TOTAL_VOXELS) {
             if (landed[i] && popProgress[i] < 1f) {
                 popProgress[i] = (popProgress[i] + dtSec * speed).coerceAtMost(1f)
@@ -92,7 +127,7 @@ class AcrylicVoxelCubeState {
         /** 体素总数（64 块）。 */
         const val TOTAL_VOXELS: Int = GRID_DIM * GRID_DIM * GRID_DIM
 
-        /** 当应用未提供主色调时使用的默认明亮亚克力调色板。 */
+        /** 缺省明亮卡通亚克力调色板。 */
         val DEFAULT_PALETTE: List<Color> = listOf(
             CrateColors.AcrylicCyan,
             CrateColors.AcrylicCoral,
@@ -104,18 +139,17 @@ class AcrylicVoxelCubeState {
 }
 
 /**
- * 45° 等轴测亚克力像素立方体渲染器（零分配绘制）。
+ * 45° 等轴测「厚实卡通亚克力」像素立方体渲染器（零分配绘制）。
  *
- * 严格遵循画家算法（Painter's Algorithm）深度排序：
- * 1. 先绘制地面柔和投射阴影与工坊基座标线。
- * 2. 按 `z = 0..3`（从底到顶）、`x = 0..3`、`y = 0..3`（从后到前）逐一体素绘制。
- * 3. 每个亚克力体素包含：半透明发光内核、顶面最强镜面高光 + 对角玻璃反光条、
- *    左侧面通透中调色、右侧面深邃阴影调、以及清晰白色内棱边高光。
+ * 材质设计：
+ * - 饱满高饱和实心亚克力内核（不发虚、不透底），将真实应用图标 4×4 像素图案清晰呈现于顶面与各层。
+ * - 顶面最强镜面高光 + 锐利对角玻璃反光带 + 左侧面微斜反光条。
+ * - 粗亮白色亚克力高光棱边（Y 字前棱）+ 清晰手绘墨线外描边（`#2C1F18`），完美融入卡通纸箱工坊画风。
  */
 object AcrylicVoxelCubeRenderer {
 
     /**
-     * 绘制整个 4×4×4 等轴测亚克力像素立方体。
+     * 按画家算法严格深度顺序绘制 4×4×4 实心卡通亚克力立方体。
      *
      * @param drawScope Canvas 绘制作用域。
      * @param state 立方体体素状态。
@@ -123,7 +157,7 @@ object AcrylicVoxelCubeRenderer {
      * @param originY 立方体底面后角 `(0,0,0)` 的屏幕投影 Y。
      * @param voxelUnit 单个体素等轴测边长（像素）。
      * @param scratch 零分配绘制缓冲区。
-     * @param drawFloorShadow 是否绘制地面投射阴影与空槽底座参考线（飞行入箱时设为 false）。
+     * @param drawFloorShadow 是否绘制地面投射阴影与底座参考框。
      * @param alphaScale 全局透明度缩放（`0f..1f`）。
      */
     fun drawCube(
@@ -158,9 +192,9 @@ object AcrylicVoxelCubeRenderer {
                     val idx = z * 16 + y * 4 + x
                     if (!state.landed[idx]) continue
 
-                    val pop = IsometricMath.easeOutBack(state.popProgress[idx], overshoot = 1.9f)
-                        .coerceIn(0.15f, 1.18f)
-                    drawAcrylicVoxel(
+                    val pop = IsometricMath.easeOutBack(state.popProgress[idx], overshoot = 1.85f)
+                        .coerceIn(0.18f, 1.15f)
+                    drawSolidCartoonAcrylicVoxel(
                         drawScope = drawScope,
                         gx = x.toFloat(),
                         gy = y.toFloat(),
@@ -176,18 +210,22 @@ object AcrylicVoxelCubeRenderer {
                 }
             }
         }
+
+        // 当立方体基本成型时，勾勒外圈手绘墨线轮廓与整体玻璃高光框，强化厚实卡通质感。
+        if (state.landedCount >= 48) {
+            drawAssembledOuterInkOutline(
+                drawScope = drawScope,
+                originX = originX,
+                originY = originY,
+                voxelUnit = voxelUnit,
+                scratch = scratch,
+                alphaScale = alphaScale * ((state.landedCount - 48) / 16f).coerceIn(0.25f, 1f)
+            )
+        }
     }
 
     /**
-     * 绘制左下角工坊底座的等轴测投影阴影与淡淡的 4×4 组装参考网格。
-     *
-     * @param drawScope Canvas 绘制作用域。
-     * @param originX 立方体原点 X。
-     * @param originY 立方体原点 Y。
-     * @param voxelUnit 单体素尺寸。
-     * @param fillRatio 当前填充率（`0f..1f`），控制阴影深度。
-     * @param scratch 路径缓冲区。
-     * @param alphaScale 全局透明度。
+     * 绘制左下角工坊底座的等轴测投影阴影与 4×4 组装定位框。
      */
     private fun drawFloorBaseAndShadow(
         drawScope: DrawScope,
@@ -199,28 +237,26 @@ object AcrylicVoxelCubeRenderer {
         alphaScale: Float
     ) {
         val d = AcrylicVoxelCubeState.GRID_DIM.toFloat()
-        val pad = 0.25f
+        val pad = 0.28f
 
-        // 投射阴影菱形（略微向右下偏移）。
         val shadowPath = scratch.pathC
         shadowPath.reset()
-        IsometricMath.project(-pad, -pad, 0f, originX + 4f, originY + 6f, voxelUnit, voxelUnit, scratch.pt)
+        IsometricMath.project(-pad, -pad, 0f, originX + 5f, originY + 7f, voxelUnit, voxelUnit, scratch.pt)
         shadowPath.moveTo(scratch.pt[0], scratch.pt[1])
-        IsometricMath.project(d + pad, -pad, 0f, originX + 4f, originY + 6f, voxelUnit, voxelUnit, scratch.pt)
+        IsometricMath.project(d + pad, -pad, 0f, originX + 5f, originY + 7f, voxelUnit, voxelUnit, scratch.pt)
         shadowPath.lineTo(scratch.pt[0], scratch.pt[1])
-        IsometricMath.project(d + pad, d + pad, 0f, originX + 4f, originY + 6f, voxelUnit, voxelUnit, scratch.pt)
+        IsometricMath.project(d + pad, d + pad, 0f, originX + 5f, originY + 7f, voxelUnit, voxelUnit, scratch.pt)
         shadowPath.lineTo(scratch.pt[0], scratch.pt[1])
-        IsometricMath.project(-pad, d + pad, 0f, originX + 4f, originY + 6f, voxelUnit, voxelUnit, scratch.pt)
+        IsometricMath.project(-pad, d + pad, 0f, originX + 5f, originY + 7f, voxelUnit, voxelUnit, scratch.pt)
         shadowPath.lineTo(scratch.pt[0], scratch.pt[1])
         shadowPath.close()
 
-        val shadowAlpha = (0.08f + 0.14f * fillRatio) * alphaScale
+        val shadowAlpha = (0.10f + 0.18f * fillRatio) * alphaScale
         drawScope.drawPath(
             path = shadowPath,
             color = CrateColors.InkOutline.copy(alpha = shadowAlpha)
         )
 
-        // 底座 4×4 浅牛皮纸组装标线框。
         val basePath = scratch.pathA
         basePath.reset()
         IsometricMath.project(0f, 0f, 0f, originX, originY, voxelUnit, voxelUnit, scratch.pt)
@@ -235,31 +271,19 @@ object AcrylicVoxelCubeRenderer {
 
         drawScope.drawPath(
             path = basePath,
-            color = CrateColors.KraftPaperDeep.copy(alpha = 0.55f * alphaScale)
+            color = CrateColors.KraftPaperDeep.copy(alpha = 0.65f * alphaScale)
         )
         drawScope.drawPath(
             path = basePath,
-            color = CrateColors.CardboardDark.copy(alpha = 0.45f * alphaScale),
-            style = Stroke(width = 1.5f)
+            color = CrateColors.InkOutline.copy(alpha = 0.45f * alphaScale),
+            style = Stroke(width = 1.8f, join = StrokeJoin.Round)
         )
     }
 
     /**
-     * 绘制单个具备半透明亚克力玻璃质感的等轴测体素方块。
-     *
-     * @param drawScope Canvas 绘制作用域。
-     * @param gx 网格 X（`0..3`）。
-     * @param gy 网格 Y（`0..3`）。
-     * @param gz 网格 Z（`0..3`）。
-     * @param scale 弹性缩放比例。
-     * @param baseColor 亚克力主色。
-     * @param originX 立方体投影原点 X。
-     * @param originY 立方体投影原点 Y。
-     * @param voxelUnit 体素边长。
-     * @param scratch 零分配绘制缓冲区。
-     * @param alphaScale 全局透明度。
+     * 绘制单个厚实卡通亚克力体素块（饱满不透明核心 + 顶面玻璃高光 + 亮白棱边 + 墨线描边）。
      */
-    private fun drawAcrylicVoxel(
+    private fun drawSolidCartoonAcrylicVoxel(
         drawScope: DrawScope,
         gx: Float,
         gy: Float,
@@ -272,8 +296,7 @@ object AcrylicVoxelCubeRenderer {
         scratch: IsoDrawScratch,
         alphaScale: Float
     ) {
-        // 留出极细微的亚克力块拼接缝隙（0.94），让 64 颗独立像素块颗粒感清晰可见。
-        val half = 0.47f * scale
+        val half = 0.485f * scale
         val cx = gx + 0.5f
         val cy = gy + 0.5f
         val cz = gz + 0.5f
@@ -285,9 +308,6 @@ object AcrylicVoxelCubeRenderer {
         val z0 = cz - half
         val z1 = cz + half
 
-        // 投影可见 7 个关键顶点（顶面 4 点 + 底面可见 3 点）到 scratch.corners：
-        // 0: topBack(x0,y0,z1), 1: topLeft(x1,y0,z1), 2: topFront(x1,y1,z1), 3: topRight(x0,y1,z1)
-        // 4: botLeft(x1,y0,z0), 5: botFront(x1,y1,z0), 6: botRight(x0,y1,z0)
         val c = scratch.corners
         projectCorner(x0, y0, z1, originX, originY, voxelUnit, c, 0)
         projectCorner(x1, y0, z1, originX, originY, voxelUnit, c, 2)
@@ -297,8 +317,8 @@ object AcrylicVoxelCubeRenderer {
         projectCorner(x1, y1, z0, originX, originY, voxelUnit, c, 10)
         projectCorner(x0, y1, z0, originX, originY, voxelUnit, c, 12)
 
-        // 1. 左侧面（朝向左前：topLeft -> topFront -> botFront -> botLeft）中调半透明亚克力。
-        val leftFaceColor = IsometricMath.lighten(baseColor, 0.05f, alpha = 0.78f * alphaScale)
+        // 1. 左侧面（朝向左前）：饱满高饱和实心中调。
+        val leftFaceColor = IsometricMath.lighten(baseColor, 0.04f, alpha = 0.96f * alphaScale)
         val path = scratch.pathA
         path.reset()
         path.moveTo(c[2], c[3])
@@ -308,8 +328,21 @@ object AcrylicVoxelCubeRenderer {
         path.close()
         drawScope.drawPath(path = path, color = leftFaceColor)
 
-        // 2. 右侧面（朝向右前：topFront -> topRight -> botRight -> botFront）深邃亚克力折射面。
-        val rightFaceColor = IsometricMath.darken(baseColor, 0.24f, alpha = 0.84f * alphaScale)
+        // 左侧面玻璃光泽斜带（严格在左侧面四角内线性插值）。
+        val leftSheen = scratch.pathB
+        leftSheen.reset()
+        leftSheen.moveTo(c[2], c[3])
+        leftSheen.lineTo(c[2] + (c[4] - c[2]) * 0.5f, c[3] + (c[5] - c[3]) * 0.5f)
+        leftSheen.lineTo(c[8] + (c[10] - c[8]) * 0.5f, c[9] + (c[11] - c[9]) * 0.5f)
+        leftSheen.lineTo(c[8], c[9])
+        leftSheen.close()
+        drawScope.drawPath(
+            path = leftSheen,
+            color = Color.White.copy(alpha = 0.16f * alphaScale)
+        )
+
+        // 2. 右侧面（朝向右前）：厚实深调阴影面。
+        val rightFaceColor = IsometricMath.darken(baseColor, 0.24f, alpha = 0.98f * alphaScale)
         path.reset()
         path.moveTo(c[4], c[5])
         path.lineTo(c[6], c[7])
@@ -318,8 +351,8 @@ object AcrylicVoxelCubeRenderer {
         path.close()
         drawScope.drawPath(path = path, color = rightFaceColor)
 
-        // 3. 顶面（topBack -> topLeft -> topFront -> topRight）最亮镜面亚克力。
-        val topFaceColor = IsometricMath.lighten(baseColor, 0.42f, alpha = 0.86f * alphaScale)
+        // 3. 顶面：明亮通透的卡通亚克力高光面。
+        val topFaceColor = IsometricMath.lighten(baseColor, 0.30f, alpha = 0.98f * alphaScale)
         path.reset()
         path.moveTo(c[0], c[1])
         path.lineTo(c[2], c[3])
@@ -328,48 +361,44 @@ object AcrylicVoxelCubeRenderer {
         path.close()
         drawScope.drawPath(path = path, color = topFaceColor)
 
-        // 4. 亚克力顶面对角玻璃高光反射带。
+        // 4. 顶面锐利对角镜面反光三角（严格沿顶面两条邻边线性插值，绝不越出体素边界）。
         val sheenPath = scratch.pathB
         sheenPath.reset()
-        val mx0 = (c[0] + c[2]) * 0.5f
-        val my0 = (c[1] + c[3]) * 0.5f
-        val mx1 = (c[0] + c[6]) * 0.5f
-        val my1 = (c[1] + c[7]) * 0.5f
         sheenPath.moveTo(c[0], c[1])
-        sheenPath.lineTo(mx0, my0)
-        sheenPath.lineTo(mx1, my1)
+        sheenPath.lineTo(c[0] + (c[2] - c[0]) * 0.58f, c[1] + (c[3] - c[1]) * 0.58f)
+        sheenPath.lineTo(c[0] + (c[6] - c[0]) * 0.58f, c[1] + (c[7] - c[1]) * 0.58f)
         sheenPath.close()
         drawScope.drawPath(
             path = sheenPath,
-            color = Color.White.copy(alpha = 0.48f * alphaScale)
+            color = Color.White.copy(alpha = 0.52f * alphaScale)
         )
 
-        // 5. 晶莹白色内棱边高光（Y 字前棱 + 顶面亮边）。
-        val rimHighlight = Color.White.copy(alpha = 0.62f * alphaScale)
+        // 5. 厚实亮白亚克力内棱边高光（Y 字前棱）。
+        val rimHighlight = Color.White.copy(alpha = 0.72f * alphaScale)
         drawScope.drawLine(
             color = rimHighlight,
             start = Offset(c[2], c[3]),
             end = Offset(c[4], c[5]),
-            strokeWidth = 1.2f,
+            strokeWidth = 1.45f,
             cap = StrokeCap.Round
         )
         drawScope.drawLine(
             color = rimHighlight,
             start = Offset(c[4], c[5]),
             end = Offset(c[6], c[7]),
-            strokeWidth = 1.2f,
+            strokeWidth = 1.45f,
             cap = StrokeCap.Round
         )
         drawScope.drawLine(
-            color = Color.White.copy(alpha = 0.45f * alphaScale),
+            color = Color.White.copy(alpha = 0.54f * alphaScale),
             start = Offset(c[4], c[5]),
             end = Offset(c[10], c[11]),
-            strokeWidth = 1.1f,
+            strokeWidth = 1.3f,
             cap = StrokeCap.Round
         )
 
-        // 6. 极细暗色亚克力外框，增强像素块清晰轮廓。
-        val edgeColor = IsometricMath.darken(baseColor, 0.52f, alpha = 0.42f * alphaScale)
+        // 6. 清晰卡通墨线外轮廓（柔和墨色，保留每块像素颗粒边界）。
+        val inkEdge = CrateColors.InkOutline.copy(alpha = 0.55f * alphaScale)
         path.reset()
         path.moveTo(c[0], c[1])
         path.lineTo(c[2], c[3])
@@ -380,13 +409,50 @@ object AcrylicVoxelCubeRenderer {
         path.close()
         drawScope.drawPath(
             path = path,
-            color = edgeColor,
-            style = Stroke(width = 1.0f, join = StrokeJoin.Round)
+            color = inkEdge,
+            style = Stroke(width = 1.25f, join = StrokeJoin.Round)
         )
     }
 
     /**
-     * 辅助函数：将单个顶点投影写入 [corners] 数组的指定偏移。
+     * 为已基本成型的 4×4×4 立方体勾勒厚实的卡通外六边形墨线描边。
+     */
+    private fun drawAssembledOuterInkOutline(
+        drawScope: DrawScope,
+        originX: Float,
+        originY: Float,
+        voxelUnit: Float,
+        scratch: IsoDrawScratch,
+        alphaScale: Float
+    ) {
+        val d = AcrylicVoxelCubeState.GRID_DIM.toFloat()
+        val c = scratch.corners
+        projectCorner(0f, 0f, d, originX, originY, voxelUnit, c, 0)
+        projectCorner(d, 0f, d, originX, originY, voxelUnit, c, 2)
+        projectCorner(d, 0f, 0f, originX, originY, voxelUnit, c, 4)
+        projectCorner(d, d, 0f, originX, originY, voxelUnit, c, 6)
+        projectCorner(0f, d, 0f, originX, originY, voxelUnit, c, 8)
+        projectCorner(0f, d, d, originX, originY, voxelUnit, c, 10)
+
+        val outline = scratch.pathC
+        outline.reset()
+        outline.moveTo(c[0], c[1])
+        outline.lineTo(c[2], c[3])
+        outline.lineTo(c[4], c[5])
+        outline.lineTo(c[6], c[7])
+        outline.lineTo(c[8], c[9])
+        outline.lineTo(c[10], c[11])
+        outline.close()
+
+        drawScope.drawPath(
+            path = outline,
+            color = CrateColors.InkOutline.copy(alpha = 0.88f * alphaScale),
+            style = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+
+    /**
+     * 将单个 3D 顶点投影写入 [corners] 数组的指定偏移。
      */
     private fun projectCorner(
         gx: Float,

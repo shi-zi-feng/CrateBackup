@@ -60,11 +60,13 @@ cargo test
 # 交叉编译 Android ABI 动态库
 cargo build --release --target aarch64-linux-android
 cargo build --release --target armv7-linux-androideabi
+cargo build --release --target x86_64-linux-android
 ```
 
 将编译生成的 `libcratebackup_core.so` 分别复制到：
 - `app/src/main/jniLibs/arm64-v8a/libcratebackup_core.so`
 - `app/src/main/jniLibs/armeabi-v7a/libcratebackup_core.so`
+- `app/src/main/jniLibs/x86_64/libcratebackup_core.so`
 
 ### 2. 构建 Android APK 与运行单元测试
 

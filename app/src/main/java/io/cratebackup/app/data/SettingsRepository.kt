@@ -6,11 +6,14 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.FtpConfig
 import java.io.File
 import java.io.IOException
 import java.util.Base64
@@ -63,20 +66,25 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * 完成首次启动引导（OOBE），持久化用户选择的模式与可选备份目录。
+     * 完成首次启动引导（OOBE），持久化用户选择的模式、可选主题风格与备份目录。
      *
      * @param mode 用户选定的备份模式（Root 或无 Root）。
      * @param customDirPath 可选自定义本地路径；为空时保留默认路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
+     * @param themeStyle 可选界面主题风格；非空时一并持久化。
      */
     suspend fun completeOobe(
         mode: BackupMode,
         customDirPath: String?,
-        treeUri: String?
+        treeUri: String?,
+        themeStyle: AppThemeStyle? = null
     ) {
         context.crateBackupDataStore.edit { prefs ->
             prefs[KEY_OOBE_COMPLETED] = true
             prefs[KEY_BACKUP_MODE] = mode.name
+            if (themeStyle != null) {
+                prefs[KEY_THEME_STYLE] = themeStyle.name
+            }
             if (!customDirPath.isNullOrBlank()) {
                 prefs[KEY_BACKUP_DIR_PATH] = customDirPath.trim()
             } else if (prefs[KEY_BACKUP_DIR_PATH].isNullOrBlank()) {
@@ -87,6 +95,49 @@ class SettingsRepository(private val context: Context) {
             } else {
                 prefs.remove(KEY_BACKUP_DIR_TREE_URI)
             }
+        }
+    }
+
+    /**
+     * 更新界面主题风格（卡通纸箱工坊 / Material Design 3），支持 OOBE 与设置页实时切换。
+     *
+     * @param style 目标主题风格枚举。
+     */
+    suspend fun updateThemeStyle(style: AppThemeStyle) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_THEME_STYLE] = style.name
+        }
+    }
+
+    /**
+     * 更新增量备份开关（启用后使用 Rust BLAKE3 文件指纹差异打包）。
+     *
+     * @param enabled 是否启用增量备份。
+     */
+    suspend fun updateIncrementalEnabled(enabled: Boolean) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_INCREMENTAL_ENABLED] = enabled
+        }
+    }
+
+    /**
+     * 持久化远程 FTP 备份服务器配置；密码采用显式 UTF-8 Base64 编码存储且绝不写入日志。
+     *
+     * @param config 新的 FTP 配置对象。
+     */
+    suspend fun updateFtpConfig(config: FtpConfig) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_FTP_HOST] = config.host.trim()
+            prefs[KEY_FTP_PORT] = config.port.coerceIn(1, 65535)
+            prefs[KEY_FTP_USERNAME] = config.username.trim()
+            if (config.password.isEmpty()) {
+                prefs.remove(KEY_FTP_PASSWORD_B64)
+            } else {
+                prefs[KEY_FTP_PASSWORD_B64] = Base64.getEncoder()
+                    .encodeToString(config.password.toByteArray(Charsets.UTF_8))
+            }
+            prefs[KEY_FTP_REMOTE_DIR] = config.remoteDir.trim().ifBlank { "/CrateBackup" }
+            prefs[KEY_FTP_AUTO_UPLOAD] = config.autoUploadAfterBackup
         }
     }
 
@@ -188,6 +239,29 @@ class SettingsRepository(private val context: Context) {
             }
             .orEmpty()
 
+        val themeStyle = runCatching {
+            AppThemeStyle.valueOf(
+                prefs[KEY_THEME_STYLE] ?: AppThemeStyle.CARTOON_CRAFT.name
+            )
+        }.getOrDefault(AppThemeStyle.CARTOON_CRAFT)
+
+        val decodedFtpPassword = prefs[KEY_FTP_PASSWORD_B64]
+            ?.let { encoded ->
+                runCatching {
+                    String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+                }.getOrDefault("")
+            }
+            .orEmpty()
+
+        val ftpConfig = FtpConfig(
+            host = prefs[KEY_FTP_HOST].orEmpty(),
+            port = (prefs[KEY_FTP_PORT] ?: 21).coerceIn(1, 65535),
+            username = prefs[KEY_FTP_USERNAME].orEmpty(),
+            password = decodedFtpPassword,
+            remoteDir = prefs[KEY_FTP_REMOTE_DIR]?.takeIf { it.isNotBlank() } ?: "/CrateBackup",
+            autoUploadAfterBackup = prefs[KEY_FTP_AUTO_UPLOAD] ?: false
+        )
+
         return BackupSettings(
             oobeCompleted = prefs[KEY_OOBE_COMPLETED] ?: false,
             mode = mode,
@@ -196,7 +270,10 @@ class SettingsRepository(private val context: Context) {
             compressionLevel = compressionLevel,
             encryptionEnabled = prefs[KEY_ENCRYPTION_ENABLED] ?: false,
             defaultPassphrase = decodedPassphrase,
-            includeSystemApps = prefs[KEY_INCLUDE_SYSTEM_APPS] ?: false
+            includeSystemApps = prefs[KEY_INCLUDE_SYSTEM_APPS] ?: false,
+            themeStyle = themeStyle,
+            incrementalEnabled = prefs[KEY_INCREMENTAL_ENABLED] ?: false,
+            ftpConfig = ftpConfig
         )
     }
 
@@ -209,5 +286,13 @@ class SettingsRepository(private val context: Context) {
         private val KEY_ENCRYPTION_ENABLED = booleanPreferencesKey("encryption_enabled")
         private val KEY_DEFAULT_PASSPHRASE_B64 = stringPreferencesKey("default_passphrase_b64")
         private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
+        private val KEY_THEME_STYLE = stringPreferencesKey("theme_style")
+        private val KEY_INCREMENTAL_ENABLED = booleanPreferencesKey("incremental_enabled")
+        private val KEY_FTP_HOST = stringPreferencesKey("ftp_host")
+        private val KEY_FTP_PORT = intPreferencesKey("ftp_port")
+        private val KEY_FTP_USERNAME = stringPreferencesKey("ftp_username")
+        private val KEY_FTP_PASSWORD_B64 = stringPreferencesKey("ftp_password_b64")
+        private val KEY_FTP_REMOTE_DIR = stringPreferencesKey("ftp_remote_dir")
+        private val KEY_FTP_AUTO_UPLOAD = booleanPreferencesKey("ftp_auto_upload")
     }
 }

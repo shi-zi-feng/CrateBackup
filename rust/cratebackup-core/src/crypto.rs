@@ -40,8 +40,8 @@ pub const NONCE_LEN: usize = 12;
 /// Poly1305 认证标签长度（字节）。
 const AEAD_TAG_LEN: usize = 16;
 
-/// 每个加密分帧的最大明文块大小（64 KiB）。
-const PLAINTEXT_CHUNK_SIZE: usize = 64 * 1024;
+/// 每个加密分帧的最大明文块大小（256 KiB，降低系统调用与 AEAD 分帧开销）。
+const PLAINTEXT_CHUNK_SIZE: usize = 256 * 1024;
 
 /// 单个加密分帧允许的最大密文长度（防止恶意损坏头导致超大内存分配）。
 const MAX_CIPHERTEXT_FRAME_LEN: usize = PLAINTEXT_CHUNK_SIZE + AEAD_TAG_LEN + 1024;

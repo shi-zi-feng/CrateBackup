@@ -1,28 +1,45 @@
 package io.cratebackup.app.viewmodel
 
 import io.cratebackup.app.domain.ActiveBackupState
+import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppCategory
 import io.cratebackup.app.domain.AppItem
+import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.BackupSettings
+import io.cratebackup.app.domain.BenchmarkUiState
+import io.cratebackup.app.domain.FtpUiState
+import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.RestoreUiState
+import io.cratebackup.app.domain.SortDirection
 
 /**
  * CrateBackup 全局界面状态快照（单一数据源）。
  *
  * 由 [CrateBackupViewModel] 统一维护并通过 `StateFlow` 暴露给所有 Compose 页面消费。
  *
- * @property settings 当前持久化的全局备份设置（含 OOBE 完成状态、模式、压缩等级与加密配置）。
+ * @property settings 当前持久化的全局备份设置（含 OOBE 完成状态、模式、压缩等级、主题风格与加密配置）。
  * @property rootAvailable 当前设备是否检测到可用 Root（`su`）权限。
  * @property apps 设备上扫描到的可备份应用列表（含主空间用户应用、多用户分身应用及系统应用）。
- * @property isLoadingApps 是否正在扫描已安装应用与提取图标色板。
+ * @property isLoadingApps 是否正在扫描已安装应用列表。
  * @property selectedPackages 用户当前在工坊中勾选待备份的应用唯一键（`app.appKey`，即 `"$userId:$packageName"`）集合。
+ * @property appBackupScopes 按应用 `appKey` 记录的细粒度备份内容配置（本体 / 数据开关覆盖映射）。
  * @property searchQuery 应用搜索框当前的过滤关键词。
  * @property selectedCategory 当前工坊顶部选中的应用分类过滤器。
+ * @property sortField 当前应用列表的排序字段（默认按大小）。
+ * @property sortDirection 当前应用列表的排序方向（默认降序）。
  * @property availableUsers 当前设备检测到的 Android 用户空间列表（`userId` 到中文空间标签的映射）。
  * @property activeBackup 正在执行的批量打包流水线状态与 2.5D 动画驱动数据。
  * @property archives 纸箱仓库中的所有归档记录（按创建时间倒序）。
- * @property restoreState 纸箱仓库当前的还原任务进度状态。
+ * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序，兼容无 `sessionId` 的旧归档）。
+ * @property activeRestoreSessionId 当前已点开准备批量还原的批次会话 ID。
+ * @property selectedRestoreIds 当前还原批次内已勾选待还原的归档 ID 集合（打开批次时默认全选）。
+ * @property restoreState 纸箱仓库单条或批量还原任务的实时进度状态。
+ * @property lanState 局域网自动发现与 P2P 互传状态。
+ * @property ftpState 远程 FTP 连接测试与上传/下载状态。
+ * @property benchmarkState 性能实验室（Benchmark Lab）压测状态与结果。
  * @property rustEngineVersion Rust 原生引擎版本号与算法描述。
  * @property toastMessage 一次性提示消息（展示后由 UI 调用 `clearToast()` 消费）。
  */
@@ -32,12 +49,35 @@ data class CrateBackupUiState(
     val apps: List<AppItem> = emptyList(),
     val isLoadingApps: Boolean = false,
     val selectedPackages: Set<String> = emptySet(),
+    val appBackupScopes: Map<String, AppBackupScope> = emptyMap(),
     val searchQuery: String = "",
     val selectedCategory: AppCategory = AppCategory.ALL,
+    val sortField: AppSortField = AppSortField.SIZE,
+    val sortDirection: SortDirection = SortDirection.DESC,
     val availableUsers: List<Pair<Int, String>> = listOf(0 to "主空间"),
     val activeBackup: ActiveBackupState = ActiveBackupState(),
     val archives: List<ArchiveRecord> = emptyList(),
+    val backupSessions: List<BackupSession> = emptyList(),
+    val activeRestoreSessionId: String? = null,
+    val selectedRestoreIds: Set<String> = emptySet(),
     val restoreState: RestoreUiState = RestoreUiState(),
+    val lanState: LanTransferState = LanTransferState(),
+    val ftpState: FtpUiState = FtpUiState(),
+    val benchmarkState: BenchmarkUiState = BenchmarkUiState(),
     val rustEngineVersion: String = "",
     val toastMessage: String? = null
-)
+) {
+
+    /**
+     * 获取指定应用实例当前生效的备份内容范围（若未单独设置，则默认开启本体，并在 Root 模式下默认开启数据）。
+     *
+     * @param appKey 应用多用户唯一键（`"$userId:$packageName"`）。
+     * @return 该应用的 [AppBackupScope]。
+     */
+    fun scopeFor(appKey: String): AppBackupScope {
+        return appBackupScopes[appKey] ?: AppBackupScope(
+            includeApk = true,
+            includeData = settings.mode == BackupMode.ROOT
+        )
+    }
+}

@@ -1,33 +1,54 @@
 package io.cratebackup.app.viewmodel
 
 import android.app.Application
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.InstalledAppScanner
+import io.cratebackup.app.data.LanDiscoveryManager
+import io.cratebackup.app.data.PreparedAppStaging
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
 import io.cratebackup.app.domain.ActiveBackupState
+import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppCategory
 import io.cratebackup.app.domain.AppItem
+import io.cratebackup.app.domain.AppSortField
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.BackupStage
+import io.cratebackup.app.domain.BenchmarkUiState
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.FtpConfig
+import io.cratebackup.app.domain.FtpUiState
+import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.RestoreStage
 import io.cratebackup.app.domain.RestoreUiState
+import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.nativebridge.BackupProgressCallback
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.random.Random
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -49,6 +70,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         File(application.filesDir, "cratebackup_catalog.json")
     )
     private val safMirrorHelper = SafMirrorHelper(application)
+    private val lanDiscoveryManager = LanDiscoveryManager(application, nativeEngine)
     private val pipelineRepository = BackupPipelineRepository(
         workCacheDir = File(application.cacheDir, "cratebackup_work"),
         nativeEngine = nativeEngine,
@@ -60,6 +82,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _uiState = MutableStateFlow(
         CrateBackupUiState(
+            lanState = LanTransferState(
+                localIp = LanDiscoveryManager.resolveLocalIpv4(),
+                pairingCode = Random.nextInt(100_000, 999_999).toString()
+            ),
             rustEngineVersion = nativeEngine.engineVersion()
         )
     )
@@ -71,6 +97,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     private var backupJob: Job? = null
     private var currentCancelFlagFile: File? = null
+    private var batchRestoreJob: Job? = null
+    private var currentRestoreCancelFlagFile: File? = null
+    private var dataSizeJob: Job? = null
+    private var lanScanJob: Job? = null
+    private var lanReceiveJob: Job? = null
+    private var lanBeaconJob: Job? = null
+    private var currentLanCancelFlagFile: File? = null
+    private var ftpTransferJob: Job? = null
+    private var benchmarkJob: Job? = null
     private var lastIncludeSystemApps: Boolean? = null
 
     init {
@@ -102,17 +137,37 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 完成首次启动引导（OOBE），保存模式与可选备份目录并进入主工坊。
+     * 完成首次启动引导（OOBE），保存模式、主题风格与可选备份目录并进入主工坊。
      *
      * @param mode 用户选择的备份模式（Root 或无 Root）。
      * @param customDirPath 可选自定义本地路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
+     * @param themeStyle 用户选定的界面主题风格（默认取当前配置值）。
      */
-    fun completeOobe(mode: BackupMode, customDirPath: String?, treeUri: String?) {
+    fun completeOobe(
+        mode: BackupMode,
+        customDirPath: String?,
+        treeUri: String?,
+        themeStyle: AppThemeStyle = uiState.value.settings.themeStyle
+    ) {
         viewModelScope.launch {
-            settingsRepository.completeOobe(mode, customDirPath, treeUri)
+            settingsRepository.completeOobe(mode, customDirPath, treeUri, themeStyle)
             val modeLabel = if (mode == BackupMode.ROOT) "Root 全量模式" else "无 Root 轻享模式"
             _uiState.update { it.copy(toastMessage = "已进入 CrateBackup 工坊 · $modeLabel") }
+        }
+    }
+
+    /**
+     * 立即切换并持久化界面主题风格（支持 OOBE 第一步实时预览与设置页随时切换）。
+     *
+     * @param style 目标主题风格（卡通纸箱工坊或 Material Design 3）。
+     */
+    fun updateThemeStyle(style: AppThemeStyle) {
+        _uiState.update { state ->
+            state.copy(settings = state.settings.copy(themeStyle = style))
+        }
+        viewModelScope.launch {
+            settingsRepository.updateThemeStyle(style)
         }
     }
 
@@ -131,9 +186,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 在后台重新扫描已安装应用（含多用户分身与按需包含的系统应用）并提取图标亚克力主色板。
+     * 两阶段高性能扫描已安装应用列表：
+     * 1. 第一阶段瞬间加载包元数据与 APK 本体大小（不解码图标），立即解除加载态供用户浏览；
+     * 2. 第二阶段在 `Dispatchers.IO` 后台异步批量执行 `du -sk`（Root）或外部目录统计（非 Root），
+     *    完成后平滑回填每个应用的准确 `dataSizeBytes` 与 `estimatedSizeBytes`。
      */
     fun refreshApps() {
+        dataSizeJob?.cancel()
         viewModelScope.launch {
             _uiState.update { it.copy(isLoadingApps = true) }
             val snapshot = _uiState.value
@@ -158,6 +217,30 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         selectedPackages = state.selectedPackages.intersect(validKeys)
                     )
                 }
+
+                // 第二阶段：后台异步测量真实应用数据体积（单次 su du -sk），绝不阻塞首屏滚动
+                dataSizeJob = viewModelScope.launch(Dispatchers.IO) {
+                    val measuredSizes = runCatching {
+                        if (rootReady) {
+                            rootShellHelper.measureAllAppsDataSizesBatched(
+                                scanResult.availableUsers.map { it.first }
+                            )
+                        } else {
+                            appScanner.measureNonRootExternalDataSizes(scanResult.apps)
+                        }
+                    }.getOrDefault(emptyMap())
+
+                    _uiState.update { state ->
+                        val updatedApps = state.apps.map { app ->
+                            val dataBytes = measuredSizes[app.appKey] ?: 0L
+                            app.copy(
+                                dataSizeBytes = dataBytes,
+                                estimatedSizeBytes = app.apkSizeBytes + dataBytes
+                            )
+                        }
+                        state.copy(apps = updatedApps)
+                    }
+                }
             } else {
                 _uiState.update { it.copy(isLoadingApps = false) }
             }
@@ -165,12 +248,32 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 重新从本地索引加载纸箱仓库中的全部历史归档记录。
+     * 重新从本地索引加载纸箱仓库中的全部历史归档记录并重新聚合备份批次列表。
      */
     fun refreshArchives() {
         viewModelScope.launch {
             val records = catalogStore.loadRecords(pruneMissing = true)
-            _uiState.update { it.copy(archives = records) }
+            updateArchivesState(records)
+        }
+    }
+
+    /**
+     * 同步更新平铺归档列表、按批次聚合的 [BackupSession] 列表，并裁剪已失效的还原勾选 ID。
+     *
+     * @param records 最新归档记录列表。
+     */
+    private fun updateArchivesState(records: List<ArchiveRecord>) {
+        val sessions = groupArchivesIntoSessions(records)
+        val validIds = records.mapTo(HashSet()) { it.id }
+        _uiState.update { state ->
+            val activeSessionStillExists = state.activeRestoreSessionId != null &&
+                sessions.any { it.sessionId == state.activeRestoreSessionId }
+            state.copy(
+                archives = records,
+                backupSessions = sessions,
+                activeRestoreSessionId = if (activeSessionStillExists) state.activeRestoreSessionId else null,
+                selectedRestoreIds = state.selectedRestoreIds.intersect(validIds)
+            )
         }
     }
 
@@ -181,6 +284,38 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
+    }
+
+    /**
+     * 更新应用列表的排序字段（按大小或按名称）。
+     *
+     * @param field 目标排序字段。
+     */
+    fun updateSortField(field: AppSortField) {
+        _uiState.update { it.copy(sortField = field) }
+    }
+
+    /**
+     * 显式更新应用列表的排序方向（降序或升序）。
+     *
+     * @param direction 目标排序方向。
+     */
+    fun updateSortDirection(direction: SortDirection) {
+        _uiState.update { it.copy(sortDirection = direction) }
+    }
+
+    /**
+     * 在降序与升序之间一键切换应用列表的排序方向。
+     */
+    fun toggleSortDirection() {
+        _uiState.update { state ->
+            val next = if (state.sortDirection == SortDirection.DESC) {
+                SortDirection.ASC
+            } else {
+                SortDirection.DESC
+            }
+            state.copy(sortDirection = next)
+        }
     }
 
     /**
@@ -239,6 +374,71 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
+     * 切换单个应用是否备份「APP本体（APK）」。
+     *
+     * 若取消本体将导致本体与数据同时为 `false`，则阻止取消并提示“至少保留本体或数据其中一项”。
+     *
+     * @param appKey 目标应用多用户唯一键（`"$userId:$packageName"`）。
+     */
+    fun toggleAppBackupApk(appKey: String) {
+        if (_uiState.value.activeBackup.isRunning) return
+        _uiState.update { state ->
+            val current = state.scopeFor(appKey)
+            val nextApk = !current.includeApk
+            if (!nextApk && !current.includeData) {
+                return@update state.copy(toastMessage = "至少保留本体或数据其中一项")
+            }
+            state.copy(
+                appBackupScopes = state.appBackupScopes + (appKey to current.copy(includeApk = nextApk))
+            )
+        }
+    }
+
+    /**
+     * 切换单个应用是否备份「APP数据」。
+     *
+     * 若取消数据将导致本体与数据同时为 `false`，则阻止取消并提示“至少保留本体或数据其中一项”。
+     *
+     * @param appKey 目标应用多用户唯一键（`"$userId:$packageName"`）。
+     */
+    fun toggleAppBackupData(appKey: String) {
+        if (_uiState.value.activeBackup.isRunning) return
+        _uiState.update { state ->
+            val current = state.scopeFor(appKey)
+            val nextData = !current.includeData
+            if (!current.includeApk && !nextData) {
+                return@update state.copy(toastMessage = "至少保留本体或数据其中一项")
+            }
+            state.copy(
+                appBackupScopes = state.appBackupScopes + (appKey to current.copy(includeData = nextData))
+            )
+        }
+    }
+
+    /**
+     * 为当前分类及搜索条件下的所有可见应用一键批量设置备份内容预设（如本体+数据 / 仅数据 / 仅本体）。
+     *
+     * @param includeApk 是否包含 APP 本体。
+     * @param includeData 是否包含 APP 数据。
+     */
+    fun applyScopeToVisibleApps(includeApk: Boolean, includeData: Boolean) {
+        if (_uiState.value.activeBackup.isRunning) return
+        if (!includeApk && !includeData) {
+            _uiState.update { it.copy(toastMessage = "至少保留本体或数据其中一项") }
+            return
+        }
+        _uiState.update { state ->
+            val visibleApps = filterApps(state.apps, state.selectedCategory, state.searchQuery)
+            val updatedScopes = state.appBackupScopes.toMutableMap()
+            val targetScope = AppBackupScope(includeApk = includeApk, includeData = includeData)
+            visibleApps.forEach { app ->
+                updatedScopes[app.appKey] = targetScope
+            }
+            state.copy(appBackupScopes = updatedScopes)
+        }
+    }
+
+    /**
      * 启动对当前已勾选应用实例的批量打包备份任务。
      *
      * 主空间（User 0）与分身空间（如 User 999）的应用按各自 `appKey` 独立打包；
@@ -276,27 +476,71 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val cancelFlag = File(cancelDir, "cancel_${System.currentTimeMillis()}.flag")
         currentCancelFlagFile = cancelFlag
 
+        val resolvedScopes = selectedApps.associate { it.appKey to snapshot.scopeFor(it.appKey) }
+        val batchStartMs = System.currentTimeMillis()
+        val sessionId = "batch_$batchStartMs"
+        val sessionLabel = SimpleDateFormat("yyyy-MM-dd HH:mm 备份", Locale.getDefault())
+            .format(Date(batchStartMs))
+
         backupJob = viewModelScope.launch {
+            // 仅对本次选中的应用懒加载提取 4×4 图标像素色阵，避免扫描阶段解码上千个图标
+            val enrichedApps = appScanner.enrichSelectedAppsIcons(selectedApps)
+            val enrichedMap = enrichedApps.associateBy { it.appKey }
+            _uiState.update { state ->
+                state.copy(apps = state.apps.map { enrichedMap[it.appKey] ?: it })
+            }
+
             val completed = LinkedHashSet<String>()
             val failed = LinkedHashMap<String, String>()
             var cancelled = false
+            var batchProcessedBytes = 0L
+            var batchCompressedBytes = 0L
+            val batchEstimatedTotalBytes = enrichedApps.sumOf { app ->
+                val sc = resolvedScopes[app.appKey] ?: AppBackupScope()
+                val apkPart = if (sc.includeApk) app.apkSizeBytes else 0L
+                val dataPart = if (sc.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L
+                (apkPart + dataPart).coerceAtLeast(0L)
+            }
+            var nextStagingDeferred: Deferred<PreparedAppStaging>? = null
 
             try {
-                for ((idx, app) in selectedApps.withIndex()) {
+                for ((idx, app) in enrichedApps.withIndex()) {
                     if (cancelFlag.exists()) {
                         cancelled = true
                         break
                     }
 
+                    // 若上一应用打包完成后已并发预热当前应用，直接复用其暂存结果
+                    val preStaged = nextStagingDeferred?.await()
+                    nextStagingDeferred = null
+
+                    val currentScope = resolvedScopes[app.appKey] ?: AppBackupScope()
+                    val nextApp = enrichedApps.getOrNull(idx + 1)
+                    val nextScope = nextApp?.let { resolvedScopes[it.appKey] ?: AppBackupScope() }
                     val outcome = pipelineRepository.backupSingleApp(
                         app = app,
                         index = idx + 1,
-                        totalApps = selectedApps.size,
+                        totalApps = enrichedApps.size,
                         settings = settings,
                         effectivePassphrase = effectivePassphrase,
                         cancelFlagFile = cancelFlag,
                         completedPackages = completed.toSet(),
                         failedPackages = failed.toMap(),
+                        sessionId = sessionId,
+                        sessionLabel = sessionLabel,
+                        scope = currentScope,
+                        preStaged = preStaged,
+                        onPackingComplete = {
+                            if (nextApp != null && !cancelFlag.exists() && nextStagingDeferred == null) {
+                                nextStagingDeferred = async(Dispatchers.IO) {
+                                    pipelineRepository.prepareAppStaging(
+                                        nextApp,
+                                        settings,
+                                        nextScope ?: AppBackupScope()
+                                    )
+                                }
+                            }
+                        },
                         onStateUpdate = { activeState ->
                             _uiState.update { it.copy(activeBackup = activeState) }
                         }
@@ -307,47 +551,50 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         break
                     } else if (outcome.record != null) {
                         completed.add(app.appKey)
+                        batchProcessedBytes += outcome.sourceBytesProcessed.coerceAtLeast(0L)
+                        batchCompressedBytes += outcome.record.archiveSizeBytes.coerceAtLeast(0L)
                         val updatedArchives = catalogStore.loadRecords(pruneMissing = true)
-                        _uiState.update { it.copy(archives = updatedArchives) }
+                        updateArchivesState(updatedArchives)
                     } else {
                         failed[app.appKey] = outcome.error ?: "未知错误"
                     }
                 }
 
-                val finalStage = when {
-                    cancelled -> BackupStage.CANCELLED
-                    completed.isEmpty() && failed.isNotEmpty() -> BackupStage.FAILED
-                    else -> BackupStage.COMPLETED
+                val elapsedSec = ((System.currentTimeMillis() - batchStartMs).coerceAtLeast(1L)) / 1000.0
+                val avgSpeed = if (batchProcessedBytes > 0L) {
+                    (batchProcessedBytes / elapsedSec).toLong()
+                } else {
+                    0L
                 }
-                val summaryMessage = when (finalStage) {
-                    BackupStage.CANCELLED -> "已取消打包（已完成 ${completed.size}/${selectedApps.size}）"
-                    BackupStage.FAILED -> "打包失败（${failed.values.firstOrNull() ?: "请检查存储与权限"}）"
-                    else -> if (failed.isEmpty()) {
-                        "全部 ${completed.size} 个应用已封箱归档完成"
-                    } else {
-                        "完成 ${completed.size} 个，失败 ${failed.size} 个"
-                    }
-                }
+                val batchTotalBytes = batchProcessedBytes.coerceAtLeast(batchEstimatedTotalBytes)
+
+                val terminalState = buildBatchTerminalState(
+                    totalApps = selectedApps.size,
+                    completedPackages = completed.toSet(),
+                    failedPackages = failed.toMap(),
+                    cancelled = cancelled,
+                    batchProcessedBytes = batchProcessedBytes,
+                    batchTotalBytes = batchTotalBytes,
+                    batchCompressedBytes = batchCompressedBytes,
+                    avgSpeedBytesPerSec = avgSpeed,
+                    fallbackState = _uiState.value.activeBackup
+                )
 
                 _uiState.update { state ->
                     state.copy(
-                        activeBackup = ActiveBackupState(
-                            isRunning = false,
-                            currentApp = null,
-                            currentIndex = selectedApps.size,
-                            totalApps = selectedApps.size,
-                            stage = finalStage,
-                            chunkIndex = if (finalStage == BackupStage.COMPLETED) 64 else state.activeBackup.chunkIndex,
-                            totalChunks = 64,
-                            progressFraction = if (finalStage == BackupStage.COMPLETED) 1f else state.activeBackup.progressFraction,
-                            statusMessage = summaryMessage,
-                            completedPackages = completed.toSet(),
-                            failedPackages = failed.toMap()
-                        ),
-                        toastMessage = summaryMessage
+                        activeBackup = terminalState,
+                        toastMessage = terminalState.statusMessage
                     )
                 }
             } finally {
+                // 若因取消或异常提前退出，清理可能已在后台预热完成的下一应用暂存目录
+                nextStagingDeferred?.let { deferred ->
+                    if (deferred.isCompleted && !deferred.isCancelled) {
+                        runCatching { deferred.await().cleanup() }
+                    } else {
+                        deferred.cancel()
+                    }
+                }
                 withContext(Dispatchers.IO) {
                     cancelFlag.delete()
                 }
@@ -397,12 +644,284 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
             val outcome = pipelineRepository.verifyArchive(archive, effectivePassphrase)
             val refreshed = catalogStore.loadRecords(pruneMissing = true)
+            updateArchivesState(refreshed)
             _uiState.update { state ->
-                state.copy(
-                    archives = refreshed,
-                    toastMessage = outcome.message
-                )
+                state.copy(toastMessage = outcome.message)
             }
+        }
+    }
+
+    /**
+     * 打开指定的备份批次准备批量还原，并自动默认全选该批次下的全部归档。
+     *
+     * @param sessionId 目标备份批次 ID。
+     */
+    fun openRestoreSession(sessionId: String) {
+        _uiState.update { state ->
+            val session = state.backupSessions.firstOrNull { it.sessionId == sessionId }
+            val defaultSelected = session?.archives?.mapTo(LinkedHashSet()) { it.id } ?: emptySet()
+            state.copy(
+                activeRestoreSessionId = sessionId,
+                selectedRestoreIds = defaultSelected
+            )
+        }
+    }
+
+    /**
+     * 切换当前还原批次中单个归档的选中状态；批量还原运行期间禁止修改勾选集合。
+     *
+     * @param archiveId 目标归档 ID。
+     */
+    fun toggleRestoreSelection(archiveId: String) {
+        if (_uiState.value.restoreState.isRunning) return
+        _uiState.update { state ->
+            val updated = state.selectedRestoreIds.toMutableSet()
+            if (!updated.add(archiveId)) {
+                updated.remove(archiveId)
+            }
+            state.copy(selectedRestoreIds = updated)
+        }
+    }
+
+    /**
+     * 全选当前已打开还原批次中的全部归档。
+     */
+    fun selectAllRestoreInSession() {
+        if (_uiState.value.restoreState.isRunning) return
+        _uiState.update { state ->
+            val session = state.backupSessions.firstOrNull { it.sessionId == state.activeRestoreSessionId }
+            val allIds = session?.archives?.mapTo(LinkedHashSet()) { it.id } ?: emptySet()
+            state.copy(selectedRestoreIds = allIds)
+        }
+    }
+
+    /**
+     * 清空当前还原批次中已勾选的归档。
+     */
+    fun clearRestoreSelection() {
+        if (_uiState.value.restoreState.isRunning) return
+        _uiState.update { it.copy(selectedRestoreIds = emptySet()) }
+    }
+
+    /**
+     * 启动当前还原批次内已勾选归档的满速批量还原任务。
+     *
+     * 按顺序解包并执行 Root 全量还原或非 Root 安装器还原，实时推送 `currentArchive`、`completedIds`、
+     * `failedIds`、`bytesRestored`、`totalBytes`，全部结束后标记 `isEngineFinished = true` 以供前端决定是否跳过追赶动画。
+     *
+     * @param passphraseOverride 可选本次临时覆盖解密口令（为空时回落设置中的默认口令；严禁记录日志）。
+     */
+    fun startBatchRestore(passphraseOverride: String? = null) {
+        val snapshot = _uiState.value
+        if (snapshot.restoreState.isRunning) return
+
+        val session = snapshot.backupSessions.firstOrNull { it.sessionId == snapshot.activeRestoreSessionId }
+        val targetArchives = session?.archives?.filter { it.id in snapshot.selectedRestoreIds }.orEmpty()
+        if (targetArchives.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请先选择至少一个待还原的归档") }
+            return
+        }
+
+        val effectivePassphrase = passphraseOverride?.takeIf { it.isNotEmpty() }
+            ?: snapshot.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+
+        if (targetArchives.any { it.encrypted } && effectivePassphrase.isNullOrEmpty()) {
+            _uiState.update { it.copy(toastMessage = "所选归档包含加密纸箱，请输入解密口令后再恢复") }
+            return
+        }
+
+        val activeMode = snapshot.settings.mode
+        if (activeMode == BackupMode.ROOT && !snapshot.rootAvailable) {
+            _uiState.update { it.copy(toastMessage = "当前未检测到 Root 权限，无法执行 Root 批量还原") }
+            return
+        }
+
+        val cancelDir = File(getApplication<Application>().cacheDir, "cratebackup_cancel").apply {
+            if (!exists()) mkdirs()
+        }
+        val cancelFlag = File(cancelDir, "restore_batch_cancel_${System.currentTimeMillis()}.flag")
+        currentRestoreCancelFlagFile = cancelFlag
+
+        val totalBytes = targetArchives.sumOf { it.archiveSizeBytes.coerceAtLeast(0L) }
+        val totalCount = targetArchives.size
+
+        batchRestoreJob = viewModelScope.launch {
+            val completedIds = LinkedHashSet<String>()
+            val failedIds = LinkedHashMap<String, String>()
+            var bytesRestored = 0L
+            var cancelled = false
+
+            try {
+                for ((idx, archive) in targetArchives.withIndex()) {
+                    if (cancelFlag.exists()) {
+                        cancelled = true
+                        break
+                    }
+
+                    _uiState.update { state ->
+                        state.copy(
+                            restoreState = RestoreUiState(
+                                stage = RestoreStage.RESTORING,
+                                isRunning = true,
+                                targetArchiveId = archive.id,
+                                currentArchive = archive,
+                                currentIndex = idx + 1,
+                                totalCount = totalCount,
+                                progressFraction = idx.toFloat() / totalCount.toFloat(),
+                                message = "正在拆箱恢复 ${archive.appName} (${idx + 1}/$totalCount)...",
+                                completedIds = completedIds.toSet(),
+                                failedIds = failedIds.toMap(),
+                                bytesRestored = bytesRestored,
+                                totalBytes = totalBytes,
+                                isEngineFinished = false
+                            )
+                        )
+                    }
+
+                    val outcome = pipelineRepository.restoreArchive(
+                        archive = archive,
+                        activeMode = activeMode,
+                        passphrase = effectivePassphrase,
+                        externalCancelFlag = cancelFlag,
+                        onProgress = { itemProgress, msg ->
+                            val overall = ((idx + itemProgress.coerceIn(0f, 1f)) / totalCount.toFloat()).coerceIn(0f, 1f)
+                            val approxBytes = (bytesRestored + (archive.archiveSizeBytes * itemProgress).toLong())
+                                .coerceAtMost(totalBytes)
+                            _uiState.update { state ->
+                                state.copy(
+                                    restoreState = state.restoreState.copy(
+                                        stage = RestoreStage.RESTORING,
+                                        isRunning = true,
+                                        targetArchiveId = archive.id,
+                                        currentArchive = archive,
+                                        currentIndex = idx + 1,
+                                        totalCount = totalCount,
+                                        progressFraction = overall,
+                                        message = msg,
+                                        bytesRestored = approxBytes,
+                                        totalBytes = totalBytes,
+                                        isEngineFinished = false
+                                    )
+                                )
+                            }
+                        }
+                    )
+
+                    if (cancelFlag.exists()) {
+                        cancelled = true
+                        break
+                    } else if (outcome.success) {
+                        completedIds.add(archive.id)
+                        bytesRestored += archive.archiveSizeBytes.coerceAtLeast(0L)
+                    } else {
+                        failedIds[archive.id] = outcome.message
+                    }
+                }
+
+                val finalStage = when {
+                    cancelled -> RestoreStage.FAILED
+                    completedIds.isEmpty() && failedIds.isNotEmpty() -> RestoreStage.FAILED
+                    else -> RestoreStage.SUCCESS
+                }
+                val finalMessage = when {
+                    cancelled -> "已取消批量还原（已完成 ${completedIds.size}/$totalCount）"
+                    failedIds.isEmpty() -> "全部 ${completedIds.size} 个应用已还原完成（${formatByteSize(bytesRestored)}）"
+                    completedIds.isEmpty() -> "批量还原失败：${failedIds.values.firstOrNull() ?: "请检查权限"}"
+                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个"
+                }
+
+                _uiState.update { state ->
+                    state.copy(
+                        restoreState = RestoreUiState(
+                            stage = finalStage,
+                            isRunning = false,
+                            targetArchiveId = null,
+                            currentArchive = null,
+                            currentIndex = totalCount,
+                            totalCount = totalCount,
+                            progressFraction = if (finalStage == RestoreStage.SUCCESS) 1f else state.restoreState.progressFraction,
+                            message = finalMessage,
+                            completedIds = completedIds.toSet(),
+                            failedIds = failedIds.toMap(),
+                            bytesRestored = bytesRestored,
+                            totalBytes = totalBytes,
+                            isEngineFinished = true
+                        ),
+                        toastMessage = finalMessage
+                    )
+                }
+            } finally {
+                withContext(Dispatchers.IO) {
+                    cancelFlag.delete()
+                }
+                currentRestoreCancelFlagFile = null
+            }
+        }
+    }
+
+    /**
+     * 协作式取消正在进行的批量还原任务。
+     */
+    fun cancelBatchRestore() {
+        val flag = currentRestoreCancelFlagFile ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                flag.parentFile?.mkdirs()
+                flag.writeText("cancel", Charsets.UTF_8)
+            }
+        }
+        _uiState.update { state ->
+            state.copy(
+                restoreState = state.restoreState.copy(
+                    message = "正在取消批量还原..."
+                )
+            )
+        }
+    }
+
+    /**
+     * 对指定备份批次内的所有归档顺序执行 BLAKE3 完整性校验。
+     *
+     * @param sessionId 目标备份批次 ID。
+     * @param passphrase 可选解密口令（严禁输出到日志）。
+     */
+    fun verifySessionArchives(sessionId: String, passphrase: String? = null) {
+        val session = _uiState.value.backupSessions.firstOrNull { it.sessionId == sessionId } ?: return
+        val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
+            ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+
+        viewModelScope.launch {
+            var validCount = 0
+            var invalidCount = 0
+            for (archive in session.archives) {
+                val outcome = pipelineRepository.verifyArchive(archive, effectivePassphrase)
+                if (outcome.verifyState == VerifyState.VALID) validCount++ else invalidCount++
+            }
+            val refreshed = catalogStore.loadRecords(pruneMissing = true)
+            updateArchivesState(refreshed)
+            val summary = if (invalidCount == 0) {
+                "批次校验通过：全部 $validCount 个归档文件完好"
+            } else {
+                "批次校验完成：$validCount 个完好，$invalidCount 个损坏或密码错误"
+            }
+            _uiState.update { it.copy(toastMessage = summary) }
+        }
+    }
+
+    /**
+     * 删除指定备份批次下的所有本地归档文件与索引记录。
+     *
+     * @param sessionId 待删除的备份批次 ID。
+     */
+    fun deleteSession(sessionId: String) {
+        val session = _uiState.value.backupSessions.firstOrNull { it.sessionId == sessionId } ?: return
+        viewModelScope.launch {
+            var latest = _uiState.value.archives
+            for (archive in session.archives) {
+                latest = pipelineRepository.deleteArchive(archive)
+            }
+            updateArchivesState(latest)
+            _uiState.update { it.copy(toastMessage = "已删除备份批次：${session.label}") }
         }
     }
 
@@ -434,9 +953,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 it.copy(
                     restoreState = RestoreUiState(
                         stage = RestoreStage.RESTORING,
+                        isRunning = true,
                         targetArchiveId = archive.id,
+                        currentArchive = archive,
+                        currentIndex = 1,
+                        totalCount = 1,
                         progressFraction = 0.02f,
-                        message = "正在准备还原 ${archive.appName} (${archive.userLabel})..."
+                        message = "正在准备还原 ${archive.appName} (${archive.userLabel})...",
+                        bytesRestored = 0L,
+                        totalBytes = archive.archiveSizeBytes,
+                        isEngineFinished = false
                     )
                 )
             }
@@ -448,11 +974,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 onProgress = { progress, message ->
                     _uiState.update { state ->
                         state.copy(
-                            restoreState = RestoreUiState(
+                            restoreState = state.restoreState.copy(
                                 stage = RestoreStage.RESTORING,
+                                isRunning = true,
                                 targetArchiveId = archive.id,
+                                currentArchive = archive,
                                 progressFraction = progress,
-                                message = message
+                                message = message,
+                                bytesRestored = (archive.archiveSizeBytes * progress).toLong(),
+                                totalBytes = archive.archiveSizeBytes
                             )
                         )
                     }
@@ -463,9 +993,18 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 state.copy(
                     restoreState = RestoreUiState(
                         stage = if (outcome.success) RestoreStage.SUCCESS else RestoreStage.FAILED,
+                        isRunning = false,
                         targetArchiveId = archive.id,
+                        currentArchive = archive,
+                        currentIndex = 1,
+                        totalCount = 1,
                         progressFraction = if (outcome.success) 1f else state.restoreState.progressFraction,
-                        message = outcome.message
+                        message = outcome.message,
+                        completedIds = if (outcome.success) setOf(archive.id) else emptySet(),
+                        failedIds = if (outcome.success) emptyMap() else mapOf(archive.id to outcome.message),
+                        bytesRestored = if (outcome.success) archive.archiveSizeBytes else 0L,
+                        totalBytes = archive.archiveSizeBytes,
+                        isEngineFinished = true
                     ),
                     toastMessage = outcome.message
                 )
@@ -481,11 +1020,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     fun deleteArchive(archive: ArchiveRecord) {
         viewModelScope.launch {
             val updated = pipelineRepository.deleteArchive(archive)
+            updateArchivesState(updated)
             _uiState.update {
-                it.copy(
-                    archives = updated,
-                    toastMessage = "已删除归档：${archive.appName}"
-                )
+                it.copy(toastMessage = "已删除归档：${archive.appName}")
             }
         }
     }
@@ -551,6 +1088,727 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
+     * 切换并持久化增量备份开关（基于 Rust BLAKE3 文件指纹差异打包）。
+     *
+     * @param enabled 是否启用增量备份。
+     */
+    fun updateIncrementalEnabled(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(settings = state.settings.copy(incrementalEnabled = enabled))
+        }
+        viewModelScope.launch {
+            settingsRepository.updateIncrementalEnabled(enabled)
+        }
+    }
+
+    /**
+     * 保存远程 FTP 服务器配置（密码不输出到任何日志）。
+     *
+     * @param config 新的 FTP 配置。
+     */
+    fun updateFtpConfig(config: FtpConfig) {
+        _uiState.update { state ->
+            state.copy(
+                settings = state.settings.copy(ftpConfig = config),
+                toastMessage = "已保存 FTP 配置"
+            )
+        }
+        viewModelScope.launch {
+            settingsRepository.updateFtpConfig(config)
+        }
+    }
+
+    /**
+     * 调用纯 Rust 被动模式 FTP 客户端测试当前配置的远程服务器连通性。
+     */
+    fun testFtpConnection() {
+        val cfg = _uiState.value.settings.ftpConfig
+        if (cfg.host.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "请先填写 FTP 服务器地址") }
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                state.copy(
+                    ftpState = state.ftpState.copy(
+                        isTesting = true,
+                        lastTestMessage = "正在握手连接 ${cfg.host}:${cfg.port}..."
+                    )
+                )
+            }
+            val result = nativeEngine.ftpTestConnection(
+                host = cfg.host,
+                port = cfg.port,
+                username = cfg.username,
+                password = cfg.password,
+                remoteDir = cfg.remoteDir
+            )
+            val msg = if (result.ok) {
+                "连接成功 · 延迟 ${result.latencyMs} ms"
+            } else {
+                result.error ?: "FTP 连接失败"
+            }
+            _uiState.update { state ->
+                state.copy(
+                    ftpState = state.ftpState.copy(
+                        isTesting = false,
+                        lastTestSuccess = result.ok,
+                        lastTestMessage = msg
+                    ),
+                    toastMessage = msg
+                )
+            }
+        }
+    }
+
+    /**
+     * 通过纯 Rust 高速 FTP 客户端将单个本地归档上传至远程服务器（委托给批量上传方法）。
+     *
+     * @param archive 待上传的归档记录。
+     */
+    fun uploadArchiveToFtp(archive: ArchiveRecord) {
+        uploadArchivesToFtp(listOf(archive))
+    }
+
+    /**
+     * 通过纯 Rust 高速 FTP 客户端顺序批量上传多个本地归档，实时更新累计字节数、进度与吞吐速率。
+     *
+     * @param archives 待上传的归档记录列表。
+     */
+    fun uploadArchivesToFtp(archives: List<ArchiveRecord>) {
+        if (archives.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请先选择至少一个待上传的归档") }
+            return
+        }
+        val cfg = _uiState.value.settings.ftpConfig
+        if (cfg.host.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "请先保存有效的 FTP 服务器配置") }
+            return
+        }
+        if (_uiState.value.ftpState.isTransferring) return
+
+        val validPairs = archives.mapNotNull { rec ->
+            val file = File(rec.archivePath)
+            if (file.exists() && file.isFile) rec to file else null
+        }
+        if (validPairs.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "所选归档文件均不存在，无法上传") }
+            return
+        }
+
+        val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
+        val totalCount = validPairs.size
+
+        ftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            val cancelFlag = File(getApplication<Application>().cacheDir, "ftp_up_batch_${System.currentTimeMillis()}.flag")
+            var succeeded = 0
+            var failed = 0
+            var completedBytes = 0L
+            var lastSpeed = 0L
+            val startMs = System.currentTimeMillis()
+            try {
+                _uiState.update { state ->
+                    state.copy(
+                        ftpState = state.ftpState.copy(
+                            isTransferring = true,
+                            progressFraction = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = 0L,
+                            statusMessage = "正在准备上传 $totalCount 个归档..."
+                        )
+                    )
+                }
+
+                for ((idx, pair) in validPairs.withIndex()) {
+                    val (archive, localFile) = pair
+                    _uiState.update { state ->
+                        state.copy(
+                            ftpState = state.ftpState.copy(
+                                statusMessage = "正在上传 (${idx + 1}/$totalCount)：${archive.appName}"
+                            )
+                        )
+                    }
+                    val result = nativeEngine.ftpUpload(
+                        host = cfg.host,
+                        port = cfg.port,
+                        username = cfg.username,
+                        password = cfg.password,
+                        remoteDir = cfg.remoteDir,
+                        localFilePath = localFile.absolutePath,
+                        remoteFileName = localFile.name,
+                        cancelFlagPath = cancelFlag.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) {
+                                val cumulative = (completedBytes + bytesProcessed).coerceAtMost(
+                                    this@CrateBackupViewModel._uiState.value.ftpState.totalBytes.coerceAtLeast(1L)
+                                )
+                                val batchTotal = this@CrateBackupViewModel._uiState.value.ftpState.totalBytes.coerceAtLeast(1L)
+                                val ratio = (cumulative.toFloat() / batchTotal.toFloat()).coerceIn(0f, 1f)
+                                lastSpeed = speedBytesPerSec
+                                _uiState.update { state ->
+                                    state.copy(
+                                        ftpState = state.ftpState.copy(
+                                            progressFraction = ratio,
+                                            bytesTransferred = cumulative,
+                                            speedBytesPerSec = speedBytesPerSec,
+                                            statusMessage = "正在上传 (${idx + 1}/$totalCount)：${archive.appName}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    )
+                    if (result.ok) {
+                        succeeded++
+                        completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
+                        if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
+                    } else {
+                        failed++
+                    }
+                }
+
+                val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val avgSpeed = if (completedBytes > 0L) (completedBytes / elapsedSec).toLong() else lastSpeed
+                val msg = when {
+                    failed == 0 -> "FTP 批量上传完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)} · ${formatByteSize(avgSpeed)}/s）"
+                    succeeded == 0 -> "FTP 上传失败（共 $failed 个归档未成功）"
+                    else -> "FTP 上传完成：成功 $succeeded 个，失败 $failed 个（${formatByteSize(completedBytes)}）"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        ftpState = state.ftpState.copy(
+                            isTransferring = false,
+                            progressFraction = if (failed == 0) 1f else state.ftpState.progressFraction,
+                            bytesTransferred = completedBytes,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = avgSpeed,
+                            statusMessage = msg
+                        ),
+                        toastMessage = msg
+                    )
+                }
+            } finally {
+                cancelFlag.delete()
+            }
+        }
+    }
+
+    /**
+     * 通过纯 Rust 高速 FTP 客户端从远程目录下载指定归档文件至本地备份目录。
+     *
+     * @param remoteFileName 远程归档文件名。
+     */
+    fun downloadFromFtp(remoteFileName: String) {
+        val cleanName = remoteFileName.trim()
+        if (cleanName.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "请输入远程文件名") }
+            return
+        }
+        val cfg = _uiState.value.settings.ftpConfig
+        if (cfg.host.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "请先保存有效的 FTP 服务器配置") }
+            return
+        }
+        if (_uiState.value.ftpState.isTransferring) return
+
+        val outDir = File(_uiState.value.settings.backupDirPath).apply { if (!exists()) mkdirs() }
+        val localOut = File(outDir, File(cleanName).name)
+
+        ftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            val cancelFlag = File(getApplication<Application>().cacheDir, "ftp_down_${System.currentTimeMillis()}.flag")
+            try {
+                _uiState.update { state ->
+                    state.copy(
+                        ftpState = state.ftpState.copy(
+                            isTransferring = true,
+                            progressFraction = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = 0L,
+                            speedBytesPerSec = 0L,
+                            statusMessage = "正在从 FTP 下载 $cleanName..."
+                        )
+                    )
+                }
+                val result = nativeEngine.ftpDownload(
+                    host = cfg.host,
+                    port = cfg.port,
+                    username = cfg.username,
+                    password = cfg.password,
+                    remoteDir = cfg.remoteDir,
+                    remoteFileName = cleanName,
+                    localOutputPath = localOut.absolutePath,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = object : BackupProgressCallback {
+                        override fun onProgress(
+                            chunkIndex: Int,
+                            totalChunks: Int,
+                            bytesProcessed: Long,
+                            totalBytes: Long,
+                            speedBytesPerSec: Long
+                        ) {
+                            val ratio = if (totalBytes > 0L) (bytesProcessed.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                            _uiState.update { state ->
+                                state.copy(
+                                    ftpState = state.ftpState.copy(
+                                        progressFraction = ratio,
+                                        bytesTransferred = bytesProcessed,
+                                        totalBytes = totalBytes,
+                                        speedBytesPerSec = speedBytesPerSec,
+                                        statusMessage = "下载中 ${formatByteSize(bytesProcessed)}"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                val msg = if (result.ok) {
+                    "FTP 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）"
+                } else {
+                    result.error ?: "FTP 下载失败"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        ftpState = state.ftpState.copy(
+                            isTransferring = false,
+                            progressFraction = if (result.ok) 1f else state.ftpState.progressFraction,
+                            bytesTransferred = result.bytesTransferred,
+                            speedBytesPerSec = result.avgSpeedBytesPerSec,
+                            statusMessage = msg
+                        ),
+                        toastMessage = msg
+                    )
+                }
+            } finally {
+                cancelFlag.delete()
+            }
+        }
+    }
+
+    /**
+     * 启动局域网设备自动发现（并行运行 Android NSD `_cratebackup._tcp.` 与 Rust UDP 45871 广播发现）。
+     */
+    fun startLanPeerScan() {
+        stopLanPeerScan()
+        lanDiscoveryManager.clearDiscoveredPeers()
+        val localIp = LanDiscoveryManager.resolveLocalIpv4()
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isScanning = true,
+                    localIp = localIp,
+                    discoveredPeers = emptyList(),
+                    statusMessage = "正在搜索附近局域网设备..."
+                )
+            )
+        }
+        lanDiscoveryManager.startNsdDiscovery { peers ->
+            _uiState.update { state ->
+                state.copy(lanState = state.lanState.copy(discoveredPeers = peers))
+            }
+        }
+        lanScanJob = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                val merged = lanDiscoveryManager.discoverUdpPeers(timeoutMs = 2_000L)
+                _uiState.update { state ->
+                    state.copy(
+                        lanState = state.lanState.copy(
+                            discoveredPeers = merged,
+                            statusMessage = if (merged.isEmpty()) {
+                                "正在搜索附近局域网设备..."
+                            } else {
+                                "已发现 ${merged.size} 台附近设备"
+                            }
+                        )
+                    )
+                }
+                delay(1_500L)
+            }
+        }
+    }
+
+    /**
+     * 停止局域网设备自动发现并注销 NSD 监听器。
+     */
+    fun stopLanPeerScan() {
+        lanScanJob?.cancel()
+        lanScanJob = null
+        lanDiscoveryManager.stopNsdDiscovery()
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isScanning = false,
+                    statusMessage = if (state.lanState.isReceiving) {
+                        state.lanState.statusMessage
+                    } else {
+                        "已停止局域网扫描"
+                    }
+                )
+            )
+        }
+    }
+
+    /**
+     * 开启本机 Rust `CBL1` 局域网接收端，同时注册 NSD 服务与发送 UDP 信标以便局域网其他设备自动发现。
+     */
+    fun startLanReceiver() {
+        if (_uiState.value.lanState.isReceiving) return
+        val localIp = LanDiscoveryManager.resolveLocalIpv4()
+        val port = _uiState.value.lanState.listenPort
+        val pairingCode = _uiState.value.lanState.pairingCode.ifBlank {
+            Random.nextInt(100_000, 999_999).toString()
+        }
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "CrateBackup" }
+        val saveDir = File(_uiState.value.settings.backupDirPath).apply { if (!exists()) mkdirs() }
+        val cancelFlag = File(getApplication<Application>().cacheDir, "lan_recv_${System.currentTimeMillis()}.flag")
+        currentLanCancelFlagFile = cancelFlag
+
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isReceiving = true,
+                    localIp = localIp,
+                    listenPort = port,
+                    pairingCode = pairingCode,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "接收端已就绪（$localIp:$port · 配对码 $pairingCode）"
+                )
+            )
+        }
+
+        lanDiscoveryManager.registerNsdService(deviceName, port)
+        lanBeaconJob = viewModelScope.launch(Dispatchers.IO) {
+            nativeEngine.lanBroadcastBeacon(
+                deviceName = deviceName,
+                tcpPort = port,
+                durationMs = 120_000L,
+                cancelFlagPath = cancelFlag.absolutePath
+            )
+        }
+
+        lanReceiveJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val result = nativeEngine.lanReceiveOnce(
+                    bindPort = port,
+                    pairingCode = pairingCode,
+                    saveDir = saveDir.absolutePath,
+                    timeoutMs = 120_000L,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = object : BackupProgressCallback {
+                        override fun onProgress(
+                            chunkIndex: Int,
+                            totalChunks: Int,
+                            bytesProcessed: Long,
+                            totalBytes: Long,
+                            speedBytesPerSec: Long
+                        ) {
+                            val ratio = if (totalBytes > 0L) (bytesProcessed.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                            _uiState.update { state ->
+                                state.copy(
+                                    lanState = state.lanState.copy(
+                                        progressFraction = ratio,
+                                        bytesTransferred = bytesProcessed,
+                                        totalBytes = totalBytes,
+                                        speedBytesPerSec = speedBytesPerSec,
+                                        statusMessage = "接收中 ${formatByteSize(bytesProcessed)} / ${formatByteSize(totalBytes)}"
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                val msg = if (result.ok) {
+                    "局域网接收完成：${result.fileName}（${formatByteSize(result.bytesTransferred)} · ${formatByteSize(result.avgSpeedBytesPerSec)}/s）"
+                } else if (result.cancelled) {
+                    "已关闭本机接收端"
+                } else {
+                    result.error ?: "局域网接收结束"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        lanState = state.lanState.copy(
+                            isReceiving = false,
+                            progressFraction = if (result.ok) 1f else 0f,
+                            bytesTransferred = result.bytesTransferred,
+                            speedBytesPerSec = result.avgSpeedBytesPerSec,
+                            statusMessage = msg,
+                            lastReceivedPath = result.savedFilePath.takeIf { it.isNotBlank() }
+                        ),
+                        toastMessage = msg
+                    )
+                }
+            } finally {
+                lanDiscoveryManager.unregisterNsdService()
+                lanBeaconJob?.cancel()
+                cancelFlag.delete()
+                currentLanCancelFlagFile = null
+            }
+        }
+    }
+
+    /**
+     * 停止本机局域网接收端与 UDP/NSD 信标广播。
+     */
+    fun stopLanReceiver() {
+        currentLanCancelFlagFile?.let { flag ->
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+            }
+        }
+        lanDiscoveryManager.unregisterNsdService()
+        lanBeaconJob?.cancel()
+        lanBeaconJob = null
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isReceiving = false,
+                    statusMessage = "已停止本机接收"
+                )
+            )
+        }
+    }
+
+    /**
+     * 通过纯 Rust `CBL1` 高速协议向指定局域网对端发送单个归档文件（委托给批量发送方法）。
+     *
+     * @param archive 待发送的归档记录。
+     * @param host 目标设备局域网 IP。
+     * @param port 目标设备监听端口。
+     * @param pairingCode 6 位配对码（严禁输出到日志）。
+     */
+    fun sendArchiveToLanPeer(
+        archive: ArchiveRecord,
+        host: String,
+        port: Int,
+        pairingCode: String
+    ) {
+        sendArchivesToLanPeer(listOf(archive), host, port, pairingCode)
+    }
+
+    /**
+     * 通过纯 Rust `CBL1` 高速协议顺序批量向指定局域网对端发送多个归档文件，
+     * 实时更新批次进度、累计字节数与原生传输速率。
+     *
+     * @param archives 待发送的归档记录列表。
+     * @param host 目标设备局域网 IP。
+     * @param port 目标设备监听端口。
+     * @param pairingCode 6 位配对码（严禁输出到日志）。
+     */
+    fun sendArchivesToLanPeer(
+        archives: List<ArchiveRecord>,
+        host: String,
+        port: Int,
+        pairingCode: String
+    ) {
+        if (archives.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请先选择至少一个待发送的归档") }
+            return
+        }
+        val cleanHost = host.trim()
+        val cleanCode = pairingCode.trim()
+        if (cleanHost.isBlank() || port !in 1..65535 || cleanCode.isBlank()) {
+            _uiState.update { it.copy(toastMessage = "请填写完整的接收端 IP、端口与配对码") }
+            return
+        }
+        if (_uiState.value.lanState.isSending) return
+
+        val validPairs = archives.mapNotNull { rec ->
+            val file = File(rec.archivePath)
+            if (file.exists() && file.isFile) rec to file else null
+        }
+        if (validPairs.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "所选归档文件均不存在，无法发送") }
+            return
+        }
+
+        val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
+        val totalCount = validPairs.size
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val cancelFlag = File(getApplication<Application>().cacheDir, "lan_send_batch_${System.currentTimeMillis()}.flag")
+            var succeeded = 0
+            var failed = 0
+            var completedBytes = 0L
+            var lastSpeed = 0L
+            val startMs = System.currentTimeMillis()
+            try {
+                _uiState.update { state ->
+                    state.copy(
+                        lanState = state.lanState.copy(
+                            isSending = true,
+                            progressFraction = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = 0L,
+                            statusMessage = "正在准备发送 $totalCount 个归档至 $cleanHost:$port..."
+                        )
+                    )
+                }
+
+                for ((idx, pair) in validPairs.withIndex()) {
+                    val (archive, localFile) = pair
+                    _uiState.update { state ->
+                        state.copy(
+                            lanState = state.lanState.copy(
+                                statusMessage = "正在发送 (${idx + 1}/$totalCount)：${archive.appName}"
+                            )
+                        )
+                    }
+                    val result = nativeEngine.lanSendFile(
+                        host = cleanHost,
+                        port = port,
+                        pairingCode = cleanCode,
+                        localFilePath = localFile.absolutePath,
+                        displayFileName = localFile.name,
+                        cancelFlagPath = cancelFlag.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) {
+                                val batchTotal = this@CrateBackupViewModel._uiState.value.lanState.totalBytes.coerceAtLeast(1L)
+                                val cumulative = (completedBytes + bytesProcessed).coerceAtMost(batchTotal)
+                                val ratio = (cumulative.toFloat() / batchTotal.toFloat()).coerceIn(0f, 1f)
+                                lastSpeed = speedBytesPerSec
+                                _uiState.update { state ->
+                                    state.copy(
+                                        lanState = state.lanState.copy(
+                                            progressFraction = ratio,
+                                            bytesTransferred = cumulative,
+                                            speedBytesPerSec = speedBytesPerSec,
+                                            statusMessage = "正在发送 (${idx + 1}/$totalCount)：${archive.appName}"
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    )
+                    if (result.ok) {
+                        succeeded++
+                        completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
+                        if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
+                    } else {
+                        failed++
+                    }
+                }
+
+                val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
+                val avgSpeed = if (completedBytes > 0L) (completedBytes / elapsedSec).toLong() else lastSpeed
+                val msg = when {
+                    failed == 0 -> "局域网批量发送完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)} · ${formatByteSize(avgSpeed)}/s）"
+                    succeeded == 0 -> "局域网发送失败（共 $failed 个归档未成功）"
+                    else -> "局域网发送完成：成功 $succeeded 个，失败 $failed 个（${formatByteSize(completedBytes)}）"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        lanState = state.lanState.copy(
+                            isSending = false,
+                            progressFraction = if (failed == 0) 1f else state.lanState.progressFraction,
+                            bytesTransferred = completedBytes,
+                            totalBytes = totalBytes,
+                            speedBytesPerSec = avgSpeed,
+                            statusMessage = msg
+                        ),
+                        toastMessage = msg
+                    )
+                }
+            } finally {
+                cancelFlag.delete()
+            }
+        }
+    }
+
+    /**
+     * 在后台运行 Rust 合成数据集 4 套件性能压测，并实时更新性能实验室界面状态与结果表。
+     *
+     * @param suite 压测套件（`all` | `local_full` | `incremental` | `ftp` | `lan`）。
+     * @param workload 负载模型（`all` | `small_files` | `large_files` | `mixed`）。
+     * @param scale 数据规模（`quick` | `standard`）。
+     */
+    fun runBenchmarkSuite(suite: String, workload: String, scale: String) {
+        if (_uiState.value.benchmarkState.isRunning) return
+        benchmarkJob = viewModelScope.launch(Dispatchers.IO) {
+            val workDir = File(getApplication<Application>().cacheDir, "cratebackup_bench_ui").apply { mkdirs() }
+            val cancelFlag = File(workDir, "bench_ui_cancel_${System.currentTimeMillis()}.flag")
+            try {
+                _uiState.update { state ->
+                    state.copy(
+                        benchmarkState = BenchmarkUiState(
+                            isRunning = true,
+                            selectedSuite = suite,
+                            selectedWorkload = workload,
+                            selectedScale = scale,
+                            progressFraction = 0.05f,
+                            statusMessage = "正在运行 Rust 压测 ($suite · $workload · $scale)..."
+                        )
+                    )
+                }
+                val report = nativeEngine.runBenchmarkSuite(
+                    workDir = workDir.absolutePath,
+                    suite = suite,
+                    workload = workload,
+                    scale = scale,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = object : BackupProgressCallback {
+                        override fun onProgress(
+                            chunkIndex: Int,
+                            totalChunks: Int,
+                            bytesProcessed: Long,
+                            totalBytes: Long,
+                            speedBytesPerSec: Long
+                        ) {
+                            val ratio = if (totalChunks > 0) (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f) else 0f
+                            _uiState.update { state ->
+                                state.copy(
+                                    benchmarkState = state.benchmarkState.copy(
+                                        progressFraction = ratio.coerceAtLeast(0.05f),
+                                        statusMessage = "Rust 压测进行中 ($chunkIndex/$totalChunks)..."
+                                    )
+                                )
+                            }
+                        }
+                    }
+                )
+                val msg = if (report.ok) {
+                    "压测完成：共 ${report.results.size} 项，总耗时 ${report.totalElapsedMs} ms"
+                } else {
+                    report.error ?: "压测执行失败"
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        benchmarkState = BenchmarkUiState(
+                            isRunning = false,
+                            selectedSuite = suite,
+                            selectedWorkload = workload,
+                            selectedScale = scale,
+                            progressFraction = if (report.ok) 1f else 0f,
+                            statusMessage = msg,
+                            totalElapsedMs = report.totalElapsedMs,
+                            results = report.results,
+                            error = report.error
+                        ),
+                        toastMessage = msg
+                    )
+                }
+            } finally {
+                cancelFlag.delete()
+            }
+        }
+    }
+
+    /**
      * 清除已展示的一次性提示消息。
      */
     fun clearToast() {
@@ -564,11 +1822,164 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         currentCancelFlagFile?.let { flag ->
             runCatching { flag.writeText("cancel", Charsets.UTF_8) }
         }
+        currentRestoreCancelFlagFile?.let { flag ->
+            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+        }
+        currentLanCancelFlagFile?.let { flag ->
+            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+        }
+        lanDiscoveryManager.release()
         backupJob?.cancel()
+        batchRestoreJob?.cancel()
+        dataSizeJob?.cancel()
+        lanScanJob?.cancel()
+        lanReceiveJob?.cancel()
+        lanBeaconJob?.cancel()
+        ftpTransferJob?.cancel()
+        benchmarkJob?.cancel()
         super.onCleared()
     }
 
     companion object {
+
+        /**
+         * 将平铺归档列表按 `sessionId` 聚合为 [BackupSession] 列表（按批次最新时间倒序）。
+         *
+         * 对于旧版未写入 `sessionId` 的历史归档，自动使用创建日期 `legacy_yyyyMMdd` 分桶归组，
+         * 确保新旧归档均能在批次列表中清晰展示。
+         *
+         * @param archives 平铺的归档记录列表。
+         * @return 按 [BackupSession.createdAtEpochMs] 降序排列的批次会话列表。
+         */
+        fun groupArchivesIntoSessions(archives: List<ArchiveRecord>): List<BackupSession> {
+            if (archives.isEmpty()) return emptyList()
+            val grouped = archives.groupBy { record ->
+                record.sessionId.ifBlank { legacyDayBucket(record.createdAtEpochMs) }
+            }
+            return grouped.map { (bucketId, items) ->
+                val sortedItems = items.sortedByDescending { it.createdAtEpochMs }
+                val latestEpoch = sortedItems.first().createdAtEpochMs
+                val label = sortedItems.firstNotNullOfOrNull { it.sessionLabel.takeIf(String::isNotBlank) }
+                    ?: formatLegacyDayLabel(latestEpoch)
+                val primaryMode = if (sortedItems.any { it.backupMode == BackupMode.ROOT }) {
+                    BackupMode.ROOT
+                } else {
+                    BackupMode.NON_ROOT
+                }
+                BackupSession(
+                    sessionId = bucketId,
+                    label = label,
+                    createdAtEpochMs = latestEpoch,
+                    backupMode = primaryMode,
+                    archives = sortedItems,
+                    totalSizeBytes = sortedItems.sumOf { it.archiveSizeBytes.coerceAtLeast(0L) },
+                    encryptedCount = sortedItems.count { it.encrypted }
+                )
+            }.sortedByDescending { it.createdAtEpochMs }
+        }
+
+        /**
+         * 为无 `sessionId` 的旧版归档计算按天分桶键（`legacy_yyyyMMdd`）。
+         *
+         * @param createdAtEpochMs 归档创建时间戳（毫秒）。
+         * @return 旧归档日期分桶键。
+         */
+        fun legacyDayBucket(createdAtEpochMs: Long): String {
+            val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date(createdAtEpochMs))
+            return "legacy_$day"
+        }
+
+        /**
+         * 为按天分桶的旧版归档生成可读中文批次标题。
+         *
+         * @param createdAtEpochMs 归档创建时间戳（毫秒）。
+         * @return 形如 `"2026-12-09 历史备份"` 的批次标签。
+         */
+        private fun formatLegacyDayLabel(createdAtEpochMs: Long): String {
+            val day = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(createdAtEpochMs))
+            return "$day 历史备份"
+        }
+
+        /**
+         * 构造批量备份结束时的终态 [ActiveBackupState]，保留累计处理的字节总量与压缩体积对比摘要，
+         * 避免完成态界面出现 `0 B / 0 B` 的统计重置。
+         *
+         * @param totalApps 本批次待处理应用总数。
+         * @param completedPackages 成功完成的应用 `appKey` 集合。
+         * @param failedPackages 失败应用 `appKey` 到原因的映射。
+         * @param cancelled 是否因用户取消而结束。
+         * @param batchProcessedBytes 累计已处理的原始字节数。
+         * @param batchTotalBytes 批次总原始字节数。
+         * @param batchCompressedBytes 累计生成的归档文件总字节数。
+         * @param avgSpeedBytesPerSec 本批次平均吞吐速率（字节/秒）。
+         * @param fallbackState 取消或失败时用于保留最后分片进度的前置状态。
+         * @return 规范化的终态 [ActiveBackupState]。
+         */
+        fun buildBatchTerminalState(
+            totalApps: Int,
+            completedPackages: Set<String>,
+            failedPackages: Map<String, String>,
+            cancelled: Boolean,
+            batchProcessedBytes: Long,
+            batchTotalBytes: Long,
+            batchCompressedBytes: Long,
+            avgSpeedBytesPerSec: Long,
+            fallbackState: ActiveBackupState = ActiveBackupState()
+        ): ActiveBackupState {
+            val finalStage = when {
+                cancelled -> BackupStage.CANCELLED
+                completedPackages.isEmpty() && failedPackages.isNotEmpty() -> BackupStage.FAILED
+                else -> BackupStage.COMPLETED
+            }
+            val sizeSummary = if (batchProcessedBytes > 0L && batchCompressedBytes > 0L) {
+                "（${formatByteSize(batchProcessedBytes)} → ${formatByteSize(batchCompressedBytes)}）"
+            } else {
+                ""
+            }
+            val summaryMessage = when (finalStage) {
+                BackupStage.CANCELLED -> "已取消打包（已完成 ${completedPackages.size}/$totalApps）"
+                BackupStage.FAILED -> "打包失败（${failedPackages.values.firstOrNull() ?: "请检查存储与权限"}）"
+                else -> if (failedPackages.isEmpty()) {
+                    "全部 ${completedPackages.size} 个应用已封箱归档$sizeSummary"
+                } else {
+                    "完成 ${completedPackages.size} 个，失败 ${failedPackages.size} 个$sizeSummary"
+                }
+            }
+
+            val isCompleted = finalStage == BackupStage.COMPLETED
+            return ActiveBackupState(
+                isRunning = false,
+                currentApp = null,
+                currentIndex = totalApps,
+                totalApps = totalApps,
+                stage = finalStage,
+                chunkIndex = if (isCompleted) 64 else fallbackState.chunkIndex,
+                totalChunks = 64,
+                progressFraction = if (isCompleted) 1f else fallbackState.progressFraction,
+                bytesProcessed = if (isCompleted) batchProcessedBytes else fallbackState.bytesProcessed,
+                totalBytes = if (isCompleted) batchTotalBytes.coerceAtLeast(batchProcessedBytes) else fallbackState.totalBytes,
+                speedBytesPerSec = if (isCompleted) avgSpeedBytesPerSec else fallbackState.speedBytesPerSec,
+                statusMessage = summaryMessage,
+                completedPackages = completedPackages,
+                failedPackages = failedPackages
+            )
+        }
+
+        /**
+         * 将字节数格式化为易读的 B / KB / MB / GB 字符串。
+         *
+         * @param bytes 字节数。
+         * @return 格式化后的体积文本。
+         */
+        fun formatByteSize(bytes: Long): String {
+            val safe = bytes.coerceAtLeast(0L)
+            return when {
+                safe < 1024L -> "$safe B"
+                safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+                safe < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", safe / (1024.0 * 1024.0))
+                else -> String.format(Locale.US, "%.2f GB", safe / (1024.0 * 1024.0 * 1024.0))
+            }
+        }
 
         /**
          * 根据分类枚举与搜索关键词过滤应用列表（支持按应用名、包名或空间标签检索）。

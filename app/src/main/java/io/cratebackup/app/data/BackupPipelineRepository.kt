@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Process
 import androidx.core.content.FileProvider
 import io.cratebackup.app.domain.ActiveBackupState
+import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.ArchiveRecord
@@ -19,30 +20,74 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 动画阶段节拍参数配置。
+ * 阶段节拍配置（已与前端连续动画队列解耦，默认全零延迟以释放 Rust 100% 满速吞吐）。
  *
- * 用于保证即使是体积很小的 APK 也能完整呈现“扫描 -> 64 块亚克力抛物线切片 -> 装入纸箱 -> 封箱盖章 -> 传送带送出”的视觉编排；
- * 在单元测试中可将各时长设为 0 以实现毫秒级断言。
+ * 保留此类用于配置兼容性；实际视觉节奏与动态速度曲线由前端 `ui/animation` 独立消费队列平滑驱动。
  *
- * @property scanningHoldMs `SCANNING` 扫描激光阶段的最短展示时间（毫秒）。
- * @property minSlicingStepMs `SLICING` 补齐未覆盖体素分片时的每步过渡延迟（毫秒）。
- * @property packingBoxHoldMs `PACKING_BOX` 完整立方体抛入纸箱阶段展示时间（毫秒）。
- * @property sealingHoldMs `SEALING` 折页合拢、贴胶带与盖章阶段展示时间（毫秒）。
- * @property dispatchingHoldMs `DISPATCHING` 传送带送出并切换新纸箱阶段展示时间（毫秒）。
+ * @property scanningHoldMs 兼容字段，默认 `0L`。
+ * @property minSlicingStepMs 兼容字段，默认 `0L`。
+ * @property packingBoxHoldMs 兼容字段，默认 `0L`。
+ * @property sealingHoldMs 兼容字段，默认 `0L`。
+ * @property dispatchingHoldMs 兼容字段，默认 `0L`。
  */
 data class StagePacingConfig(
-    val scanningHoldMs: Long = 320L,
-    val minSlicingStepMs: Long = 10L,
-    val packingBoxHoldMs: Long = 520L,
-    val sealingHoldMs: Long = 620L,
-    val dispatchingHoldMs: Long = 520L
-)
+    val scanningHoldMs: Long = 0L,
+    val minSlicingStepMs: Long = 0L,
+    val packingBoxHoldMs: Long = 0L,
+    val sealingHoldMs: Long = 0L,
+    val dispatchingHoldMs: Long = 0L
+) {
+    /**
+     * 返回解耦满速模式下的节拍配置（无人工睡眠阻塞）。
+     *
+     * @param totalApps 本批次待备份的应用总数。
+     * @return 当前配置本身。
+     */
+    fun forBatchSize(totalApps: Int): StagePacingConfig = this
+}
+
+/**
+ * 单个应用在调用 Rust 打包引擎前已完成的文件采集与 Root 暂存快照。
+ *
+ * 支持在上一应用的封箱/出库动画期间异步预热下一应用的暂存，实现流水线重叠执行。
+ *
+ * @property stagingRoot 本次应用的私有临时暂存根目录（必须在打包结束或取消时递归清理）。
+ * @property sourcePaths 传给 Rust 引擎的宿主机源文件/目录路径列表。
+ * @property archiveEntries 与 [sourcePaths] 一一对应的归档内部相对路径列表。
+ * @property apkEntryNames 包内 `apks/` 目录下的 APK 文件名列表。
+ * @property includesPrivateData 是否采集了 CE 私有数据（`data_ce`）。
+ * @property includesDeviceEncryptedData 是否采集了 DE 私有数据（`data_de`）。
+ * @property includesExternalData 是否采集了外部 `Android/{data,obb,media}` 数据。
+ * @property preservesLoginMeta 是否采集并写入了登录态恢复元信息。
+ * @property grantedPermissions 已授予运行时权限列表。
+ * @property plaintextSsaid 可读明文 SSAID（或 `null`）。
+ * @property error 预采集阶段出现致命错误时的提示文案（正常为 `null`）。
+ */
+data class PreparedAppStaging(
+    val stagingRoot: File,
+    val sourcePaths: List<String> = emptyList(),
+    val archiveEntries: List<String> = emptyList(),
+    val apkEntryNames: List<String> = emptyList(),
+    val includesPrivateData: Boolean = false,
+    val includesDeviceEncryptedData: Boolean = false,
+    val includesExternalData: Boolean = false,
+    val preservesLoginMeta: Boolean = false,
+    val grantedPermissions: List<String> = emptyList(),
+    val plaintextSsaid: String? = null,
+    val error: String? = null
+) {
+    /**
+     * 清理本次预热创建的临时暂存目录。
+     */
+    fun cleanup() {
+        runCatching { stagingRoot.deleteRecursively() }
+    }
+}
 
 /**
  * 单个归档校验后的业务结果。
@@ -69,8 +114,8 @@ data class RestoreOutcome(
 /**
  * 核心备份、校验与还原流水线仓库。
  *
- * 统筹协调 Root（含多用户分身、系统应用、CE/DE 双区私有数据与登录态保留）与无 Root 两种模式的文件采集、
- * 临时暂存清理、Rust 原生引擎调用、64 分片阶段节拍推进、SAF 镜像拷贝以及系统安装器拉起，
+ * 统筹协调 Root（单次批处理 `su` 暂存、多用户分身、系统应用、CE/DE 双区私有数据与登录态保留）与无 Root 两种模式的文件采集、
+ * 下一应用并发预热、Rust 原生引擎调用、64 分片阶段节拍推进、SAF 镜像拷贝以及系统安装器拉起，
  * 并保证所有临时目录与取消标记文件在 `finally` 中回收。
  *
  * @property workCacheDir 应用私有临时缓存目录（用于暂存与解包）。
@@ -92,13 +137,144 @@ class BackupPipelineRepository(
 ) {
 
     /**
-     * 执行单个应用的完整备份流水线，并通过 [onStateUpdate] 持续发布实时状态以驱动工坊动画。
+     * 为指定应用执行前置文件采集与 Root 单脚本批处理暂存，严格遵循该应用的 [AppBackupScope]（本体 / 数据开关）。
      *
-     * 在 Root 模式下会先执行 `am force-stop --user <uid> <pkg>` 以刷盘 SQLite WAL/SHM 与 `shared_prefs`，
-     * 随后分别暂存 `data_ce`（`/data/user/<uid>/<pkg>`）、`data_de`（`/data/user_de/<uid>/<pkg>`）、
-     * 外部 `Android/{data,obb,media}/<pkg>` 以及 `meta/login_meta.json`（运行时权限与可读明文 SSAID）。
+     * 可直接由 [backupSingleApp] 调用，也可在上一应用打包完成时由上层提前在 `Dispatchers.IO` 并发触发以掩盖暂存耗时。
      *
-     * @param app 待备份的应用信息（包含 `userId`、`userLabel`、`isSystemApp` 等多用户元数据）。
+     * @param app 待采集的应用元数据。
+     * @param settings 当前全局备份设置。
+     * @param scope 该应用的细粒度备份内容配置（是否包含 APK 本体、是否包含应用数据）。
+     * @return 封装了暂存路径与元信息的 [PreparedAppStaging]。
+     */
+    suspend fun prepareAppStaging(
+        app: AppItem,
+        settings: BackupSettings,
+        scope: AppBackupScope = AppBackupScope()
+    ): PreparedAppStaging = withContext(Dispatchers.IO) {
+        workCacheDir.mkdirs()
+        val stagingRoot = File(
+            workCacheDir,
+            "stage_u${app.userId}_${app.packageName}_${System.nanoTime()}"
+        ).apply { mkdirs() }
+
+        val sourcePaths = ArrayList<String>()
+        val archiveEntries = ArrayList<String>()
+        val apkEntryNames = ArrayList<String>()
+
+        if (scope.includeApk) {
+            app.apkPaths.forEachIndexed { idx, apkPath ->
+                val apkFile = File(apkPath)
+                if (apkFile.exists() && apkFile.canRead()) {
+                    val entryName = if (idx == 0) "base.apk" else "split_${idx}_${apkFile.name}"
+                    sourcePaths.add(apkFile.absolutePath)
+                    archiveEntries.add("apks/$entryName")
+                    apkEntryNames.add(entryName)
+                }
+            }
+        }
+
+        var includesPrivateData = false
+        var includesDeviceEncryptedData = false
+        var includesExternalData = false
+        var preservesLoginMeta = false
+        var grantedPermissions: List<String> = emptyList()
+        var plaintextSsaid: String? = null
+
+        if (scope.includeData) {
+            if (settings.mode == BackupMode.ROOT) {
+                val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
+                // 单次 su --mount-master 批处理脚本一次性完成 force-stop、CE/DE/外部目录拷贝与权限/SSAID 采集
+                val batched = rootShellHelper.stageAllBackupDataBatched(
+                    userId = app.userId,
+                    packageName = app.packageName,
+                    stagingRootDir = stagingRoot,
+                    callerUid = callerUid
+                )
+
+                if (batched.hasCe) {
+                    sourcePaths.add(File(stagingRoot, "data_ce").absolutePath)
+                    archiveEntries.add("data_ce")
+                    includesPrivateData = true
+                }
+                if (batched.hasDe) {
+                    sourcePaths.add(File(stagingRoot, "data_de").absolutePath)
+                    archiveEntries.add("data_de")
+                    includesDeviceEncryptedData = true
+                }
+                if (batched.external.hasData) {
+                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
+                    archiveEntries.add("external_data")
+                }
+                if (batched.external.hasObb) {
+                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
+                    archiveEntries.add("external_obb")
+                }
+                if (batched.external.hasMedia) {
+                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
+                    archiveEntries.add("external_media")
+                }
+                includesExternalData = batched.external.hasAny
+
+                grantedPermissions = batched.grantedPermissions
+                plaintextSsaid = batched.plaintextSsaid
+                preservesLoginMeta = includesPrivateData || includesDeviceEncryptedData || grantedPermissions.isNotEmpty()
+
+                if (preservesLoginMeta) {
+                    val metaDir = File(stagingRoot, "meta").apply { mkdirs() }
+                    val loginMetaFile = File(metaDir, "login_meta.json")
+                    val metaJson = buildLoginMetaJson(
+                        userId = app.userId,
+                        userLabel = app.userLabel,
+                        packageName = app.packageName,
+                        isSystemApp = app.isSystemApp,
+                        grantedPermissions = grantedPermissions,
+                        ssaid = plaintextSsaid
+                    )
+                    loginMetaFile.writeText(metaJson, Charsets.UTF_8)
+                    sourcePaths.add(metaDir.absolutePath)
+                    archiveEntries.add("meta")
+                }
+            } else {
+                val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
+                if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
+                    val children = externalDir.listFiles()
+                    if (children != null && children.isNotEmpty()) {
+                        sourcePaths.add(externalDir.absolutePath)
+                        archiveEntries.add("external_data")
+                        includesExternalData = true
+                    }
+                }
+            }
+        }
+
+        if (sourcePaths.isEmpty()) {
+            return@withContext PreparedAppStaging(
+                stagingRoot = stagingRoot,
+                error = "未能采集到任何可备份文件"
+            )
+        }
+
+        PreparedAppStaging(
+            stagingRoot = stagingRoot,
+            sourcePaths = sourcePaths,
+            archiveEntries = archiveEntries,
+            apkEntryNames = apkEntryNames,
+            includesPrivateData = includesPrivateData,
+            includesDeviceEncryptedData = includesDeviceEncryptedData,
+            includesExternalData = includesExternalData,
+            preservesLoginMeta = preservesLoginMeta,
+            grantedPermissions = grantedPermissions,
+            plaintextSsaid = plaintextSsaid
+        )
+    }
+
+    /**
+     * 以无人工睡眠阻塞的 100% 原生满速模式执行单个应用的完整备份流水线。
+     *
+     * 仅发射真实的 `SCANNING` 与 `SLICING`（Rust 0..64 实时分片进度）并在落盘后立即返回，
+     * 由前端独立动画队列平滑衔接封箱、盖章与出库编排，彻底避免 UI 睡眠拖慢备份吞吐。
+     *
+     * @param app 待备份的应用信息（包含 `userId`、`userLabel`、`isSystemApp`、`iconPixelGrid` 等元数据）。
      * @param index 当前应用在批次中的 1-based 序号。
      * @param totalApps 本批次待备份应用总数。
      * @param settings 当前全局备份设置。
@@ -106,8 +282,12 @@ class BackupPipelineRepository(
      * @param cancelFlagFile 取消标志文件；文件存在时中止任务。
      * @param completedPackages 已完成应用键（`appKey`）集合快照。
      * @param failedPackages 已失败应用键（`appKey`）及原因映射快照。
+     * @param sessionId 本次批量备份共享的批次 ID。
+     * @param sessionLabel 本次批量备份的中文可读标题。
+     * @param preStaged 可选由流水线提前预热好的暂存快照；为 `null` 时现场调用 [prepareAppStaging]。
+     * @param onPackingComplete 在 Rust 打包完成时触发的可选钩子，用于并发启动下一应用暂存。
      * @param onStateUpdate 状态更新回调。
-     * @return 单应用备份结果封装 [SingleBackupOutcome]。
+     * @return 单应用备份结果封装 [SingleBackupOutcome]（含原始字节数用于累计汇总）。
      */
     suspend fun backupSingleApp(
         app: AppItem,
@@ -118,15 +298,17 @@ class BackupPipelineRepository(
         cancelFlagFile: File,
         completedPackages: Set<String>,
         failedPackages: Map<String, String>,
+        sessionId: String = "",
+        sessionLabel: String = "",
+        scope: AppBackupScope = AppBackupScope(),
+        preStaged: PreparedAppStaging? = null,
+        onPackingComplete: (() -> Unit)? = null,
         onStateUpdate: (ActiveBackupState) -> Unit
     ): SingleBackupOutcome = withContext(Dispatchers.IO) {
         val outputDir = File(settings.backupDirPath).apply { if (!exists()) mkdirs() }
-        val stagingRoot = File(
-            workCacheDir,
-            "stage_u${app.userId}_${app.packageName}_${System.currentTimeMillis()}"
-        )
         val totalChunks = DEFAULT_TOTAL_CHUNKS
         val displayTag = if (app.isClonedApp) "${app.appName} (${app.userLabel})" else app.appName
+        var staging: PreparedAppStaging? = preStaged
 
         fun emit(
             stage: BackupStage,
@@ -162,7 +344,7 @@ class BackupPipelineRepository(
                 return@withContext SingleBackupOutcome(cancelled = true)
             }
 
-            // 1. SCANNING：扫描 APK 与数据目录，驱动顶部应用卡激光光束
+            // 1. SCANNING：采集 APK 与 Root 批处理暂存（无人工 delay）
             emit(
                 stage = BackupStage.SCANNING,
                 chunkIndex = 0,
@@ -170,108 +352,9 @@ class BackupPipelineRepository(
                 statusMessage = "正在扫描 $displayTag..."
             )
 
-            val sourcePaths = ArrayList<String>()
-            val archiveEntries = ArrayList<String>()
-            val apkEntryNames = ArrayList<String>()
-
-            app.apkPaths.forEachIndexed { idx, apkPath ->
-                val apkFile = File(apkPath)
-                if (apkFile.exists() && apkFile.canRead()) {
-                    val entryName = if (idx == 0) "base.apk" else "split_${idx}_${apkFile.name}"
-                    sourcePaths.add(apkFile.absolutePath)
-                    archiveEntries.add("apks/$entryName")
-                    apkEntryNames.add(entryName)
-                }
-            }
-
-            if (sourcePaths.isEmpty()) {
-                return@withContext SingleBackupOutcome(
-                    error = "未能读取 $displayTag 的 APK 文件"
-                )
-            }
-
-            var includesPrivateData = false
-            var includesDeviceEncryptedData = false
-            var includesExternalData = false
-            var preservesLoginMeta = false
-            var grantedPermissions: List<String> = emptyList()
-            var plaintextSsaid: String? = null
-
-            if (settings.mode == BackupMode.ROOT) {
-                val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-
-                // 先停止目标用户空间下的应用进程，确保 SQLite WAL/SHM 与 shared_prefs 完整落盘
-                rootShellHelper.forceStopPackage(app.userId, app.packageName)
-
-                val ceStageDir = File(stagingRoot, "data_ce")
-                if (rootShellHelper.stagePrivateDataCe(app.userId, app.packageName, ceStageDir, callerUid)) {
-                    sourcePaths.add(ceStageDir.absolutePath)
-                    archiveEntries.add("data_ce")
-                    includesPrivateData = true
-                }
-
-                val deStageDir = File(stagingRoot, "data_de")
-                if (rootShellHelper.stagePrivateDataDe(app.userId, app.packageName, deStageDir, callerUid)) {
-                    sourcePaths.add(deStageDir.absolutePath)
-                    archiveEntries.add("data_de")
-                    includesDeviceEncryptedData = true
-                }
-
-                val externalStage = rootShellHelper.stageExternalMediaDirs(
-                    userId = app.userId,
-                    packageName = app.packageName,
-                    stagingRootDir = stagingRoot,
-                    callerUid = callerUid
-                )
-                if (externalStage.hasData) {
-                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
-                    archiveEntries.add("external_data")
-                }
-                if (externalStage.hasObb) {
-                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
-                    archiveEntries.add("external_obb")
-                }
-                if (externalStage.hasMedia) {
-                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
-                    archiveEntries.add("external_media")
-                }
-                includesExternalData = externalStage.hasAny
-
-                // 采集登录态恢复元信息（已授权运行时权限与仅明文 XML 下的 SSAID）
-                grantedPermissions = rootShellHelper.queryGrantedRuntimePermissions(app.userId, app.packageName)
-                plaintextSsaid = rootShellHelper.readPlaintextSsaidOrNull(app.userId, app.packageName)
-                preservesLoginMeta = includesPrivateData || includesDeviceEncryptedData || grantedPermissions.isNotEmpty()
-
-                if (preservesLoginMeta) {
-                    val metaDir = File(stagingRoot, "meta").apply { mkdirs() }
-                    val loginMetaFile = File(metaDir, "login_meta.json")
-                    val metaJson = buildLoginMetaJson(
-                        userId = app.userId,
-                        userLabel = app.userLabel,
-                        packageName = app.packageName,
-                        isSystemApp = app.isSystemApp,
-                        grantedPermissions = grantedPermissions,
-                        ssaid = plaintextSsaid
-                    )
-                    loginMetaFile.writeText(metaJson, Charsets.UTF_8)
-                    sourcePaths.add(metaDir.absolutePath)
-                    archiveEntries.add("meta")
-                }
-            } else {
-                // 非 Root 模式尝试采集当前进程可读的外部数据目录（若无权限则静默跳过）
-                val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
-                if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
-                    val children = externalDir.listFiles()
-                    if (children != null && children.isNotEmpty()) {
-                        sourcePaths.add(externalDir.absolutePath)
-                        archiveEntries.add("external_data")
-                        includesExternalData = true
-                    }
-                }
-            }
-
-            if (pacing.scanningHoldMs > 0L) {
-                delay(pacing.scanningHoldMs)
+            val prepared = staging ?: prepareAppStaging(app, settings, scope).also { staging = it }
+            if (prepared.error != null) {
+                return@withContext SingleBackupOutcome(error = prepared.error)
             }
             if (cancelFlagFile.exists()) {
                 return@withContext SingleBackupOutcome(cancelled = true)
@@ -279,6 +362,7 @@ class BackupPipelineRepository(
 
             val createdAt = System.currentTimeMillis()
             val encrypted = settings.encryptionEnabled && !effectivePassphrase.isNullOrEmpty()
+            val includesApk = scope.includeApk && prepared.apkEntryNames.isNotEmpty()
             val manifest = ArchiveManifest(
                 packageName = app.packageName,
                 appName = app.appName,
@@ -288,31 +372,39 @@ class BackupPipelineRepository(
                 compressionLevel = settings.compressionLevel,
                 encrypted = encrypted,
                 createdAtEpochMs = createdAt,
-                apkEntryNames = apkEntryNames,
-                includesPrivateData = includesPrivateData,
-                includesDeviceEncryptedData = includesDeviceEncryptedData,
-                includesExternalData = includesExternalData,
+                apkEntryNames = prepared.apkEntryNames,
+                includesPrivateData = prepared.includesPrivateData,
+                includesDeviceEncryptedData = prepared.includesDeviceEncryptedData,
+                includesExternalData = prepared.includesExternalData,
                 userId = app.userId,
                 userLabel = app.userLabel,
                 isSystemApp = app.isSystemApp,
-                preservesLoginMeta = preservesLoginMeta,
-                grantedPermissions = grantedPermissions,
-                ssaid = plaintextSsaid
+                preservesLoginMeta = prepared.preservesLoginMeta,
+                grantedPermissions = prepared.grantedPermissions,
+                ssaid = prepared.plaintextSsaid,
+                includesApk = includesApk
             )
 
             val fileName = buildArchiveFileName(app.userId, app.packageName, app.versionName, createdAt)
             val outputFile = File(outputDir, fileName)
 
-            // 2. SLICING：调用 Rust 引擎打包并接收 1..64 分片进度
-            var highestReportedChunk = 0
-            var lastTotalBytes = app.estimatedSizeBytes.coerceAtLeast(1L)
+            // 2. SLICING：根据是否启用增量备份选择全量打包或 Rust BLAKE3 文件指纹差异打包
+            val scopeEstimateBytes = (
+                (if (scope.includeApk) app.apkSizeBytes else 0L) +
+                    (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
+                ).coerceAtLeast(1L)
+            var lastTotalBytes = scopeEstimateBytes
             var lastSpeed = 0L
 
             emit(
                 stage = BackupStage.SLICING,
                 chunkIndex = 1,
                 progressFraction = 1f / totalChunks,
-                statusMessage = "正在切片压缩 $displayTag..."
+                statusMessage = if (settings.incrementalEnabled) {
+                    "正在比对变动文件 $displayTag..."
+                } else {
+                    "正在高速压缩 $displayTag..."
+                }
             )
 
             val callback = object : BackupProgressCallback {
@@ -325,9 +417,6 @@ class BackupPipelineRepository(
                 ) {
                     val safeTotal = totalChunks.coerceAtLeast(1)
                     val clampedChunk = chunkIndex.coerceIn(0, safeTotal)
-                    if (clampedChunk > highestReportedChunk) {
-                        highestReportedChunk = clampedChunk
-                    }
                     lastTotalBytes = totalBytes.coerceAtLeast(bytesProcessed).coerceAtLeast(1L)
                     lastSpeed = speedBytesPerSec
                     emit(
@@ -337,72 +426,127 @@ class BackupPipelineRepository(
                         bytesProcessed = bytesProcessed,
                         totalBytes = lastTotalBytes,
                         speedBytesPerSec = speedBytesPerSec,
-                        statusMessage = "正在封装体素块 $clampedChunk/$safeTotal · $displayTag"
+                        statusMessage = "正在高速打包 $clampedChunk/$safeTotal · $displayTag"
                     )
                 }
             }
 
-            val nativeResult = nativeEngine.createBackup(
-                manifestJson = manifest.toJsonString(),
-                sourcePaths = sourcePaths,
-                archiveEntries = archiveEntries,
-                outputPath = outputFile.absolutePath,
-                compressionLevel = settings.compressionLevel.zstdLevel,
-                passphrase = if (encrypted) effectivePassphrase else null,
-                cancelFlagPath = cancelFlagFile.absolutePath,
-                callback = callback
-            )
+            var finalArchivePath: String
+            var finalSize: Long
+            var blake3Hash: String
+            var finalEncrypted: Boolean
+            var isIncrementalArchive = false
+            var parentArchiveId: String? = null
+            var savedIndexPath: String? = null
+            var skippedFilesCount = 0
 
-            if (nativeResult.cancelled || cancelFlagFile.exists()) {
-                return@withContext SingleBackupOutcome(cancelled = true)
-            }
-            if (!nativeResult.ok) {
-                return@withContext SingleBackupOutcome(
-                    error = nativeResult.error ?: "Rust 引擎打包失败"
+            if (settings.incrementalEnabled) {
+                val existingRecords = catalogStore.loadRecords(pruneMissing = true)
+                val baseArchive = existingRecords.firstOrNull { rec ->
+                    rec.userId == app.userId &&
+                        rec.packageName == app.packageName &&
+                        !rec.indexPath.isNullOrBlank() &&
+                        File(rec.indexPath).exists()
+                }
+                val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
+
+                val incResult = nativeEngine.createIncrementalBackup(
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = prepared.sourcePaths,
+                    archiveEntries = prepared.archiveEntries,
+                    baseIndexPath = baseArchive?.indexPath,
+                    outputPath = outputFile.absolutePath,
+                    indexOutputPath = indexOutputFile.absolutePath,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    passphrase = if (encrypted) effectivePassphrase else null,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
                 )
-            }
 
-            // 对极小 APK 补齐平滑分片过渡，确保 4×4×4 亚克力立方体完整堆叠到 64/64
-            if (highestReportedChunk < totalChunks && pacing.minSlicingStepMs > 0L) {
-                val startChunk = (highestReportedChunk + 1).coerceAtLeast(1)
-                val stepStride = ((totalChunks - startChunk) / 16).coerceAtLeast(1)
-                var current = startChunk
-                while (current <= totalChunks) {
-                    emit(
-                        stage = BackupStage.SLICING,
-                        chunkIndex = current,
-                        progressFraction = current.toFloat() / totalChunks.toFloat(),
-                        bytesProcessed = lastTotalBytes,
-                        totalBytes = lastTotalBytes,
-                        speedBytesPerSec = lastSpeed,
-                        statusMessage = "正在封装体素块 $current/$totalChunks · $displayTag"
-                    )
-                    delay(pacing.minSlicingStepMs)
-                    if (current == totalChunks) break
-                    current = (current + stepStride).coerceAtMost(totalChunks)
+                if (incResult.cancelled || cancelFlagFile.exists()) {
+                    return@withContext SingleBackupOutcome(cancelled = true)
                 }
+                if (!incResult.ok) {
+                    return@withContext SingleBackupOutcome(
+                        error = incResult.error ?: "增量打包失败"
+                    )
+                }
+                finalArchivePath = incResult.archivePath.ifBlank { outputFile.absolutePath }
+                finalSize = if (incResult.archiveSize > 0L) incResult.archiveSize else outputFile.length()
+                blake3Hash = incResult.blake3
+                finalEncrypted = incResult.encrypted || encrypted
+                isIncrementalArchive = incResult.isIncremental
+                parentArchiveId = if (incResult.isIncremental) baseArchive?.id else null
+                savedIndexPath = indexOutputFile.absolutePath.takeIf { indexOutputFile.exists() }
+                skippedFilesCount = incResult.skippedFiles
             } else {
-                emit(
-                    stage = BackupStage.SLICING,
-                    chunkIndex = totalChunks,
-                    progressFraction = 1f,
-                    bytesProcessed = lastTotalBytes,
-                    totalBytes = lastTotalBytes,
-                    speedBytesPerSec = lastSpeed,
-                    statusMessage = "体素立方体构建完成 · $displayTag"
+                val nativeResult = nativeEngine.createBackup(
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = prepared.sourcePaths,
+                    archiveEntries = prepared.archiveEntries,
+                    outputPath = outputFile.absolutePath,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    passphrase = if (encrypted) effectivePassphrase else null,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
                 )
+
+                if (nativeResult.cancelled || cancelFlagFile.exists()) {
+                    return@withContext SingleBackupOutcome(cancelled = true)
+                }
+                if (!nativeResult.ok) {
+                    return@withContext SingleBackupOutcome(
+                        error = nativeResult.error ?: "打包归档失败"
+                    )
+                }
+                finalArchivePath = nativeResult.archivePath.ifBlank { outputFile.absolutePath }
+                finalSize = if (nativeResult.archiveSize > 0L) nativeResult.archiveSize else outputFile.length()
+                blake3Hash = nativeResult.blake3
+                finalEncrypted = nativeResult.encrypted || encrypted
             }
+
+            // 打包已落盘：立即触发下一应用并发预热，并直接提交记录（零睡眠等待动画）
+            onPackingComplete?.invoke()
+
+            emit(
+                stage = BackupStage.SLICING,
+                chunkIndex = totalChunks,
+                progressFraction = 1f,
+                bytesProcessed = lastTotalBytes,
+                totalBytes = lastTotalBytes,
+                speedBytesPerSec = lastSpeed,
+                statusMessage = "已完成归档写入 · $displayTag"
+            )
 
             // 若用户配置了 SAF 目录树，额外镜像同步副本（非致命降级）
             if (!settings.backupDirTreeUri.isNullOrBlank()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
-            val finalArchivePath = nativeResult.archivePath.ifBlank { outputFile.absolutePath }
-            val finalSize = if (nativeResult.archiveSize > 0L) {
-                nativeResult.archiveSize
-            } else {
-                outputFile.length()
+            // 若开启备份后自动上传 FTP，使用纯 Rust FTP 客户端静默镜像上传（网络异常不影响本地归档成功）
+            val ftp = settings.ftpConfig
+            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists()) {
+                runCatching {
+                    nativeEngine.ftpUpload(
+                        host = ftp.host,
+                        port = ftp.port,
+                        username = ftp.username,
+                        password = ftp.password,
+                        remoteDir = ftp.remoteDir,
+                        localFilePath = outputFile.absolutePath,
+                        remoteFileName = outputFile.name,
+                        cancelFlagPath = cancelFlagFile.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) = Unit
+                        }
+                    )
+                }
             }
 
             val record = ArchiveRecord(
@@ -413,66 +557,35 @@ class BackupPipelineRepository(
                 backupMode = settings.mode,
                 archivePath = finalArchivePath,
                 archiveSizeBytes = finalSize,
-                blake3Hash = nativeResult.blake3,
-                encrypted = nativeResult.encrypted || encrypted,
+                blake3Hash = blake3Hash,
+                encrypted = finalEncrypted,
                 createdAtEpochMs = createdAt,
                 compressionLevel = settings.compressionLevel,
-                verifiedState = if (nativeResult.blake3.isNotBlank()) VerifyState.VALID else VerifyState.UNKNOWN,
+                verifiedState = if (blake3Hash.isNotBlank()) VerifyState.VALID else VerifyState.UNKNOWN,
                 userId = app.userId,
                 userLabel = app.userLabel,
                 isSystemApp = app.isSystemApp,
-                includesPrivateData = includesPrivateData || includesDeviceEncryptedData,
-                preservesLoginMeta = preservesLoginMeta
+                includesPrivateData = prepared.includesPrivateData || prepared.includesDeviceEncryptedData,
+                preservesLoginMeta = prepared.preservesLoginMeta,
+                sessionId = sessionId,
+                sessionLabel = sessionLabel,
+                iconPixelGrid = app.iconPixelGrid,
+                includesApk = includesApk,
+                isIncremental = isIncrementalArchive,
+                parentArchiveId = parentArchiveId,
+                indexPath = savedIndexPath,
+                skippedFilesCount = skippedFilesCount
             )
             catalogStore.upsertRecord(record)
 
-            // 3. PACKING_BOX：完整亚克力立方体抛入卡通纸箱
-            emit(
-                stage = BackupStage.PACKING_BOX,
-                chunkIndex = totalChunks,
-                progressFraction = 1f,
-                bytesProcessed = lastTotalBytes,
-                totalBytes = lastTotalBytes,
-                speedBytesPerSec = lastSpeed,
-                statusMessage = "正在将 $displayTag 装入纸箱..."
+            SingleBackupOutcome(
+                record = record,
+                sourceBytesProcessed = lastTotalBytes.coerceAtLeast(scopeEstimateBytes)
             )
-            if (pacing.packingBoxHoldMs > 0L) {
-                delay(pacing.packingBoxHoldMs)
-            }
-
-            // 4. SEALING：折页合拢、封箱胶带封装并加盖 BLAKE3 校验章
-            emit(
-                stage = BackupStage.SEALING,
-                chunkIndex = totalChunks,
-                progressFraction = 1f,
-                bytesProcessed = lastTotalBytes,
-                totalBytes = lastTotalBytes,
-                speedBytesPerSec = lastSpeed,
-                statusMessage = "正在封箱并加盖 BLAKE3 校验印章..."
-            )
-            if (pacing.sealingHoldMs > 0L) {
-                delay(pacing.sealingHoldMs)
-            }
-
-            // 5. DISPATCHING：传送带运转将纸箱送出画面
-            emit(
-                stage = BackupStage.DISPATCHING,
-                chunkIndex = totalChunks,
-                progressFraction = 1f,
-                bytesProcessed = lastTotalBytes,
-                totalBytes = lastTotalBytes,
-                speedBytesPerSec = lastSpeed,
-                statusMessage = "纸箱已封存出库 · $displayTag"
-            )
-            if (pacing.dispatchingHoldMs > 0L) {
-                delay(pacing.dispatchingHoldMs)
-            }
-
-            SingleBackupOutcome(record = record)
         } catch (t: Throwable) {
             SingleBackupOutcome(error = t.message ?: "备份过程中出现未知错误")
         } finally {
-            stagingRoot.deleteRecursively()
+            staging?.cleanup()
         }
     }
 
@@ -505,9 +618,9 @@ class BackupPipelineRepository(
         catalogStore.updateVerifyState(archive.id, state)
 
         val message = if (state == VerifyState.VALID) {
-            "BLAKE3 完整性校验通过 (${result.actualBlake3.take(12)}…)"
+            "归档文件完好，校验通过"
         } else {
-            result.error ?: "归档校验失败，文件可能已损坏或口令错误"
+            result.error ?: "归档文件已损坏或密码错误"
         }
         VerifyOutcome(verifyState = state, message = message)
     }
@@ -515,16 +628,10 @@ class BackupPipelineRepository(
     /**
      * 还原指定归档。
      *
-     * - Root 模式下：先由 Rust 解包至临时目录，按归档目标 `userId` 安装 Base+Split APK（对于预装系统应用，
-     *   若系统分区签名/降级限制导致重装 APK 失败则自动跳过而不中断后续数据恢复）；
-     *   随后执行 `am force-stop --user <uid>`，读取真实 `uid:gid`，恢复 CE（`data_ce` / 兼容旧 `data`）与 DE（`data_de`），
-     *   对 CE 与 DE 目录均执行 `chown -R` 与 `restorecon -RF`，恢复外部 `{data,obb,media}`，
-     *   最后通过 `pm grant --user <uid>` 重新授予记录的运行时权限以完整保留登录态。
-     * - 无 Root 模式下：由 Rust 解包至专属还原目录，找到主 APK 后调用系统安装器（通过 `FileProvider` URI）。
-     *
      * @param archive 待还原的归档记录。
      * @param activeMode 当前选中的运行模式（Root 或无 Root）。
      * @param passphrase 可选解密口令（严禁输出到日志）。
+     * @param externalCancelFlag 可选由批量还原任务共享的取消标志文件；为 `null` 时内部创建单次临时取消标记。
      * @param onProgress 还原进度回调（0f..1f 及实时文案）。
      * @return 还原结果与提示文案。
      */
@@ -532,6 +639,7 @@ class BackupPipelineRepository(
         archive: ArchiveRecord,
         activeMode: BackupMode,
         passphrase: String?,
+        externalCancelFlag: File? = null,
         onProgress: (Float, String) -> Unit
     ): RestoreOutcome = withContext(Dispatchers.IO) {
         val archiveFile = File(archive.archivePath)
@@ -542,15 +650,32 @@ class BackupPipelineRepository(
             )
         }
 
-        val restoreDir = File(
+        workCacheDir.mkdirs()
+        val candidateRestoreDir = File(
             workCacheDir,
             "restore_u${archive.userId}_${archive.packageName}_${System.currentTimeMillis()}"
         )
-        val cancelFlag = File(workCacheDir, "restore_cancel_${System.currentTimeMillis()}.flag")
+        // 若旧版本残留导致 workCacheDir 不可写，自动回落到父缓存目录下的应用自有子目录，防止 os error 13
+        val restoreDir = if (candidateRestoreDir.mkdirs() || (candidateRestoreDir.exists() && candidateRestoreDir.canWrite())) {
+            candidateRestoreDir
+        } else {
+            File(
+                workCacheDir.parentFile ?: workCacheDir,
+                "cratebackup_restore_u${archive.userId}_${archive.packageName}_${System.currentTimeMillis()}"
+            ).apply { mkdirs() }
+        }
+        val ownsCancelFlag = externalCancelFlag == null
+        val cancelFlag = externalCancelFlag
+            ?: File(restoreDir.parentFile ?: workCacheDir, "restore_cancel_${System.currentTimeMillis()}.flag")
         var keepDirForSystemInstaller = false
 
         try {
-            restoreDir.mkdirs()
+            if (cancelFlag.exists()) {
+                return@withContext RestoreOutcome(success = false, message = "已取消还原")
+            }
+            if (!restoreDir.exists()) {
+                restoreDir.mkdirs()
+            }
             onProgress(0.05f, "正在解包 ${archive.appName}...")
 
             val callback = object : BackupProgressCallback {
@@ -570,27 +695,49 @@ class BackupPipelineRepository(
                 }
             }
 
-            val unpackResult = nativeEngine.restoreBackup(
-                archivePath = archive.archivePath,
-                targetDir = restoreDir.absolutePath,
-                passphrase = passphrase,
-                cancelFlagPath = cancelFlag.absolutePath,
-                callback = callback
-            )
-
-            if (!unpackResult.ok) {
-                return@withContext RestoreOutcome(
-                    success = false,
-                    message = unpackResult.error ?: "归档解包失败"
+            val unpackManifestJson: String?
+            if (archive.isIncremental) {
+                val allRecords = catalogStore.loadRecords(pruneMissing = true)
+                val chain = resolveIncrementalChain(archive, allRecords)
+                val chainPaths = chain.map { it.archivePath }
+                val incRestore = nativeEngine.restoreIncrementalChain(
+                    chainArchivePaths = chainPaths,
+                    targetDir = restoreDir.absolutePath,
+                    passphrase = passphrase,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = callback
                 )
+                if (!incRestore.ok) {
+                    return@withContext RestoreOutcome(
+                        success = false,
+                        message = incRestore.error ?: "增量归档链解包失败"
+                    )
+                }
+                unpackManifestJson = incRestore.manifestJson
+            } else {
+                val unpackResult = nativeEngine.restoreBackup(
+                    archivePath = archive.archivePath,
+                    targetDir = restoreDir.absolutePath,
+                    passphrase = passphrase,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = callback
+                )
+                if (!unpackResult.ok) {
+                    return@withContext RestoreOutcome(
+                        success = false,
+                        message = unpackResult.error ?: "归档解包失败"
+                    )
+                }
+                unpackManifestJson = unpackResult.manifestJson
             }
 
-            val manifest = unpackResult.manifestJson?.let { ArchiveManifest.fromJsonString(it) }
+            val manifest = unpackManifestJson?.let { ArchiveManifest.fromJsonString(it) }
                 ?: File(restoreDir, "manifest.json").takeIf { it.exists() }
                     ?.let { ArchiveManifest.fromJsonString(it.readText(Charsets.UTF_8)) }
 
             val targetUserId = manifest?.userId ?: archive.userId
             val isSystemApp = manifest?.isSystemApp ?: archive.isSystemApp
+            val includesApk = manifest?.includesApk ?: archive.includesApk
 
             val apksDir = File(restoreDir, "apks")
             val apkFiles = apksDir.listFiles()
@@ -599,10 +746,9 @@ class BackupPipelineRepository(
                 .orEmpty()
 
             if (activeMode == BackupMode.ROOT) {
-                if (apkFiles.isNotEmpty()) {
+                if (includesApk && apkFiles.isNotEmpty()) {
                     onProgress(0.65f, "正在为 ${archive.userLabel} 安装 ${archive.appName}...")
                     val installRes = rootShellHelper.installApksAsRoot(targetUserId, apkFiles)
-                    // 预装系统应用重装 APK 可能因系统分区或版本降级被 pm 拒绝，此时跳过 APK 安装继续恢复私有数据
                     if (!installRes.isSuccess && !isSystemApp) {
                         return@withContext RestoreOutcome(
                             success = false,
@@ -616,7 +762,7 @@ class BackupPipelineRepository(
                 val deDir = File(restoreDir, "data_de").takeIf { it.exists() }
 
                 if (ceDir != null || deDir != null) {
-                    onProgress(0.80f, "正在恢复 CE/DE 私有数据并修复 UID/SELinux 权限...")
+                    onProgress(0.80f, "正在恢复应用数据与登录状态...")
                     val dataRes = rootShellHelper.restorePrivateDataCeAndDe(
                         userId = targetUserId,
                         packageName = archive.packageName,
@@ -626,7 +772,7 @@ class BackupPipelineRepository(
                     if (!dataRes.isSuccess) {
                         return@withContext RestoreOutcome(
                             success = false,
-                            message = "恢复 CE/DE 私有数据失败: ${dataRes.stderr.ifBlank { dataRes.stdout }}"
+                            message = "恢复应用数据失败: ${dataRes.stderr.ifBlank { dataRes.stdout }}"
                         )
                     }
                 }
@@ -636,14 +782,14 @@ class BackupPipelineRepository(
 
                 val recordedPerms = manifest?.grantedPermissions.orEmpty()
                 if (recordedPerms.isNotEmpty()) {
-                    onProgress(0.95f, "正在重新授予已记录的运行时权限...")
+                    onProgress(0.95f, "正在恢复应用权限...")
                     rootShellHelper.regrantRuntimePermissions(targetUserId, archive.packageName, recordedPerms)
                 }
 
-                onProgress(1f, "Root 全量还原完成（已修复权限与登录态数据）")
+                onProgress(1f, "应用与数据已还原完成")
                 RestoreOutcome(
                     success = true,
-                    message = "${archive.appName} (${archive.userLabel}) 已通过 Root 全量还原完成"
+                    message = "${archive.appName} (${archive.userLabel}) 应用与数据已还原完成"
                 )
             } else {
                 val baseApk = apkFiles.firstOrNull()
@@ -673,7 +819,9 @@ class BackupPipelineRepository(
                 message = "还原异常: ${t.message ?: t.javaClass.simpleName}"
             )
         } finally {
-            cancelFlag.delete()
+            if (ownsCancelFlag) {
+                cancelFlag.delete()
+            }
             if (!keepDirForSystemInstaller) {
                 restoreDir.deleteRecursively()
             }
@@ -697,6 +845,32 @@ class BackupPipelineRepository(
          * 默认逻辑分片数（对应 4×4×4 亚克力体素立方体）。
          */
         const val DEFAULT_TOTAL_CHUNKS = 64
+
+        /**
+         * 从目标增量归档向上回溯 `parentArchiveId`，构造从基线包到目标包的有序增量还原链 `[base, inc1, ..., target]`。
+         *
+         * 内置环路检测集合，避免异常索引导致无限循环。
+         *
+         * @param target 目标待还原归档记录。
+         * @param allRecords 仓库中的全部归档记录。
+         * @return 按时间从基线到目标有序排列的归档链列表。
+         */
+        fun resolveIncrementalChain(
+            target: ArchiveRecord,
+            allRecords: List<ArchiveRecord>
+        ): List<ArchiveRecord> {
+            val byId = allRecords.associateBy { it.id }
+            val chain = ArrayList<ArchiveRecord>()
+            val visited = HashSet<String>()
+            var current: ArchiveRecord? = target
+            while (current != null && visited.add(current.id)) {
+                chain.add(current)
+                val parentId = current.parentArchiveId
+                current = if (!parentId.isNullOrBlank()) byId[parentId] else null
+            }
+            chain.reverse()
+            return chain
+        }
 
         /**
          * 构造写入 `meta/login_meta.json` 的登录态元信息 UTF-8 JSON 内容。
@@ -783,9 +957,11 @@ class BackupPipelineRepository(
  * @property record 成功时产出的归档记录。
  * @property cancelled 是否因用户主动取消而终止。
  * @property error 失败时的可读错误描述。
+ * @property sourceBytesProcessed 本次应用参与打包的原始总字节数（用于汇总最终批次进度统计）。
  */
 data class SingleBackupOutcome(
     val record: ArchiveRecord? = null,
     val cancelled: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val sourceBytesProcessed: Long = 0L
 )

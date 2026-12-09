@@ -21,11 +21,11 @@ data class AppScanResult(
 )
 
 /**
- * 已安装应用与多用户分身应用扫描器。
+ * 已安装应用与多用户分身应用扫描器（两阶段高性能架构）。
  *
- * 在 `Dispatchers.Default` 后台线程读取主空间（User 0）应用信息、提取图标亚克力色板；
- * 当设备具备 Root 权限时，进一步通过 [RootShellHelper] 枚举多用户空间（如 MIUI/HyperOS 999 分身、
- * 工作空间 10、三星双开等），将分身空间中安装的应用独立实例化为 `isClonedApp = true` 的 [AppItem]。
+ * - **第一阶段（极速列表加载）**：在 `Dispatchers.Default` 快速读取包元数据与 APK 体积，
+ *   不解码任何应用图标也不提取 `iconPixelGrid`，确保即使设备安装上千个应用也能瞬间首屏展示；
+ * - **按需图标色阵提取**：仅在用户真正点击「开始打包」时，对已勾选的应用懒加载提取 `accentColors` 与 4×4 `iconPixelGrid`。
  *
  * @property context 应用上下文，用于访问 [PackageManager]。
  * @property rootShellHelper Root 多用户查询助手。
@@ -36,10 +36,10 @@ class InstalledAppScanner(
 ) {
 
     /**
-     * 扫描设备上的可备份应用列表与可用用户空间列表。
+     * 极速扫描设备上的可备份应用列表与可用用户空间列表（跳过图标位图解码）。
      *
      * @param includeSystemApps 是否包含主空间系统预装应用。
-     * @param rootAvailable 当前设备是否具备可用的 Root 权限（决定是否扫描分身空间及标记 `hasPrivateData`）。
+     * @param rootAvailable 当前设备是否具备可用的 Root 权限（决定是否扫描分身空间及将 `dataSizeBytes` 初始标记为 `-1L` 异步统计）。
      * @return 包含完整应用列表与用户空间列表的 [AppScanResult]。
      */
     suspend fun scanInstalledApps(
@@ -68,7 +68,7 @@ class InstalledAppScanner(
             val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
                 (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
 
-            val estimatedSize = apkPaths.sumOf { path ->
+            val apkSize = apkPaths.sumOf { path ->
                 runCatching { File(path).length().coerceAtLeast(0L) }.getOrDefault(0L)
             }
 
@@ -76,22 +76,22 @@ class InstalledAppScanner(
                 pm.getApplicationLabel(appInfo).toString().trim()
             }.getOrDefault(pkgInfo.packageName).ifBlank { pkgInfo.packageName }
 
-            val iconDrawable = runCatching { pm.getApplicationIcon(appInfo) }.getOrNull()
-            val accentColors = AppIconPaletteExtractor.extractAccentColors(iconDrawable)
-
             val item = AppItem(
                 packageName = pkgInfo.packageName,
                 appName = appLabel,
                 versionName = pkgInfo.versionName ?: "1.0",
                 versionCode = pkgInfo.longVersionCode,
                 apkPaths = apkPaths,
-                estimatedSizeBytes = estimatedSize,
+                estimatedSizeBytes = apkSize,
                 isSystemApp = isSystem,
-                accentColors = accentColors,
+                accentColors = AppIconPaletteExtractor.DEFAULT_ACRYLIC_PALETTE,
                 userId = 0,
                 userLabel = "主空间",
                 isClonedApp = false,
-                hasPrivateData = rootAvailable
+                hasPrivateData = rootAvailable,
+                iconPixelGrid = emptyList(),
+                apkSizeBytes = apkSize,
+                dataSizeBytes = if (rootAvailable) -1L else 0L
             )
             baseAppMap[pkgInfo.packageName] = item
             if (!isSystem || includeSystemApps) {
@@ -99,7 +99,7 @@ class InstalledAppScanner(
             }
         }
 
-        // Root 模式下枚举分身/工作资料等非零用户空间，并为其中安装的第三方应用生成独立分身卡片
+        // Root 模式下枚举分身/工作资料等非零用户空间，并为其中安装的应用生成独立分身卡片
         val availableUsers = if (rootAvailable) {
             rootShellHelper.listAndroidUsers()
         } else {
@@ -113,14 +113,14 @@ class InstalledAppScanner(
                 for (pkg in clonedPackages) {
                     if (pkg == selfPackage) continue
                     val base = baseAppMap[pkg] ?: continue
-                    // 分身空间通常只关注用户应用（若用户开启包含系统应用，也允许展示）
                     if (base.isSystemApp && !includeSystemApps) continue
                     result.add(
                         base.copy(
                             userId = uid,
                             userLabel = label,
                             isClonedApp = true,
-                            hasPrivateData = true
+                            hasPrivateData = true,
+                            dataSizeBytes = -1L
                         )
                     )
                 }
@@ -129,6 +129,78 @@ class InstalledAppScanner(
 
         result.sortWith(compareBy<AppItem>({ it.appName.lowercase() }, { it.userId }))
         AppScanResult(apps = result, availableUsers = availableUsers)
+    }
+
+    /**
+     * 仅为即将打包的已选应用懒加载提取真实主色板与 4×4 图标像素色阵，避免扫描阶段解码上千个图标拖慢首屏。
+     *
+     * 同一包名在主空间与分身空间共享同一缓存结果，不重复解码。
+     *
+     * @param selectedApps 用户勾选待打包的应用列表。
+     * @return 已填充 `accentColors` 与 `iconPixelGrid` 的应用列表。
+     */
+    suspend fun enrichSelectedAppsIcons(selectedApps: List<AppItem>): List<AppItem> =
+        withContext(Dispatchers.Default) {
+            val pm = context.packageManager
+            val cache = HashMap<String, Pair<List<Int>, List<Int>>>(selectedApps.size)
+            selectedApps.map { app ->
+                if (app.iconPixelGrid.size == 16) {
+                    app
+                } else {
+                    val (palette, grid) = cache.getOrPut(app.packageName) {
+                        val drawable = runCatching { pm.getApplicationIcon(app.packageName) }.getOrNull()
+                        val colors = AppIconPaletteExtractor.extractAccentColors(drawable)
+                        val pixelGrid = AppIconPaletteExtractor.extractIconPixelGrid(drawable, gridSize = 4)
+                        colors to pixelGrid
+                    }
+                    app.copy(accentColors = palette, iconPixelGrid = grid)
+                }
+            }
+        }
+
+    /**
+     * 在无 Root 模式下尝试快速统计指定应用列表可读外部数据目录的大小（不可读时记为 `0L`）。
+     *
+     * @param apps 待统计的应用列表。
+     * @return 以 `appKey` 为键、外部数据字节数为值的映射表。
+     */
+    suspend fun measureNonRootExternalDataSizes(apps: List<AppItem>): Map<String, Long> =
+        withContext(Dispatchers.IO) {
+            val sizes = HashMap<String, Long>(apps.size)
+            for (app in apps) {
+                val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
+                val bytes = if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
+                    computeDirectorySize(externalDir)
+                } else {
+                    0L
+                }
+                sizes[app.appKey] = bytes
+            }
+            sizes
+        }
+
+    /**
+     * 递归累加目录内所有可读常规文件的 64 位字节总大小。
+     *
+     * @param dir 目标目录。
+     * @return 目录总字节数。
+     */
+    private fun computeDirectorySize(dir: File): Long {
+        var total = 0L
+        val stack = ArrayDeque<File>()
+        stack.addLast(dir)
+        while (stack.isNotEmpty()) {
+            val current = stack.removeLast()
+            val children = current.listFiles() ?: continue
+            for (child in children) {
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                } else if (child.isFile) {
+                    total += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        return total
     }
 
     /**
