@@ -3,6 +3,7 @@ package io.cratebackup.app.data
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -88,6 +89,44 @@ class ArchiveCatalogStore(private val indexFile: File) {
             updated
         }
     }
+
+    /**
+     * 更新指定归档的自定义备注文本并原子持久化。
+     *
+     * @param archiveId 目标归档 ID。
+     * @param note 新的备注文本。
+     * @return 更新后的完整倒序归档列表。
+     */
+    suspend fun updateNote(
+        archiveId: String,
+        note: String
+    ): List<ArchiveRecord> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val trimmed = note.trim()
+            val updated = readRecordsUnsafe().map { record ->
+                if (record.id == archiveId) record.copy(note = trimmed) else record
+            }.sortedByDescending { it.createdAtEpochMs }
+            writeRecordsUnsafe(updated)
+            updated
+        }
+    }
+
+    /**
+     * 切换指定归档的锁定防误删状态并原子持久化。
+     *
+     * @param archiveId 目标归档 ID。
+     * @return 更新后的完整倒序归档列表。
+     */
+    suspend fun toggleLock(archiveId: String): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val updated = readRecordsUnsafe().map { record ->
+                    if (record.id == archiveId) record.copy(isLocked = !record.isLocked) else record
+                }.sortedByDescending { it.createdAtEpochMs }
+                writeRecordsUnsafe(updated)
+                updated
+            }
+        }
 
     /**
      * 从索引中删除指定归档记录。
@@ -182,6 +221,13 @@ class ArchiveCatalogStore(private val indexFile: File) {
                     obj.put("indexPath", record.indexPath)
                 }
                 obj.put("skippedFilesCount", record.skippedFilesCount)
+                obj.put("note", record.note)
+                obj.put("isLocked", record.isLocked)
+                obj.put("isCdcSnapshot", record.isCdcSnapshot)
+                obj.put("isExtendedData", record.isExtendedData)
+                if (record.extendedDataType != null) {
+                    obj.put("extendedDataType", record.extendedDataType.name)
+                }
                 if (record.iconPixelGrid.isNotEmpty()) {
                     val gridArray = JSONArray()
                     record.iconPixelGrid.forEach { gridArray.put(it) }
@@ -242,6 +288,14 @@ class ArchiveCatalogStore(private val indexFile: File) {
                     null
                 }
 
+                val extType = if (obj.has("extendedDataType") && !obj.isNull("extendedDataType")) {
+                    runCatching {
+                        ExtendedDataType.valueOf(obj.optString("extendedDataType", ""))
+                    }.getOrNull()
+                } else {
+                    null
+                }
+
                 result.add(
                     ArchiveRecord(
                         id = id,
@@ -268,7 +322,12 @@ class ArchiveCatalogStore(private val indexFile: File) {
                         isIncremental = obj.optBoolean("isIncremental", false),
                         parentArchiveId = parentId,
                         indexPath = idxPath,
-                        skippedFilesCount = obj.optInt("skippedFilesCount", 0)
+                        skippedFilesCount = obj.optInt("skippedFilesCount", 0),
+                        note = obj.optString("note", ""),
+                        isLocked = obj.optBoolean("isLocked", false),
+                        isCdcSnapshot = obj.optBoolean("isCdcSnapshot", false),
+                        isExtendedData = obj.optBoolean("isExtendedData", false),
+                        extendedDataType = extType
                     )
                 )
             }

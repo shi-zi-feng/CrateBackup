@@ -1,5 +1,6 @@
 package io.cratebackup.app.nativebridge
 
+import io.cratebackup.app.domain.ArchiveFileEntry
 import io.cratebackup.app.domain.BenchmarkEntry
 import io.cratebackup.app.domain.LanPeer
 import org.json.JSONException
@@ -217,6 +218,120 @@ data class BenchmarkSuiteReport(
 )
 
 /**
+ * Rust FastCDC 块级去重快照创建结果。
+ *
+ * @property ok 是否创建成功。
+ * @property cancelled 是否因取消中止。
+ * @property snapshotPath 生成的快照清单 `.json` 路径。
+ * @property snapshotId 快照唯一标识。
+ * @property totalLogicalBytes 原始逻辑总字节数。
+ * @property newChunkBytes 本次新写入去重仓的压缩块字节数。
+ * @property dedupSavedBytes 通过跨版本/跨应用复用块节省的字节数。
+ * @property reusedChunks 复用的已有块数量。
+ * @property newChunks 新写入的块数量。
+ * @property elapsedMs 耗时（毫秒）。
+ * @property avgSpeedBytesPerSec 平均吞吐速率（字节/秒）。
+ * @property error 失败错误说明。
+ */
+data class CdcSnapshotResult(
+    val ok: Boolean,
+    val cancelled: Boolean = false,
+    val snapshotPath: String = "",
+    val snapshotId: String = "",
+    val totalLogicalBytes: Long = 0L,
+    val newChunkBytes: Long = 0L,
+    val dedupSavedBytes: Long = 0L,
+    val reusedChunks: Int = 0,
+    val newChunks: Int = 0,
+    val elapsedMs: Long = 0L,
+    val avgSpeedBytesPerSec: Long = 0L,
+    val error: String? = null
+)
+
+/**
+ * Rust FastCDC 去重仓冗余块回收（GC）结果。
+ *
+ * @property ok 是否清理成功。
+ * @property deletedChunks 删除的孤立块数量。
+ * @property reclaimedBytes 回收的存储字节数。
+ * @property remainingChunks 剩余活跃块数量。
+ * @property error 失败错误说明。
+ */
+data class CdcPruneResult(
+    val ok: Boolean,
+    val deletedChunks: Int = 0,
+    val reclaimedBytes: Long = 0L,
+    val remainingChunks: Int = 0,
+    val error: String? = null
+)
+
+/**
+ * Rust 归档内部文件列表查询结果。
+ *
+ * @property ok 是否列出成功。
+ * @property entries 归档内部条目列表。
+ * @property error 失败错误说明。
+ */
+data class ArchiveListEntriesResult(
+    val ok: Boolean,
+    val entries: List<ArchiveFileEntry> = emptyList(),
+    val error: String? = null
+)
+
+/**
+ * Rust 单文件提取结果。
+ *
+ * @property ok 是否提取成功。
+ * @property outputPath 提取后的本地文件路径。
+ * @property bytesExtracted 提取字节数。
+ * @property error 失败错误说明。
+ */
+data class ExtractFileResult(
+    val ok: Boolean,
+    val outputPath: String = "",
+    val bytesExtracted: Long = 0L,
+    val error: String? = null
+)
+
+/**
+ * Rust 云端 / NAS（WebDAV / SFTP / SMB）连通性测试结果。
+ *
+ * @property ok 连接是否成功。
+ * @property latencyMs 握手延迟（毫秒）。
+ * @property serverBanner 服务端标识或提示。
+ * @property error 失败错误说明。
+ */
+data class CloudTestResult(
+    val ok: Boolean,
+    val latencyMs: Long = 0L,
+    val serverBanner: String = "",
+    val error: String? = null
+)
+
+/**
+ * Rust 云端 / NAS 上传或下载结果（含断点续传恢复标识）。
+ *
+ * @property ok 是否传输成功。
+ * @property cancelled 是否因取消中止。
+ * @property bytesTransferred 传输字节数。
+ * @property resumedFromOffset 是否从断点续传偏移恢复。
+ * @property elapsedMs 耗时（毫秒）。
+ * @property avgSpeedBytesPerSec 平均速率（字节/秒）。
+ * @property blake3 完整性摘要。
+ * @property error 失败错误说明。
+ */
+data class CloudTransferResult(
+    val ok: Boolean,
+    val cancelled: Boolean = false,
+    val bytesTransferred: Long = 0L,
+    val resumedFromOffset: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val avgSpeedBytesPerSec: Long = 0L,
+    val blake3: String = "",
+    val error: String? = null
+)
+
+/**
  * 原生备份、传输与压测引擎抽象接口，用于在业务管道中解耦 JNI 调用并支持 JVM 单元测试替身。
  */
 interface BackupNativeEngine {
@@ -381,6 +496,105 @@ interface BackupNativeEngine {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): BenchmarkSuiteReport = BenchmarkSuiteReport(ok = false, error = "未实现性能压测")
+
+    /**
+     * 创建 FastCDC 块级去重快照。
+     */
+    fun cdcCreateSnapshot(
+        vaultDir: String,
+        manifestJson: String,
+        sourcePaths: List<String>,
+        archiveEntries: List<String>,
+        compressionLevel: Int,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CdcSnapshotResult = CdcSnapshotResult(ok = false, error = "未实现去重快照")
+
+    /**
+     * 从 FastCDC 去重仓还原快照。
+     */
+    fun cdcRestoreSnapshot(
+        vaultDir: String,
+        snapshotPath: String,
+        targetDir: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): NativeRestoreBackupResult = NativeRestoreBackupResult(ok = false, error = "未实现去重还原")
+
+    /**
+     * 清理 FastCDC 去重仓未引用的冗余块。
+     */
+    fun cdcPruneVault(
+        vaultDir: String,
+        keepSnapshotPaths: List<String>
+    ): CdcPruneResult = CdcPruneResult(ok = false, error = "未实现去重仓清理")
+
+    /**
+     * 列出 `.cbak` 或 CDC 快照内部条目列表。
+     */
+    fun archiveListEntries(
+        archivePath: String,
+        passphrase: String?
+    ): ArchiveListEntriesResult = ArchiveListEntriesResult(ok = false, error = "未实现归档浏览")
+
+    /**
+     * 从 `.cbak` 或 CDC 快照中提取单个文件。
+     */
+    fun archiveExtractFile(
+        archivePath: String,
+        entryPath: String,
+        outputPath: String,
+        passphrase: String?
+    ): ExtractFileResult = ExtractFileResult(ok = false, error = "未实现单文件提取")
+
+    /**
+     * 测试 WebDAV / SFTP / SMB 远程连接。
+     */
+    fun cloudTestConnection(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean
+    ): CloudTestResult = CloudTestResult(ok = false, error = "未实现远程测试")
+
+    /**
+     * 上传归档至 WebDAV / SFTP / SMB（支持断点续传）。
+     */
+    fun cloudUpload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        localFilePath: String,
+        remoteFileName: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CloudTransferResult = CloudTransferResult(ok = false, error = "未实现远程上传")
+
+    /**
+     * 从 WebDAV / SFTP / SMB 下载归档（支持断点续传）。
+     */
+    fun cloudDownload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        remoteFileName: String,
+        localOutputPath: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CloudTransferResult = CloudTransferResult(ok = false, error = "未实现远程下载")
 }
 
 /**
@@ -661,6 +875,156 @@ object RustJsonResultParser {
                 rawJson = rawJson,
                 error = "解析性能压测报告 JSON 失败: ${e.message}"
             )
+        }
+    }
+
+    /**
+     * 解析 `nativeCdcCreateSnapshot` 返回的 JSON 字符串。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [CdcSnapshotResult]。
+     */
+    fun parseCdcSnapshot(rawJson: String): CdcSnapshotResult {
+        return try {
+            val json = JSONObject(rawJson)
+            CdcSnapshotResult(
+                ok = json.optBoolean("ok", false),
+                cancelled = json.optBoolean("cancelled", false),
+                snapshotPath = json.optString("snapshotPath", ""),
+                snapshotId = json.optString("snapshotId", ""),
+                totalLogicalBytes = json.optLong("totalLogicalBytes", 0L),
+                newChunkBytes = json.optLong("newChunkBytes", 0L),
+                dedupSavedBytes = json.optLong("dedupSavedBytes", 0L),
+                reusedChunks = json.optInt("reusedChunks", 0),
+                newChunks = json.optInt("newChunks", 0),
+                elapsedMs = json.optLong("elapsedMs", 0L),
+                avgSpeedBytesPerSec = json.optLong("avgSpeedBytesPerSec", 0L),
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            CdcSnapshotResult(ok = false, error = "解析去重快照 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeCdcPruneVault` 返回的 JSON 字符串。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [CdcPruneResult]。
+     */
+    fun parseCdcPrune(rawJson: String): CdcPruneResult {
+        return try {
+            val json = JSONObject(rawJson)
+            CdcPruneResult(
+                ok = json.optBoolean("ok", false),
+                deletedChunks = json.optInt("deletedChunks", 0),
+                reclaimedBytes = json.optLong("reclaimedBytes", 0L),
+                remainingChunks = json.optInt("remainingChunks", 0),
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            CdcPruneResult(ok = false, error = "解析去重仓清理 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeArchiveListEntries` 返回的归档内部条目 JSON。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [ArchiveListEntriesResult]。
+     */
+    fun parseArchiveListEntries(rawJson: String): ArchiveListEntriesResult {
+        return try {
+            val json = JSONObject(rawJson)
+            val arr = json.optJSONArray("entries")
+            val entries = buildList {
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val path = item.optString("path", "")
+                        if (path.isNotBlank()) {
+                            add(
+                                ArchiveFileEntry(
+                                    path = path,
+                                    size = item.optLong("size", 0L),
+                                    isDir = item.optBoolean("isDir", false)
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            ArchiveListEntriesResult(
+                ok = json.optBoolean("ok", false),
+                entries = entries,
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            ArchiveListEntriesResult(ok = false, error = "解析归档目录 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeArchiveExtractFile` 返回的单文件提取 JSON。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [ExtractFileResult]。
+     */
+    fun parseExtractFile(rawJson: String): ExtractFileResult {
+        return try {
+            val json = JSONObject(rawJson)
+            ExtractFileResult(
+                ok = json.optBoolean("ok", false),
+                outputPath = json.optString("outputPath", ""),
+                bytesExtracted = json.optLong("bytesExtracted", 0L),
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            ExtractFileResult(ok = false, error = "解析单文件提取 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeCloudTestConnection` 返回的连接测试 JSON。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [CloudTestResult]。
+     */
+    fun parseCloudTest(rawJson: String): CloudTestResult {
+        return try {
+            val json = JSONObject(rawJson)
+            CloudTestResult(
+                ok = json.optBoolean("ok", false),
+                latencyMs = json.optLong("latencyMs", 0L),
+                serverBanner = json.optString("serverBanner", ""),
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            CloudTestResult(ok = false, error = "解析远程连接测试 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeCloudUpload` / `nativeCloudDownload` 返回的远程传输结果 JSON。
+     *
+     * @param rawJson 原始 JSON 文本。
+     * @return 解析后的 [CloudTransferResult]。
+     */
+    fun parseCloudTransfer(rawJson: String): CloudTransferResult {
+        return try {
+            val json = JSONObject(rawJson)
+            CloudTransferResult(
+                ok = json.optBoolean("ok", false),
+                cancelled = json.optBoolean("cancelled", false),
+                bytesTransferred = json.optLong("bytesTransferred", 0L),
+                resumedFromOffset = json.optLong("resumedFromOffset", 0L),
+                elapsedMs = json.optLong("elapsedMs", 0L),
+                avgSpeedBytesPerSec = json.optLong("avgSpeedBytesPerSec", 0L),
+                blake3 = json.optString("blake3", ""),
+                error = json.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            CloudTransferResult(ok = false, error = "解析远程传输结果 JSON 失败: ${e.message}")
         }
     }
 
@@ -980,6 +1344,178 @@ class DefaultRustNativeEngine : BackupNativeEngine {
             RustJsonResultParser.parseBenchmarkReport(raw)
         } catch (t: Throwable) {
             BenchmarkSuiteReport(ok = false, error = "调用性能压测失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cdcCreateSnapshot(
+        vaultDir: String,
+        manifestJson: String,
+        sourcePaths: List<String>,
+        archiveEntries: List<String>,
+        compressionLevel: Int,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CdcSnapshotResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return CdcSnapshotResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCdcCreateSnapshot(
+                vaultDir, manifestJson, sourcePaths.toTypedArray(), archiveEntries.toTypedArray(),
+                compressionLevel, cancelFlagPath, callback
+            )
+            RustJsonResultParser.parseCdcSnapshot(raw)
+        } catch (t: Throwable) {
+            CdcSnapshotResult(ok = false, error = "创建去重快照失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cdcRestoreSnapshot(
+        vaultDir: String,
+        snapshotPath: String,
+        targetDir: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): NativeRestoreBackupResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return NativeRestoreBackupResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCdcRestoreSnapshot(
+                vaultDir, snapshotPath, targetDir, cancelFlagPath, callback
+            )
+            RustJsonResultParser.parseRestoreBackup(raw)
+        } catch (t: Throwable) {
+            NativeRestoreBackupResult(ok = false, error = "去重快照还原失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cdcPruneVault(
+        vaultDir: String,
+        keepSnapshotPaths: List<String>
+    ): CdcPruneResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return CdcPruneResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCdcPruneVault(vaultDir, keepSnapshotPaths.toTypedArray())
+            RustJsonResultParser.parseCdcPrune(raw)
+        } catch (t: Throwable) {
+            CdcPruneResult(ok = false, error = "清理去重仓失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun archiveListEntries(
+        archivePath: String,
+        passphrase: String?
+    ): ArchiveListEntriesResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return ArchiveListEntriesResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeArchiveListEntries(
+                archivePath, passphrase?.takeIf { it.isNotEmpty() }
+            )
+            RustJsonResultParser.parseArchiveListEntries(raw)
+        } catch (t: Throwable) {
+            ArchiveListEntriesResult(ok = false, error = "读取归档内容失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun archiveExtractFile(
+        archivePath: String,
+        entryPath: String,
+        outputPath: String,
+        passphrase: String?
+    ): ExtractFileResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return ExtractFileResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeArchiveExtractFile(
+                archivePath, entryPath, outputPath, passphrase?.takeIf { it.isNotEmpty() }
+            )
+            RustJsonResultParser.parseExtractFile(raw)
+        } catch (t: Throwable) {
+            ExtractFileResult(ok = false, error = "提取文件失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cloudTestConnection(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean
+    ): CloudTestResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return CloudTestResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCloudTestConnection(
+                protocol, host, port, username, password, remotePath, useTls
+            )
+            RustJsonResultParser.parseCloudTest(raw)
+        } catch (t: Throwable) {
+            CloudTestResult(ok = false, error = "测试远程连接失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cloudUpload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        localFilePath: String,
+        remoteFileName: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CloudTransferResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return CloudTransferResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCloudUpload(
+                protocol, host, port, username, password, remotePath, useTls,
+                localFilePath, remoteFileName, resumeStatePath, cancelFlagPath, callback
+            )
+            RustJsonResultParser.parseCloudTransfer(raw)
+        } catch (t: Throwable) {
+            CloudTransferResult(ok = false, error = "远程上传失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override fun cloudDownload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        remoteFileName: String,
+        localOutputPath: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): CloudTransferResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return CloudTransferResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeCloudDownload(
+                protocol, host, port, username, password, remotePath, useTls,
+                remoteFileName, localOutputPath, resumeStatePath, cancelFlagPath, callback
+            )
+            RustJsonResultParser.parseCloudTransfer(raw)
+        } catch (t: Throwable) {
+            CloudTransferResult(ok = false, error = "远程下载失败: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 

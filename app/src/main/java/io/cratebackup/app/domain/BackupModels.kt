@@ -22,7 +22,7 @@ enum class AppThemeStyle(val label: String) {
 /**
  * 备份运行模式。
  *
- * 决定 CrateBackup 在扫描、打包与还原应用时是否通过 `su` 权限访问私有数据目录 `/data/user/<uid>` 与 `/data/user_de/<uid>`。
+ * 决定 CrateBackup 在扫描、打包与还原应用时使用 Root 特权、Shizuku 增强权限还是标准无 Root 权限。
  */
 enum class BackupMode {
     /**
@@ -31,10 +31,232 @@ enum class BackupMode {
     ROOT,
 
     /**
+     * Shizuku 免 Root 增强模式：无需解锁 Root 即可静默安装 Split APK 并备份外部 `Android/data` 与 `Android/obb` 目录。
+     */
+    SHIZUKU,
+
+    /**
      * 无 Root 轻享模式：备份与还原 APK、Split APK 以及可读的外部存储数据，还原时调起系统安装器。
      */
     NON_ROOT
 }
+
+/**
+ * 云端 / NAS 远程备份协议类型枚举。
+ *
+ * @property label 面向用户的协议名称。
+ * @property defaultPort 协议默认端口。
+ * @property protocolKey 透传给 Rust 原生引擎的协议标识符。
+ */
+enum class CloudProtocol(
+    val label: String,
+    val defaultPort: Int,
+    val protocolKey: String
+) {
+    /**
+     * WebDAV（支持坚果云、Nextcloud、群晖/威联通 NAS 等）。
+     */
+    WEBDAV("WebDAV", 443, "webdav"),
+
+    /**
+     * SFTP（SSH 文件传输协议）。
+     */
+    SFTP("SFTP", 22, "sftp"),
+
+    /**
+     * SMB / NAS（局域网或内网共享存储协议）。
+     */
+    SMB("SMB (NAS)", 445, "smb")
+}
+
+/**
+ * 云端 / NAS 远程存储配置（由 DataStore 持久化，密码绝不写入日志）。
+ *
+ * @property protocol 远程传输协议类型。
+ * @property host 服务器域名或 IP。
+ * @property port 服务端口。
+ * @property username 登录用户名。
+ * @property password 登录密码（Base64 UTF-8 存储，严禁日志输出）。
+ * @property remotePath 远程目录路径（或 SMB 共享路径）。
+ * @property useTls 是否启用 TLS/HTTPS（主要应用于 WebDAV）。
+ */
+data class CloudRemoteConfig(
+    val protocol: CloudProtocol = CloudProtocol.WEBDAV,
+    val host: String = "",
+    val port: Int = 443,
+    val username: String = "",
+    val password: String = "",
+    val remotePath: String = "/CrateBackup",
+    val useTls: Boolean = true
+)
+
+/**
+ * 定时自动增量备份策略配置（由 WorkManager 调度执行）。
+ *
+ * @property enabled 是否开启定时自动增量备份。
+ * @property requireCharging 是否仅在充电时执行。
+ * @property requireWifi 是否仅在 Wi-Fi（非计量网络）环境下执行。
+ * @property nightOnly 是否仅在夜间（00:00–06:00）静默执行。
+ * @property maxRetainedSnapshots 自动保留最近未锁定备份的份数（超出后自动清理旧未锁定归档，已锁定归档永不删除）。
+ */
+data class ScheduleBackupConfig(
+    val enabled: Boolean = false,
+    val requireCharging: Boolean = true,
+    val requireWifi: Boolean = true,
+    val nightOnly: Boolean = true,
+    val maxRetainedSnapshots: Int = 5
+)
+
+/**
+ * 后台保活前台服务配置。
+ *
+ * @property enabled 是否开启后台保活常驻通知以防止大文件备份与定时任务被系统冻结。
+ */
+data class KeepAliveConfig(
+    val enabled: Boolean = false
+)
+
+/**
+ * 扩展个人与系统数据备份类型枚举。
+ *
+ * @property label 面向用户的中文数据类型名称。
+ * @property requiresRoot 是否需要 Root 权限才能访问。
+ */
+enum class ExtendedDataType(
+    val label: String,
+    val requiresRoot: Boolean
+) {
+    /**
+     * 设备联系人（通过系统 ContactsContract 备份与恢复）。
+     */
+    CONTACTS("联系人", false),
+
+    /**
+     * 短信记录（通过 Telephony.Sms 导出为 UTF-8 JSON）。
+     */
+    SMS("短信", false),
+
+    /**
+     * 通话记录（通过 CallLog 备份与恢复）。
+     */
+    CALL_LOGS("通话记录", false),
+
+    /**
+     * 已保存 Wi-Fi 配置（需 Root 读取系统 WifiConfigStore.xml）。
+     */
+    WIFI_CONFIG("Wi-Fi 配置", true),
+
+    /**
+     * 系统桌面图标与布局配置（需 Root 备份默认启动器数据库与配置）。
+     */
+    LAUNCHER_LAYOUT("桌面布局", true)
+}
+
+/**
+ * 单项扩展数据备份或恢复结果。
+ *
+ * @property type 数据类型。
+ * @property success 是否成功。
+ * @property itemCount 导出或恢复的条目数。
+ * @property filePath 生成或读取的 JSON/配置文件路径。
+ * @property message 面向用户的可读结果说明。
+ */
+data class ExtendedBackupResult(
+    val type: ExtendedDataType,
+    val success: Boolean,
+    val itemCount: Int = 0,
+    val filePath: String = "",
+    val message: String = ""
+)
+
+/**
+ * 归档文件内部单条目录或文件项元数据（供归档内容浏览器展示与单文件提取）。
+ *
+ * @property path 归档内部相对路径。
+ * @property size 文件原始大小（字节）。
+ * @property isDir 是否为目录条目。
+ */
+data class ArchiveFileEntry(
+    val path: String,
+    val size: Long,
+    val isDir: Boolean
+)
+
+/**
+ * 局域网一键换机二维码配对载荷。
+ *
+ * @property host 接收端局域网 IP。
+ * @property port 接收端监听端口。
+ * @property code 6 位配对码。
+ * @property name 接收端设备名称。
+ */
+data class QrPairingPayload(
+    val host: String,
+    val port: Int,
+    val code: String,
+    val name: String
+)
+
+/**
+ * 云端 / NAS（WebDAV / SFTP / SMB）远程传输界面状态。
+ *
+ * @property isTesting 是否正在测试远程连通性。
+ * @property isTransferring 是否正在上传或下载。
+ * @property lastTestSuccess 最近一次测试是否成功。
+ * @property lastTestMessage 最近一次测试结果文案。
+ * @property progressFraction 传输进度（0f..1f）。
+ * @property bytesTransferred 已传输字节数。
+ * @property totalBytes 总字节数。
+ * @property speedBytesPerSec 实时速率（字节/秒）。
+ * @property statusMessage 当前传输状态提示。
+ * @property hasResumeCheckpoint 是否存在可续传的断点状态。
+ */
+data class CloudUiState(
+    val isTesting: Boolean = false,
+    val isTransferring: Boolean = false,
+    val lastTestSuccess: Boolean? = null,
+    val lastTestMessage: String = "",
+    val progressFraction: Float = 0f,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val statusMessage: String = "",
+    val hasResumeCheckpoint: Boolean = false
+)
+
+/**
+ * 归档内部浏览器与单文件提取界面状态。
+ *
+ * @property isLoading 是否正在列出归档内部文件目录。
+ * @property targetArchive 当前正在浏览的归档记录。
+ * @property entries 归档内部文件与目录条目列表。
+ * @property searchQuery 文件列表搜索过滤词。
+ * @property extractingPath 当前正在提取的内部文件路径（空闲时为 `null`）。
+ * @property lastExtractedPath 最近一次成功提取落盘的本地路径。
+ * @property error 列出或提取失败时的错误提示。
+ */
+data class ArchiveBrowserUiState(
+    val isLoading: Boolean = false,
+    val targetArchive: ArchiveRecord? = null,
+    val entries: List<ArchiveFileEntry> = emptyList(),
+    val searchQuery: String = "",
+    val extractingPath: String? = null,
+    val lastExtractedPath: String? = null,
+    val error: String? = null
+)
+
+/**
+ * 扩展个人与系统数据备份界面状态。
+ *
+ * @property isRunning 是否正在执行扩展数据导出或恢复。
+ * @property results 各数据类型的最近一次执行结果映射。
+ * @property statusMessage 当前整体状态提示文案。
+ */
+data class ExtendedBackupUiState(
+    val isRunning: Boolean = false,
+    val results: Map<ExtendedDataType, ExtendedBackupResult> = emptyMap(),
+    val statusMessage: String = ""
+)
 
 /**
  * 工坊应用列表的排序字段枚举。
@@ -293,6 +515,10 @@ data class AppItem(
  * @property themeStyle 当前选中的界面主题风格（默认卡通纸箱工坊，支持切换为 Material Design 3）。
  * @property incrementalEnabled 是否启用基于 Rust BLAKE3 文件指纹的增量备份。
  * @property ftpConfig 远程 FTP 服务器连接与自动上传配置。
+ * @property cdcDedupeEnabled 是否启用省空间块级去重仓（FastCDC 内容定义分块去重）。
+ * @property scheduleConfig 定时自动增量备份与版本保留策略配置。
+ * @property keepAliveConfig 后台保活前台服务开关配置。
+ * @property cloudConfig 云端 / NAS（WebDAV / SFTP / SMB）远程备份配置。
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
@@ -305,7 +531,11 @@ data class BackupSettings(
     val includeSystemApps: Boolean = false,
     val themeStyle: AppThemeStyle = AppThemeStyle.CARTOON_CRAFT,
     val incrementalEnabled: Boolean = false,
-    val ftpConfig: FtpConfig = FtpConfig()
+    val ftpConfig: FtpConfig = FtpConfig(),
+    val cdcDedupeEnabled: Boolean = false,
+    val scheduleConfig: ScheduleBackupConfig = ScheduleBackupConfig(),
+    val keepAliveConfig: KeepAliveConfig = KeepAliveConfig(),
+    val cloudConfig: CloudRemoteConfig = CloudRemoteConfig()
 )
 
 /**
@@ -390,6 +620,11 @@ data class ActiveBackupState(
  * @property parentArchiveId 增量归档所依赖的上一级父归档 ID（全量基线包为 `null`）。
  * @property indexPath 与该归档配对的文件指纹索引 JSON 本地路径，用于下一次增量对比。
  * @property skippedFilesCount 本次增量备份跳过未变更文件的数量。
+ * @property note 用户为该快照添加的自定义备注（例如 `"刷机前留档"`）。
+ * @property isLocked 是否已锁定防误删（锁定后不可删除，也不参与自动过期清理）。
+ * @property isCdcSnapshot 该记录是否为省空间块级去重仓快照（`.json` 快照清单）。
+ * @property isExtendedData 该记录是否为扩展数据归档（联系人/短信/通话记录/Wi-Fi/桌面布局）。
+ * @property extendedDataType 若 [isExtendedData] 为 `true`，指示对应的 [ExtendedDataType] 枚举值。
  */
 data class ArchiveRecord(
     val id: String,
@@ -416,7 +651,12 @@ data class ArchiveRecord(
     val isIncremental: Boolean = false,
     val parentArchiveId: String? = null,
     val indexPath: String? = null,
-    val skippedFilesCount: Int = 0
+    val skippedFilesCount: Int = 0,
+    val note: String = "",
+    val isLocked: Boolean = false,
+    val isCdcSnapshot: Boolean = false,
+    val isExtendedData: Boolean = false,
+    val extendedDataType: ExtendedDataType? = null
 )
 
 /**

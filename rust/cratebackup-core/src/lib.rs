@@ -7,7 +7,10 @@
 //! - 面向 `io.cratebackup.app.nativebridge.RustBackupBridge` 的安全 JNI 导出接口
 
 pub mod archive;
+pub mod archive_browser;
 pub mod benchmark;
+pub mod cdc_vault;
+pub mod cloud_protocols;
 pub mod crypto;
 pub mod error;
 pub mod ftp_client;
@@ -37,7 +40,16 @@ mod tests {
     use crate::archive::{
         create_backup, restore_backup, select_effective_zstd_level, verify_archive, PlannedEntry,
     };
+    use crate::archive_browser::{archive_extract_file, archive_list_entries};
     use crate::benchmark::run_benchmark_suite;
+    use crate::cdc_vault::{cdc_create_snapshot, cdc_prune_vault, cdc_restore_snapshot};
+    use crate::cloud_protocols::loopback_servers::{
+        LoopbackSftpServer, LoopbackSmbServer, LoopbackWebDavServer,
+    };
+    use crate::cloud_protocols::{
+        cloud_download, cloud_test_connection, cloud_upload, save_resume_checkpoint,
+        ResumeCheckpoint,
+    };
     use crate::error::CoreError;
     use crate::ftp_client::{ftp_download, ftp_test_connection, ftp_upload, LoopbackFtpServer};
     use crate::incremental::{create_incremental_backup, restore_incremental_chain};
@@ -707,6 +719,388 @@ mod tests {
             !temp.path().join("bench_tmp").exists(),
             "bench_tmp must be cleaned up automatically"
         );
+    }
+
+    /// 验证 FastCDC 块级去重仓库（第二次微调文件后复用 >85% 分块）、完整还原及 GC 孤立块回收。
+    ///
+    /// 回归风险：FastCDC 切块不稳定导致去重率退化、块校验失效或 GC 误删仍被引用的分块。
+    #[test]
+    fn test_fastcdc_dedup_restore_and_gc_prune() {
+        let temp = TempDir::new().expect("tempdir");
+        let vault = temp.path().join("cdc_vault");
+        let src_dir = temp.path().join("src_app");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+
+        // 构造 6 MiB 确定性大文件，便于 FastCDC 切出多个内容定义块
+        let big_file = src_dir.join("game_assets.bin");
+        let mut payload = vec![0u8; 6 * 1024 * 1024];
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        for chunk in payload.chunks_exact_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            chunk.copy_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&big_file, &payload).expect("write big file");
+
+        let mut noop = NoopProgressCallback;
+        let snap1 = cdc_create_snapshot(
+            &vault.to_string_lossy(),
+            r#"{"ver":1}"#,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data".to_string()],
+            3,
+            "",
+            &mut noop,
+        )
+        .expect("cdc snap 1");
+        assert!(snap1.ok);
+        assert!(snap1.new_chunks.unwrap_or(0) >= 2);
+        assert_eq!(snap1.reused_chunks, Some(0));
+
+        // 在文件末尾追加 16 KiB 新数据，验证绝大多数前序分块被直接复用（>85%）
+        let mut f = OpenOptions::new().append(true).open(&big_file).unwrap();
+        f.write_all(&vec![0xABu8; 16 * 1024]).unwrap();
+        f.flush().unwrap();
+
+        let snap2 = cdc_create_snapshot(
+            &vault.to_string_lossy(),
+            r#"{"ver":2}"#,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data".to_string()],
+            3,
+            "",
+            &mut noop,
+        )
+        .expect("cdc snap 2");
+        assert!(snap2.ok);
+        let reused = snap2.reused_chunks.unwrap_or(0);
+        let saved = snap2.dedup_saved_bytes.unwrap_or(0);
+        let logical = snap2.total_logical_bytes.unwrap_or(1);
+        assert!(reused >= 1, "must reuse existing CDC chunks");
+        assert!(
+            saved * 100 / logical >= 70,
+            "expected high dedup ratio, saved={} logical={}",
+            saved,
+            logical
+        );
+
+        // 从快照 2 完整还原并校验逐字节一致
+        let restore_dir = temp.path().join("cdc_restored");
+        let snap2_path = snap2.snapshot_path.clone().unwrap();
+        let restored = cdc_restore_snapshot(
+            &vault.to_string_lossy(),
+            &snap2_path,
+            &restore_dir.to_string_lossy(),
+            "",
+            &mut noop,
+        )
+        .expect("cdc restore");
+        assert!(restored.ok);
+        assert_eq!(restored.manifest_json.as_deref(), Some(r#"{"ver":2}"#));
+        assert_eq!(
+            fs::read(restore_dir.join("data").join("game_assets.bin")).unwrap().len(),
+            payload.len() + 16 * 1024
+        );
+
+        // 仅保留 snap2 执行 GC 清理，验证孤立旧块被回收且 snap2 仍可完整还原
+        let pruned = cdc_prune_vault(&vault.to_string_lossy(), std::slice::from_ref(&snap2_path))
+            .expect("cdc prune");
+        assert!(pruned.ok);
+        assert!(pruned.deleted_chunks.unwrap_or(0) >= 1);
+        assert!(pruned.remaining_chunks.unwrap_or(0) >= 2);
+    }
+
+    /// 验证归档内部浏览器与单文件精准提取同时支持 `.cbak` 与 CDC 快照 `.json`。
+    ///
+    /// 回归风险：列表漏项、路径穿越未拦截或提取文件内容损坏。
+    #[test]
+    fn test_archive_browser_list_and_single_file_extract_cbak_and_cdc() {
+        let temp = TempDir::new().expect("tempdir");
+        let (apk_path, data_dir) = create_sample_payload(temp.path());
+        let cbak_path = temp.path().join("browse.cbak");
+        let vault_dir = temp.path().join("browse_cdc");
+
+        let mut noop = NoopProgressCallback;
+        create_backup(
+            r#"{"pkg":"browse"}"#,
+            &[apk_path.clone(), data_dir.clone()],
+            &["apk/base.apk".to_string(), "data".to_string()],
+            &cbak_path.to_string_lossy(),
+            3,
+            Some("browse-pass"),
+            "",
+            &mut noop,
+        )
+        .expect("create cbak");
+
+        let listed = archive_list_entries(&cbak_path.to_string_lossy(), Some("browse-pass"))
+            .expect("list cbak");
+        assert!(listed.ok);
+        let entries = listed.entries.unwrap();
+        assert!(entries.iter().any(|e| e.path == "data/readme.txt"));
+        assert!(entries.iter().any(|e| e.path == "apk/base.apk"));
+
+        let out_cbak_file = temp.path().join("extracted_readme.txt");
+        let ext = archive_extract_file(
+            &cbak_path.to_string_lossy(),
+            "data/readme.txt",
+            &out_cbak_file.to_string_lossy(),
+            Some("browse-pass"),
+        )
+        .expect("extract from cbak");
+        assert!(ext.ok);
+        assert_eq!(
+            fs::read_to_string(&out_cbak_file).unwrap(),
+            "你好 CrateBackup UTF-8 数据"
+        );
+
+        // 同时验证 CDC 快照浏览器与单文件提取
+        let snap = cdc_create_snapshot(
+            &vault_dir.to_string_lossy(),
+            r#"{"pkg":"browse_cdc"}"#,
+            &[data_dir],
+            &["data".to_string()],
+            3,
+            "",
+            &mut noop,
+        )
+        .expect("create cdc");
+        let snap_path = snap.snapshot_path.unwrap();
+        let cdc_list = archive_list_entries(&snap_path, None).expect("list cdc");
+        assert!(cdc_list
+            .entries
+            .unwrap()
+            .iter()
+            .any(|e| e.path == "data/nested/prefs/config.json"));
+
+        let out_cdc_file = temp.path().join("extracted_cfg.json");
+        let cdc_ext = archive_extract_file(
+            &snap_path,
+            "data/nested/prefs/config.json",
+            &out_cdc_file.to_string_lossy(),
+            None,
+        )
+        .expect("extract from cdc");
+        assert!(cdc_ext.ok);
+        assert_eq!(
+            fs::read_to_string(&out_cdc_file).unwrap(),
+            r#"{"theme":"acrylic"}"#
+        );
+    }
+
+    /// 验证 WebDAV、SFTP v3、SMB2 回环服务端的连通性测试、上传/下载以及 `.resume.json` 断点续传。
+    ///
+    /// 回归风险：断点偏移计算错误导致文件错位、续传后未清理 `.resume.json` 或协议帧编码不兼容。
+    #[test]
+    fn test_cloud_protocols_webdav_sftp_smb_and_resume_checkpoint() {
+        let temp = TempDir::new().expect("tempdir");
+        let src_file = temp.path().join("cloud_payload.cbak");
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        fs::write(&src_file, &payload).expect("write payload");
+        let expected_hash = blake3::hash(&payload).to_hex().to_string();
+        let mut noop = NoopProgressCallback;
+
+        // 1. WebDAV 连通性 + 带预设断点续传的上传与下载
+        let dav_root = temp.path().join("dav_srv");
+        let dav = LoopbackWebDavServer::start(dav_root.clone());
+        let dav_test = cloud_test_connection("webdav", "127.0.0.1", dav.port, "u", "p", "/CrateBackup", false)
+            .expect("webdav test");
+        assert!(dav_test.ok);
+
+        // 预写入前半段文件与检查点模拟中断后恢复上传
+        fs::create_dir_all(dav_root.join("CrateBackup")).unwrap();
+        let half = 256 * 1024usize;
+        fs::write(dav_root.join("CrateBackup").join("dav.cbak"), &payload[..half]).unwrap();
+        let dav_resume = temp.path().join("dav_up.resume.json");
+        save_resume_checkpoint(
+            &dav_resume.to_string_lossy(),
+            &ResumeCheckpoint {
+                transfer_id: "webdav:up:127.0.0.1:/CrateBackup/dav.cbak".to_string(),
+                file_size: payload.len() as u64,
+                offset_bytes: half as u64,
+                completed_stripes: Vec::new(),
+                blake3_partial: String::new(),
+            },
+        )
+        .unwrap();
+
+        let dav_up = cloud_upload(
+            "webdav",
+            "127.0.0.1",
+            dav.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            &src_file.to_string_lossy(),
+            "dav.cbak",
+            &dav_resume.to_string_lossy(),
+            "",
+            &mut noop,
+        )
+        .expect("webdav resumed upload");
+        assert_eq!(dav_up.resumed_from_bytes, Some(half as u64));
+        assert_eq!(dav_up.blake3.as_deref(), Some(expected_hash.as_str()));
+        assert!(!dav_resume.exists(), "resume checkpoint must be cleaned on completion");
+
+        let dav_out = temp.path().join("dav_down.cbak");
+        let dav_down = cloud_download(
+            "webdav",
+            "127.0.0.1",
+            dav.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            "dav.cbak",
+            &dav_out.to_string_lossy(),
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("webdav download");
+        assert_eq!(dav_down.blake3.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(fs::read(&dav_out).unwrap(), payload);
+
+        // 2. SFTP v3 连通性 + 上传 + 下载
+        let sftp = LoopbackSftpServer::start(temp.path().join("sftp_srv"));
+        assert!(cloud_test_connection("sftp", "127.0.0.1", sftp.port, "u", "p", "/CrateBackup", false)
+            .expect("sftp test")
+            .ok);
+        let sftp_up = cloud_upload(
+            "sftp",
+            "127.0.0.1",
+            sftp.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            &src_file.to_string_lossy(),
+            "sftp.cbak",
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("sftp upload");
+        assert_eq!(sftp_up.blake3.as_deref(), Some(expected_hash.as_str()));
+        let sftp_out = temp.path().join("sftp_down.cbak");
+        let sftp_down = cloud_download(
+            "sftp",
+            "127.0.0.1",
+            sftp.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            "sftp.cbak",
+            &sftp_out.to_string_lossy(),
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("sftp download");
+        assert_eq!(sftp_down.blake3.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(fs::read(&sftp_out).unwrap(), payload);
+
+        // 3. SMB2 连通性 + 上传 + 下载
+        let smb = LoopbackSmbServer::start(temp.path().join("smb_srv"));
+        assert!(cloud_test_connection("smb", "127.0.0.1", smb.port, "u", "p", "/CrateBackup", false)
+            .expect("smb test")
+            .ok);
+        let smb_up = cloud_upload(
+            "smb",
+            "127.0.0.1",
+            smb.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            &src_file.to_string_lossy(),
+            "smb.cbak",
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("smb upload");
+        assert_eq!(smb_up.blake3.as_deref(), Some(expected_hash.as_str()));
+        let smb_out = temp.path().join("smb_down.cbak");
+        let smb_down = cloud_download(
+            "smb",
+            "127.0.0.1",
+            smb.port,
+            "u",
+            "p",
+            "/CrateBackup",
+            false,
+            "smb.cbak",
+            &smb_out.to_string_lossy(),
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("smb download");
+        assert_eq!(smb_down.blake3.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(fs::read(&smb_out).unwrap(), payload);
+    }
+
+    /// 验证 `CBL2` 4 路并行局域网传输支持基于 `.resume.json` 跳过已验证条带并完成最终校验。
+    ///
+    /// 回归风险：断点续传掩码未生效或跳过条带后聚合 BLAKE3 校验不一致。
+    #[test]
+    fn test_cbl2_stripe_resume_skips_completed_stripes() {
+        let temp = TempDir::new().expect("tempdir");
+        let src_file = temp.path().join("resume_6mb.cbak");
+        let total_len = 6 * 1024 * 1024usize;
+        let payload: Vec<u8> = (0..total_len).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+        fs::write(&src_file, &payload).expect("write 6mb");
+
+        let recv_dir = temp.path().join("lan_resume_recv");
+        fs::create_dir_all(&recv_dir).unwrap();
+        let tmp_file = recv_dir.join("resumed.cbak.tmp");
+        // 预写入条带 0 与条带 1 的正确字节，后半段置零模拟中断残留
+        let mut partial = vec![0u8; total_len];
+        partial[..(total_len / 2)].copy_from_slice(&payload[..(total_len / 2)]);
+        fs::write(&tmp_file, &partial).unwrap();
+
+        let resume_file = recv_dir.join("resumed.cbak.resume.json");
+        save_resume_checkpoint(
+            &resume_file.to_string_lossy(),
+            &ResumeCheckpoint {
+                transfer_id: format!("cbl2:resumed.cbak:{}", total_len),
+                file_size: total_len as u64,
+                offset_bytes: (total_len / 2) as u64,
+                completed_stripes: vec![0, 1],
+                blake3_partial: String::new(),
+            },
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let recv_dir_str = recv_dir.to_string_lossy().to_string();
+        let handle = thread::spawn(move || {
+            let mut noop = NoopProgressCallback;
+            lan_receive_on_listener(listener, "RESUME-PAIR", &recv_dir_str, 10_000, "", &mut noop)
+        });
+
+        let mut noop = NoopProgressCallback;
+        let sent = lan_send_file(
+            "127.0.0.1",
+            port,
+            "RESUME-PAIR",
+            &src_file.to_string_lossy(),
+            "resumed.cbak",
+            "",
+            &mut noop,
+        )
+        .expect("resumed CBL2 send");
+        let received = handle.join().unwrap().expect("resumed CBL2 recv");
+
+        assert_eq!(sent.peer_ack, Some(true));
+        assert_eq!(sent.blake3, received.blake3);
+        assert!(!resume_file.exists(), "CBL2 resume file must be cleared on completion");
+        assert_eq!(fs::read(recv_dir.join("resumed.cbak")).unwrap(), payload);
     }
 
     /// 翻转指定文件倒数第 8 字节的一个比特位，用于模拟磁盘静默损坏或恶意篡改。

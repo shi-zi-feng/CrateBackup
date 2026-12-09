@@ -1,0 +1,615 @@
+//! 基于 Gear-Hash FastCDC 内容定义分块的去重备份仓库模块。
+//!
+//! 将输入文件按内容边界切分为 256 KiB ~ 4 MiB（平均 1 MiB）的变长数据块，
+//! 以 BLAKE3 摘要作为唯一块 ID 并经 Zstd 压缩后原子落盘至 `<vaultDir>/chunks/<h[0..2]>/<h>.zst`；
+//! 跨版本、跨应用重复的数据块直接复用零写入，快照元数据以轻量 UTF-8 JSON 存储于
+//! `<vaultDir>/snapshots/<snapshotId>.json`，并支持基于可达快照的垃圾回收（GC）。
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+
+use crate::archive::{
+    atomic_replace_file, plan_backup_entries, sanitize_relative_path, COPY_BUF_SIZE,
+};
+use crate::error::{CoreError, CoreResult};
+use crate::incremental::compute_avg_speed;
+use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
+
+/// FastCDC 最小分块字节数（256 KiB）。
+const CDC_MIN_SIZE: usize = 256 * 1024;
+
+/// FastCDC 目标平均分块字节数（1 MiB）。
+const CDC_AVG_SIZE: usize = 1024 * 1024;
+
+/// FastCDC 最大分块字节数（4 MiB）。
+const CDC_MAX_SIZE: usize = 4 * 1024 * 1024;
+
+/// 小于平均长度时使用的严格掩码（21 位），抑制过早切块。
+const CDC_MASK_S: u64 = 0x0000_0000_001F_FFFF;
+
+/// 大于等于平均长度时使用的宽松掩码（19 位），加快在均值附近收敛切块。
+const CDC_MASK_L: u64 = 0x0000_0000_0007_FFFF;
+
+/// 编译期生成的 256 项 Gear 哈希随机查找表（基于 SplitMix64 确定性派生）。
+const GEAR_TABLE: [u64; 256] = generate_gear_table();
+
+/// 在编译期构造确定性 256 项 Gear 哈希表。
+const fn generate_gear_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
+    let mut state: u64 = 0x243F_6A88_85A3_08D3;
+    let mut i = 0;
+    while i < 256 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        table[i] = z ^ (z >> 31);
+        i += 1;
+    }
+    table
+}
+
+/// CDC 快照内的单个文件或目录记录。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdcFileRecord {
+    /// 标准化相对路径。
+    pub path: String,
+    /// 文件逻辑字节大小（目录为 0）。
+    pub size: u64,
+    /// 文件最后修改时间（Unix 秒）。
+    pub mtime_secs: u64,
+    /// 是否为目录条目。
+    #[serde(default)]
+    pub is_dir: bool,
+    /// 组成该文件内容的有序 BLAKE3 分块摘要列表。
+    pub chunk_hashes: Vec<String>,
+}
+
+/// 持久化在 `<vaultDir>/snapshots/<snapshotId>.json` 中的 CDC 快照结构。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdcSnapshot {
+    /// 快照结构版本号（当前固定为 1）。
+    pub schema_version: u32,
+    /// 快照唯一标识符。
+    pub snapshot_id: String,
+    /// 关联的 UTF-8 清单 JSON 文本。
+    pub manifest_json: String,
+    /// 本快照包含的全部文件与空目录记录。
+    pub files: Vec<CdcFileRecord>,
+    /// 本快照逻辑原始总字节数。
+    pub total_logical_bytes: u64,
+    /// 本次新写入仓库的压缩后块字节数。
+    pub new_chunk_bytes: u64,
+    /// 本次通过命中已有块节省的逻辑字节数。
+    pub dedup_saved_bytes: u64,
+}
+
+/// CDC 快照创建接口返回结构体。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdcCreateResult {
+    /// 操作是否成功。
+    pub ok: bool,
+    /// 生成的快照 JSON 完整路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    /// 快照唯一 ID。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// 扫描打包的逻辑总字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_logical_bytes: Option<u64>,
+    /// 新写入仓库的压缩块字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_chunk_bytes: Option<u64>,
+    /// 去重复用节省的逻辑字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_saved_bytes: Option<u64>,
+    /// 命中的已有分块数量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reused_chunks: Option<u64>,
+    /// 本次新增落盘的分块数量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_chunks: Option<u64>,
+    /// 总耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// 平均处理吞吐速率（字节/秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_speed_bytes_per_sec: Option<u64>,
+    /// 失败时的错误描述。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 失败是否由用户取消触发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+}
+
+impl CdcCreateResult {
+    /// 根据核心错误构造失败或取消结果。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            snapshot_path: None,
+            snapshot_id: None,
+            total_logical_bytes: None,
+            new_chunk_bytes: None,
+            dedup_saved_bytes: None,
+            reused_chunks: None,
+            new_chunks: None,
+            elapsed_ms: None,
+            avg_speed_bytes_per_sec: None,
+            error: Some(err.to_string()),
+            cancelled: Some(err.is_cancelled()),
+        }
+    }
+}
+
+/// CDC 快照恢复接口返回结构体。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdcRestoreResult {
+    /// 恢复是否成功。
+    pub ok: bool,
+    /// 还原的用户文件总数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_restored: Option<u64>,
+    /// 还原的总字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_restored: Option<u64>,
+    /// 快照内置的 UTF-8 `manifestJson`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_json: Option<String>,
+    /// 总耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// 平均还原速率（字节/秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg_speed_bytes_per_sec: Option<u64>,
+    /// 失败时的错误描述。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 失败是否由用户取消触发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+}
+
+impl CdcRestoreResult {
+    /// 根据核心错误构造失败或取消结果。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            files_restored: None,
+            bytes_restored: None,
+            manifest_json: None,
+            elapsed_ms: None,
+            avg_speed_bytes_per_sec: None,
+            error: Some(err.to_string()),
+            cancelled: Some(err.is_cancelled()),
+        }
+    }
+}
+
+/// CDC 去重仓库垃圾回收接口返回结构体。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdcPruneResult {
+    /// GC 是否成功完成。
+    pub ok: bool,
+    /// 被回收的孤立块文件数量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_chunks: Option<u64>,
+    /// 释放的物理磁盘字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclaimed_bytes: Option<u64>,
+    /// 回收后仍保留的有效块文件数量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_chunks: Option<u64>,
+    /// 失败时的错误描述。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl CdcPruneResult {
+    /// 根据核心错误构造 GC 失败结果。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            deleted_chunks: None,
+            reclaimed_bytes: None,
+            remaining_chunks: None,
+            error: Some(err.to_string()),
+        }
+    }
+}
+
+/// 在给定字节切片中按 Gear-Hash FastCDC 算法寻找下一个内容定义切块点长度。
+fn find_fastcdc_cut(data: &[u8]) -> usize {
+    let len = data.len();
+    if len <= CDC_MIN_SIZE {
+        return len;
+    }
+    let max_pos = len.min(CDC_MAX_SIZE);
+    let normal_size = max_pos.min(CDC_AVG_SIZE);
+    let mut fp: u64 = 0;
+
+    let mut i = CDC_MIN_SIZE;
+    while i < normal_size {
+        fp = (fp << 1).wrapping_add(GEAR_TABLE[data[i] as usize]);
+        if (fp & CDC_MASK_S) == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    while i < max_pos {
+        fp = (fp << 1).wrapping_add(GEAR_TABLE[data[i] as usize]);
+        if (fp & CDC_MASK_L) == 0 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    max_pos
+}
+
+/// 计算指定分块哈希在仓库中的物理路径：`<vaultDir>/chunks/<hash[0..2]>/<hash>.zst`。
+pub(crate) fn chunk_file_path(vault_dir: &Path, chunk_hash: &str) -> CoreResult<PathBuf> {
+    if chunk_hash.len() < 4
+        || !chunk_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(CoreError::InvalidArchive(format!(
+            "invalid CDC chunk hash: {}",
+            chunk_hash
+        )));
+    }
+    let prefix = &chunk_hash[0..2];
+    Ok(vault_dir
+        .join("chunks")
+        .join(prefix)
+        .join(format!("{}.zst", chunk_hash)))
+}
+
+/// 生成带时间戳与随机后缀的快照 ID。
+fn generate_snapshot_id() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut rnd = [0u8; 4];
+    OsRng.fill_bytes(&mut rnd);
+    format!(
+        "snap_{}_{:02x}{:02x}{:02x}{:02x}",
+        secs, rnd[0], rnd[1], rnd[2], rnd[3]
+    )
+}
+
+/// 创建基于 FastCDC 块级去重的备份快照。
+///
+/// 相同内容分块仅首次写入磁盘，后续跨版本与跨应用快照直接引用已有块 ID，大幅节省存储空间。
+pub fn cdc_create_snapshot(
+    vault_dir: &str,
+    manifest_json: &str,
+    source_paths: &[String],
+    archive_entries: &[String],
+    compression_level: i32,
+    cancel_flag_path: &str,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CdcCreateResult> {
+    if vault_dir.trim().is_empty() {
+        return Err(CoreError::InvalidArgument("vault_dir must not be empty".into()));
+    }
+    if source_paths.len() != archive_entries.len() {
+        return Err(CoreError::InvalidArgument(format!(
+            "source_paths len ({}) != archive_entries len ({})",
+            source_paths.len(),
+            archive_entries.len()
+        )));
+    }
+
+    let cancel_checker = CancelChecker::new(cancel_flag_path);
+    cancel_checker.check()?;
+
+    let vault_root = Path::new(vault_dir);
+    fs::create_dir_all(vault_root.join("chunks"))?;
+    fs::create_dir_all(vault_root.join("snapshots"))?;
+
+    let planned = plan_backup_entries(source_paths, archive_entries, &cancel_checker)?;
+    let total_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
+    let zstd_level = compression_level.clamp(1, 19);
+
+    let mut tracker = ProgressTracker::new(total_logical_bytes, cancel_checker, callback);
+    let mut file_records: Vec<CdcFileRecord> = Vec::with_capacity(planned.len());
+    let mut new_chunk_bytes: u64 = 0;
+    let mut dedup_saved_bytes: u64 = 0;
+    let mut reused_chunks: u64 = 0;
+    let mut new_chunks: u64 = 0;
+
+    // 复用单个 4 MiB 滑动读取缓冲，避免为每个文件反复分配大内存
+    let mut window = vec![0u8; CDC_MAX_SIZE];
+
+    for entry in planned {
+        tracker.check_cancelled()?;
+        if entry.is_dir {
+            file_records.push(CdcFileRecord {
+                path: entry.archive_path,
+                size: 0,
+                mtime_secs: 0,
+                is_dir: true,
+                chunk_hashes: Vec::new(),
+            });
+            continue;
+        }
+
+        let mtime_secs = fs::metadata(&entry.source_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, File::open(&entry.source_path)?);
+        let mut chunk_hashes: Vec<String> = Vec::new();
+        let mut valid_len: usize = 0;
+        let mut eof = false;
+
+        loop {
+            tracker.check_cancelled()?;
+            // 将窗口填满至 CDC_MAX_SIZE 或遇到 EOF
+            while valid_len < CDC_MAX_SIZE && !eof {
+                let n = reader.read(&mut window[valid_len..CDC_MAX_SIZE])?;
+                if n == 0 {
+                    eof = true;
+                } else {
+                    valid_len += n;
+                }
+            }
+            if valid_len == 0 {
+                break;
+            }
+
+            let cut = find_fastcdc_cut(&window[..valid_len]);
+            let chunk_slice = &window[..cut];
+            let hash_hex = blake3::hash(chunk_slice).to_hex().to_string();
+            let cpath = chunk_file_path(vault_root, &hash_hex)?;
+
+            if cpath.exists() {
+                reused_chunks = reused_chunks.saturating_add(1);
+                dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
+            } else {
+                if let Some(parent) = cpath.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
+                    .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
+                let tmp = PathBuf::from(format!("{}.tmp", cpath.to_string_lossy()));
+                fs::write(&tmp, &compressed)?;
+                atomic_replace_file(&tmp, &cpath)?;
+                new_chunks = new_chunks.saturating_add(1);
+                new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
+            }
+
+            chunk_hashes.push(hash_hex);
+            tracker.advance(cut as u64)?;
+
+            if cut < valid_len {
+                window.copy_within(cut..valid_len, 0);
+                valid_len -= cut;
+            } else {
+                valid_len = 0;
+            }
+        }
+
+        file_records.push(CdcFileRecord {
+            path: entry.archive_path,
+            size: entry.size,
+            mtime_secs,
+            is_dir: false,
+            chunk_hashes,
+        });
+    }
+
+    let snapshot_id = generate_snapshot_id();
+    let snapshot_path = vault_root
+        .join("snapshots")
+        .join(format!("{}.json", snapshot_id));
+    let snapshot = CdcSnapshot {
+        schema_version: 1,
+        snapshot_id: snapshot_id.clone(),
+        manifest_json: manifest_json.to_string(),
+        files: file_records,
+        total_logical_bytes,
+        new_chunk_bytes,
+        dedup_saved_bytes,
+    };
+
+    let tmp_snap = PathBuf::from(format!("{}.tmp", snapshot_path.to_string_lossy()));
+    let json_bytes = serde_json::to_vec_pretty(&snapshot)?;
+    let mut sf = File::create(&tmp_snap)?;
+    sf.write_all(&json_bytes)?;
+    sf.sync_all()?;
+    drop(sf);
+    atomic_replace_file(&tmp_snap, &snapshot_path)?;
+
+    tracker.finish();
+    let elapsed_ms = tracker.elapsed_ms();
+    Ok(CdcCreateResult {
+        ok: true,
+        snapshot_path: Some(snapshot_path.to_string_lossy().to_string()),
+        snapshot_id: Some(snapshot_id),
+        total_logical_bytes: Some(total_logical_bytes),
+        new_chunk_bytes: Some(new_chunk_bytes),
+        dedup_saved_bytes: Some(dedup_saved_bytes),
+        reused_chunks: Some(reused_chunks),
+        new_chunks: Some(new_chunks),
+        elapsed_ms: Some(elapsed_ms),
+        avg_speed_bytes_per_sec: Some(compute_avg_speed(total_logical_bytes, elapsed_ms)),
+        error: None,
+        cancelled: None,
+    })
+}
+
+/// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3。
+pub fn cdc_restore_snapshot(
+    vault_dir: &str,
+    snapshot_path: &str,
+    target_dir: &str,
+    cancel_flag_path: &str,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CdcRestoreResult> {
+    if vault_dir.trim().is_empty() || snapshot_path.trim().is_empty() || target_dir.trim().is_empty()
+    {
+        return Err(CoreError::InvalidArgument(
+            "vault_dir, snapshot_path, and target_dir must not be empty".into(),
+        ));
+    }
+
+    let cancel_checker = CancelChecker::new(cancel_flag_path);
+    cancel_checker.check()?;
+
+    let raw = fs::read(snapshot_path)?;
+    let text = String::from_utf8(raw)?;
+    let snapshot: CdcSnapshot = serde_json::from_str(&text)?;
+
+    let vault_root = Path::new(vault_dir);
+    let target_root = Path::new(target_dir);
+    fs::create_dir_all(target_root)?;
+
+    let mut tracker = ProgressTracker::new(snapshot.total_logical_bytes, cancel_checker, callback);
+    let mut files_restored: u64 = 0;
+    let mut bytes_restored: u64 = 0;
+
+    for record in &snapshot.files {
+        tracker.check_cancelled()?;
+        let safe_rel = sanitize_relative_path(&record.path)?;
+        if safe_rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest_path = target_root.join(&safe_rel);
+        if record.is_dir {
+            fs::create_dir_all(&dest_path)?;
+            continue;
+        }
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, File::create(&dest_path)?);
+        for hash in &record.chunk_hashes {
+            tracker.check_cancelled()?;
+            let chunk_bytes = read_and_verify_chunk(vault_root, hash)?;
+            writer.write_all(&chunk_bytes)?;
+            bytes_restored = bytes_restored.saturating_add(chunk_bytes.len() as u64);
+            tracker.advance(chunk_bytes.len() as u64)?;
+        }
+        writer.flush()?;
+        files_restored = files_restored.saturating_add(1);
+    }
+
+    tracker.finish();
+    let elapsed_ms = tracker.elapsed_ms();
+    Ok(CdcRestoreResult {
+        ok: true,
+        files_restored: Some(files_restored),
+        bytes_restored: Some(bytes_restored),
+        manifest_json: Some(snapshot.manifest_json),
+        elapsed_ms: Some(elapsed_ms),
+        avg_speed_bytes_per_sec: Some(compute_avg_speed(bytes_restored, elapsed_ms)),
+        error: None,
+        cancelled: None,
+    })
+}
+
+/// 读取并解压单个去重块文件，同时重新计算 BLAKE3 校验其未被静默损坏。
+pub(crate) fn read_and_verify_chunk(vault_root: &Path, chunk_hash: &str) -> CoreResult<Vec<u8>> {
+    let cpath = chunk_file_path(vault_root, chunk_hash)?;
+    let compressed = fs::read(&cpath)?;
+    let raw = zstd::stream::decode_all(&compressed[..])
+        .map_err(|e| CoreError::InvalidArchive(format!("CDC chunk zstd decode failed: {}", e)))?;
+    let actual = blake3::hash(&raw).to_hex().to_string();
+    if !actual.eq_ignore_ascii_case(chunk_hash) {
+        return Err(CoreError::ChecksumMismatch {
+            expected: chunk_hash.to_lowercase(),
+            actual,
+        });
+    }
+    Ok(raw)
+}
+
+/// 扫描并回收去重仓库中不再被 `keep_snapshot_paths` 引用的孤立分块文件。
+pub fn cdc_prune_vault(
+    vault_dir: &str,
+    keep_snapshot_paths: &[String],
+) -> CoreResult<CdcPruneResult> {
+    if vault_dir.trim().is_empty() {
+        return Err(CoreError::InvalidArgument("vault_dir must not be empty".into()));
+    }
+    let vault_root = Path::new(vault_dir);
+    let mut referenced: HashSet<String> = HashSet::new();
+
+    for snap_path in keep_snapshot_paths {
+        if !Path::new(snap_path).exists() {
+            continue;
+        }
+        let raw = fs::read(snap_path)?;
+        let text = String::from_utf8(raw)?;
+        let snap: CdcSnapshot = serde_json::from_str(&text)?;
+        for file in snap.files {
+            for hash in file.chunk_hashes {
+                referenced.insert(hash.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let chunks_root = vault_root.join("chunks");
+    let mut deleted_chunks: u64 = 0;
+    let mut reclaimed_bytes: u64 = 0;
+    let mut remaining_chunks: u64 = 0;
+
+    if chunks_root.is_dir() {
+        for shard_res in fs::read_dir(&chunks_root)? {
+            let shard_path = shard_res?.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            for item_res in fs::read_dir(&shard_path)? {
+                let item_path = item_res?.path();
+                if !item_path.is_file() {
+                    continue;
+                }
+                if item_path.extension().and_then(|e| e.to_str()) != Some("zst") {
+                    continue;
+                }
+                let stem = item_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if referenced.contains(&stem) {
+                    remaining_chunks = remaining_chunks.saturating_add(1);
+                } else {
+                    let sz = fs::metadata(&item_path).map(|m| m.len()).unwrap_or(0);
+                    if fs::remove_file(&item_path).is_ok() {
+                        deleted_chunks = deleted_chunks.saturating_add(1);
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(CdcPruneResult {
+        ok: true,
+        deleted_chunks: Some(deleted_chunks),
+        reclaimed_bytes: Some(reclaimed_bytes),
+        remaining_chunks: Some(remaining_chunks),
+        error: None,
+    })
+}

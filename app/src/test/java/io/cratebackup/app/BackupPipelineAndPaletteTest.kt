@@ -17,8 +17,10 @@ import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.QrPairingPayload
 import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.transfer.QrCodeHelper
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
 import io.cratebackup.app.nativebridge.IncrementalBackupResult
@@ -667,6 +669,64 @@ class BackupPipelineAndPaletteTest {
         assertEquals(rec1.id, rec2.parentArchiveId)
         assertEquals(12, rec2.skippedFilesCount)
         assertNotNull(rec2.indexPath)
+    }
+
+    /**
+     * 验证锁定防误删保护：[BackupPipelineRepository.deleteArchive] 拒绝删除 `isLocked = true` 的归档文件与索引记录，
+     * 并验证 [BackupMode.SHIZUKU] 枚举可用。
+     */
+    @Test
+    fun lockedArchiveDeleteGuard_preservesFileAndCatalogRecord() = runTest {
+        assertTrue(BackupMode.entries.contains(BackupMode.SHIZUKU))
+
+        val archiveFile = tempFolder.newFile("locked_snap.cbak").apply { writeBytes(ByteArray(64)) }
+        val catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_lock.json"))
+        val repo = BackupPipelineRepository(
+            workCacheDir = tempFolder.newFolder("work_lock"),
+            nativeEngine = FakeBackupNativeEngine(),
+            rootShellHelper = RootShellHelper(),
+            catalogStore = catalogStore
+        )
+        val locked = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_locked_1",
+            packageName = "com.locked.app",
+            appName = "重要留档",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = archiveFile.absolutePath,
+            archiveSizeBytes = 64L,
+            blake3Hash = "h_lock",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            note = "刷机前留档",
+            isLocked = true
+        )
+        catalogStore.upsertRecord(locked)
+
+        val afterDeleteAttempt = repo.deleteArchive(locked)
+        assertTrue(archiveFile.exists())
+        assertEquals(1, afterDeleteAttempt.size)
+        assertEquals("u0_locked_1", afterDeleteAttempt.first().id)
+    }
+
+    /**
+     * 验证局域网配对二维码载荷 [QrCodeHelper.encodePairingUri] 与 [QrCodeHelper.decodePairingUri] 的 UTF-8 编解码往返及非法串拦截。
+     */
+    @Test
+    fun qrPairingUri_utf8RoundTripAndInvalidGuard() {
+        val original = QrPairingPayload(
+            host = "192.168.31.88",
+            port = 45872,
+            code = "642819",
+            name = "小米 15 Pro"
+        )
+        val uri = QrCodeHelper.encodePairingUri(original)
+        assertTrue(uri.startsWith("cratebackup://pair?"))
+        val decoded = QrCodeHelper.decodePairingUri(uri)
+        assertEquals(original, decoded)
+        assertEquals(null, QrCodeHelper.decodePairingUri("https://example.com/not-crate"))
+        assertEquals(null, QrCodeHelper.decodePairingUri("cratebackup://pair?host=&port=99999&code=1"))
     }
 
     /**

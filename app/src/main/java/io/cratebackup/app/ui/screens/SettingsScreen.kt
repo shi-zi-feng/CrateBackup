@@ -19,11 +19,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -51,6 +56,8 @@ import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.ScheduleBackupConfig
+import io.cratebackup.app.service.BatteryOptimizationHelper
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -85,10 +92,16 @@ fun SettingsScreen(
     uiState: CrateBackupUiState,
     onUpdateThemeStyle: (AppThemeStyle) -> Unit,
     onCheckRoot: () -> Unit,
+    onCheckShizuku: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
     onUpdateBackupMode: (BackupMode) -> Unit,
     onUpdateCompressionLevel: (CompressionLevel) -> Unit,
     onUpdateEncryption: (enabled: Boolean, passphrase: String) -> Unit,
     onUpdateIncrementalEnabled: (Boolean) -> Unit,
+    onUpdateCdcDedupeEnabled: (Boolean) -> Unit,
+    onPruneCdcVault: () -> Unit,
+    onUpdateScheduleConfig: (ScheduleBackupConfig) -> Unit,
+    onUpdateKeepAliveEnabled: (Boolean) -> Unit,
     onUpdateIncludeSystemApps: (Boolean) -> Unit,
     onUpdateBackupDirectory: (dirPath: String, treeUri: String?) -> Unit,
     onOpenTransferHub: () -> Unit
@@ -182,7 +195,7 @@ fun SettingsScreen(
             }
         }
 
-        // 1. 备份模式设置（随时切换 Root / 无Root + 重新检测）。
+        // 1. 备份模式设置（Root / Shizuku / 无 Root 三模式 + 授权检测）。
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -199,53 +212,64 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
                     )
                     CartoonChip(
-                        text = if (uiState.rootAvailable) "Root 可用" else "未检测到 Root",
+                        text = when {
+                            uiState.rootAvailable -> "Root 可用"
+                            uiState.shizukuGranted -> "Shizuku 已授权"
+                            uiState.shizukuAvailable -> "Shizuku 待授权"
+                            else -> "刷新权限"
+                        },
                         icon = Icons.Rounded.Refresh,
-                        containerColor = if (uiState.rootAvailable) {
+                        containerColor = if (uiState.rootAvailable || uiState.shizukuGranted) {
                             CrateColors.StampGreenLight
                         } else {
                             CrateColors.KraftPaperSurface
                         },
-                        contentColor = if (uiState.rootAvailable) {
-                            CrateColors.StampGreen
-                        } else {
-                            CrateColors.InkSecondary
-                        },
-                        onClick = onCheckRoot
+                        onClick = {
+                            onCheckRoot()
+                            onCheckShizuku()
+                        }
                     )
                 }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CartoonButton(
-                        text = "Root 全量",
-                        containerColor = if (settings.mode == BackupMode.ROOT) {
-                            CrateColors.TapeAmber
-                        } else {
-                            CrateColors.KraftPaperSurface
-                        },
+                        text = "Root",
+                        containerColor = if (settings.mode == BackupMode.ROOT) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
                         modifier = Modifier.weight(1f),
                         onClick = { onUpdateBackupMode(BackupMode.ROOT) }
                     )
                     CartoonButton(
-                        text = "无 Root 轻享",
-                        containerColor = if (settings.mode == BackupMode.NON_ROOT) {
-                            CrateColors.TapeAmber
-                        } else {
-                            CrateColors.KraftPaperSurface
-                        },
+                        text = "Shizuku",
+                        containerColor = if (settings.mode == BackupMode.SHIZUKU) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onUpdateBackupMode(BackupMode.SHIZUKU) }
+                    )
+                    CartoonButton(
+                        text = "无 Root",
+                        containerColor = if (settings.mode == BackupMode.NON_ROOT) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
                         modifier = Modifier.weight(1f),
                         onClick = { onUpdateBackupMode(BackupMode.NON_ROOT) }
                     )
                 }
 
+                if (settings.mode == BackupMode.SHIZUKU && uiState.shizukuAvailable && !uiState.shizukuGranted) {
+                    CartoonButton(
+                        text = "请求 Shizuku 授权",
+                        leadingIcon = Icons.Rounded.Bolt,
+                        containerColor = CrateColors.StampGreenLight,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onRequestShizukuPermission
+                    )
+                }
+
                 Text(
-                    text = if (settings.mode == BackupMode.ROOT) {
-                        "当前为完整模式：备份应用本体、应用数据与登录状态及分身空间。"
-                    } else {
-                        "当前为轻享模式：备份应用安装包与可读外部文件。"
+                    text = when (settings.mode) {
+                        BackupMode.ROOT -> "当前为 Root 完整模式：备份应用本体、应用数据与登录状态及分身空间。"
+                        BackupMode.SHIZUKU -> "当前为 Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
+                        BackupMode.NON_ROOT -> "当前为轻享模式：备份应用安装包与可读外部文件。"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -465,6 +489,170 @@ fun SettingsScreen(
                     }
                 }
                 CartoonChip(text = "进入", containerColor = CrateColors.TapeAmber)
+            }
+        }
+
+        // 4.6. 省空间块级去重仓设置。
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "省空间块级去重仓",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                        )
+                        Text(
+                            text = "多版本与多应用共享相同数据块，大幅节省存储占用",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.cdcDedupeEnabled,
+                        onCheckedChange = onUpdateCdcDedupeEnabled
+                    )
+                }
+                CartoonButton(
+                    text = "清理冗余数据块",
+                    leadingIcon = Icons.Rounded.CleaningServices,
+                    containerColor = CrateColors.KraftPaperSurface,
+                    onClick = onPruneCdcVault
+                )
+            }
+        }
+
+        // 4.7. 定时自动增量备份策略卡片。
+        val sched = settings.scheduleConfig
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text(
+                                text = "定时自动增量备份",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                            )
+                            Text(
+                                text = "自动定时增量备份并清理过期未锁定快照",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = sched.enabled,
+                        onCheckedChange = { onUpdateScheduleConfig(sched.copy(enabled = it)) }
+                    )
+                }
+
+                if (sched.enabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        CartoonChip(
+                            text = "仅充电",
+                            containerColor = if (sched.requireCharging) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                            onClick = { onUpdateScheduleConfig(sched.copy(requireCharging = !sched.requireCharging)) }
+                        )
+                        CartoonChip(
+                            text = "仅 Wi-Fi",
+                            containerColor = if (sched.requireWifi) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                            onClick = { onUpdateScheduleConfig(sched.copy(requireWifi = !sched.requireWifi)) }
+                        )
+                        CartoonChip(
+                            text = "仅夜间",
+                            containerColor = if (sched.nightOnly) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                            onClick = { onUpdateScheduleConfig(sched.copy(nightOnly = !sched.nightOnly)) }
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "保留最近份数：",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        listOf(3, 5, 10).forEach { keep ->
+                            CartoonChip(
+                                text = "${keep}份",
+                                containerColor = if (sched.maxRetainedSnapshots == keep) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                                onClick = { onUpdateScheduleConfig(sched.copy(maxRetainedSnapshots = keep)) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4.8. 后台保活与电池优化设置卡片。
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text(
+                                text = "后台保活守护通知",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                            )
+                            Text(
+                                text = "防止大文件打包与夜间定时任务被系统终止",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = settings.keepAliveConfig.enabled,
+                        onCheckedChange = onUpdateKeepAliveEnabled
+                    )
+                }
+                CartoonButton(
+                    text = if (uiState.batteryOptimizationIgnored) "已加入电池优化白名单" else "申请忽略电池优化白名单",
+                    leadingIcon = Icons.Rounded.BatteryChargingFull,
+                    enabled = !uiState.batteryOptimizationIgnored,
+                    containerColor = CrateColors.KraftPaperSurface,
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                BatteryOptimizationHelper.buildIgnoreBatteryOptimizationIntent(context)
+                            )
+                        }
+                    }
+                )
             }
         }
 

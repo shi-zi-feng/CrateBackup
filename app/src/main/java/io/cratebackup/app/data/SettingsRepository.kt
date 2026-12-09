@@ -12,8 +12,12 @@ import androidx.datastore.preferences.preferencesDataStore
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
+import io.cratebackup.app.domain.CloudProtocol
+import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.FtpConfig
+import io.cratebackup.app.domain.KeepAliveConfig
+import io.cratebackup.app.domain.ScheduleBackupConfig
 import java.io.File
 import java.io.IOException
 import java.util.Base64
@@ -183,6 +187,65 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * 更新块级去重仓（FastCDC）开关。
+     *
+     * @param enabled 是否启用省空间块级去重仓。
+     */
+    suspend fun updateCdcDedupeEnabled(enabled: Boolean) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_CDC_DEDUPE_ENABLED] = enabled
+        }
+    }
+
+    /**
+     * 持久化定时自动增量备份策略配置。
+     *
+     * @param config 新的定时备份策略配置。
+     */
+    suspend fun updateScheduleConfig(config: ScheduleBackupConfig) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_SCHEDULE_ENABLED] = config.enabled
+            prefs[KEY_SCHEDULE_CHARGING] = config.requireCharging
+            prefs[KEY_SCHEDULE_WIFI] = config.requireWifi
+            prefs[KEY_SCHEDULE_NIGHT_ONLY] = config.nightOnly
+            prefs[KEY_SCHEDULE_MAX_RETAINED] = config.maxRetainedSnapshots.coerceIn(1, 50)
+        }
+    }
+
+    /**
+     * 持久化后台保活前台服务开关配置。
+     *
+     * @param config 后台保活配置。
+     */
+    suspend fun updateKeepAliveConfig(config: KeepAliveConfig) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_KEEP_ALIVE_ENABLED] = config.enabled
+        }
+    }
+
+    /**
+     * 持久化云端 / NAS（WebDAV / SFTP / SMB）远程存储配置；密码显式 UTF-8 Base64 编码保存且绝不写日志。
+     *
+     * @param config 新的远程存储配置。
+     */
+    suspend fun updateCloudConfig(config: CloudRemoteConfig) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_CLOUD_PROTOCOL] = config.protocol.name
+            prefs[KEY_CLOUD_HOST] = config.host.trim()
+            prefs[KEY_CLOUD_PORT] = config.port.coerceIn(1, 65535)
+            prefs[KEY_CLOUD_USERNAME] = config.username.trim()
+            if (config.password.isEmpty()) {
+                prefs.remove(KEY_CLOUD_PASSWORD_B64)
+            } else {
+                prefs[KEY_CLOUD_PASSWORD_B64] = Base64.getEncoder()
+                    .encodeToString(config.password.toByteArray(Charsets.UTF_8))
+            }
+            prefs[KEY_CLOUD_REMOTE_PATH] = config.remotePath.trim().ifBlank { "/CrateBackup" }
+            prefs[KEY_CLOUD_USE_TLS] = config.useTls
+        }
+    }
+
+    /**
      * 更新应用扫描列表是否显示系统应用。
      *
      * @param include `true` 表示包含系统预装应用。
@@ -262,6 +325,40 @@ class SettingsRepository(private val context: Context) {
             autoUploadAfterBackup = prefs[KEY_FTP_AUTO_UPLOAD] ?: false
         )
 
+        val cloudProtocol = runCatching {
+            CloudProtocol.valueOf(prefs[KEY_CLOUD_PROTOCOL] ?: CloudProtocol.WEBDAV.name)
+        }.getOrDefault(CloudProtocol.WEBDAV)
+
+        val decodedCloudPassword = prefs[KEY_CLOUD_PASSWORD_B64]
+            ?.let { encoded ->
+                runCatching {
+                    String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+                }.getOrDefault("")
+            }
+            .orEmpty()
+
+        val cloudConfig = CloudRemoteConfig(
+            protocol = cloudProtocol,
+            host = prefs[KEY_CLOUD_HOST].orEmpty(),
+            port = (prefs[KEY_CLOUD_PORT] ?: cloudProtocol.defaultPort).coerceIn(1, 65535),
+            username = prefs[KEY_CLOUD_USERNAME].orEmpty(),
+            password = decodedCloudPassword,
+            remotePath = prefs[KEY_CLOUD_REMOTE_PATH]?.takeIf { it.isNotBlank() } ?: "/CrateBackup",
+            useTls = prefs[KEY_CLOUD_USE_TLS] ?: true
+        )
+
+        val scheduleConfig = ScheduleBackupConfig(
+            enabled = prefs[KEY_SCHEDULE_ENABLED] ?: false,
+            requireCharging = prefs[KEY_SCHEDULE_CHARGING] ?: true,
+            requireWifi = prefs[KEY_SCHEDULE_WIFI] ?: true,
+            nightOnly = prefs[KEY_SCHEDULE_NIGHT_ONLY] ?: true,
+            maxRetainedSnapshots = (prefs[KEY_SCHEDULE_MAX_RETAINED] ?: 5).coerceIn(1, 50)
+        )
+
+        val keepAliveConfig = KeepAliveConfig(
+            enabled = prefs[KEY_KEEP_ALIVE_ENABLED] ?: false
+        )
+
         return BackupSettings(
             oobeCompleted = prefs[KEY_OOBE_COMPLETED] ?: false,
             mode = mode,
@@ -273,7 +370,11 @@ class SettingsRepository(private val context: Context) {
             includeSystemApps = prefs[KEY_INCLUDE_SYSTEM_APPS] ?: false,
             themeStyle = themeStyle,
             incrementalEnabled = prefs[KEY_INCREMENTAL_ENABLED] ?: false,
-            ftpConfig = ftpConfig
+            ftpConfig = ftpConfig,
+            cdcDedupeEnabled = prefs[KEY_CDC_DEDUPE_ENABLED] ?: false,
+            scheduleConfig = scheduleConfig,
+            keepAliveConfig = keepAliveConfig,
+            cloudConfig = cloudConfig
         )
     }
 
@@ -294,5 +395,19 @@ class SettingsRepository(private val context: Context) {
         private val KEY_FTP_PASSWORD_B64 = stringPreferencesKey("ftp_password_b64")
         private val KEY_FTP_REMOTE_DIR = stringPreferencesKey("ftp_remote_dir")
         private val KEY_FTP_AUTO_UPLOAD = booleanPreferencesKey("ftp_auto_upload")
+        private val KEY_CDC_DEDUPE_ENABLED = booleanPreferencesKey("cdc_dedupe_enabled")
+        private val KEY_SCHEDULE_ENABLED = booleanPreferencesKey("schedule_enabled")
+        private val KEY_SCHEDULE_CHARGING = booleanPreferencesKey("schedule_charging")
+        private val KEY_SCHEDULE_WIFI = booleanPreferencesKey("schedule_wifi")
+        private val KEY_SCHEDULE_NIGHT_ONLY = booleanPreferencesKey("schedule_night_only")
+        private val KEY_SCHEDULE_MAX_RETAINED = intPreferencesKey("schedule_max_retained")
+        private val KEY_KEEP_ALIVE_ENABLED = booleanPreferencesKey("keep_alive_enabled")
+        private val KEY_CLOUD_PROTOCOL = stringPreferencesKey("cloud_protocol")
+        private val KEY_CLOUD_HOST = stringPreferencesKey("cloud_host")
+        private val KEY_CLOUD_PORT = intPreferencesKey("cloud_port")
+        private val KEY_CLOUD_USERNAME = stringPreferencesKey("cloud_username")
+        private val KEY_CLOUD_PASSWORD_B64 = stringPreferencesKey("cloud_password_b64")
+        private val KEY_CLOUD_REMOTE_PATH = stringPreferencesKey("cloud_remote_path")
+        private val KEY_CLOUD_USE_TLS = booleanPreferencesKey("cloud_use_tls")
     }
 }

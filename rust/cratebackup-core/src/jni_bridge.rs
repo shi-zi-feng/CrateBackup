@@ -6,14 +6,24 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::archive::{
     create_backup, restore_backup, verify_archive, CreateBackupResult, RestoreBackupResult,
     VerifyArchiveResult,
 };
+use crate::archive_browser::{
+    archive_extract_file, archive_list_entries, ArchiveExtractResult, ArchiveListResult,
+};
 use crate::benchmark::{run_benchmark_suite, BenchmarkSuiteResult};
+use crate::cdc_vault::{
+    cdc_create_snapshot, cdc_prune_vault, cdc_restore_snapshot, CdcCreateResult, CdcPruneResult,
+    CdcRestoreResult,
+};
+use crate::cloud_protocols::{
+    cloud_download, cloud_test_connection, cloud_upload, CloudTestResult, CloudTransferResult,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::ftp_client::{
     ftp_download, ftp_test_connection, ftp_upload, FtpTestResult, FtpTransferResult,
@@ -817,6 +827,493 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
         serialize_result(&BenchmarkSuiteResult::from_error(&CoreError::Internal(
             "unexpected native panic in nativeRunBenchmarkSuite".to_string(),
         )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：创建 FastCDC 块级去重备份快照。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCdcCreateSnapshot(vaultDir: String, manifestJson: String, sourcePaths: Array<String>,
+/// archiveEntries: Array<String>, compressionLevel: Int, cancelFlagPath: String,
+/// callback: BackupProgressCallback): String`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCdcCreateSnapshot<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    vault_dir: JString<'local>,
+    manifest_json: JString<'local>,
+    source_paths: JObjectArray<'local>,
+    archive_entries: JObjectArray<'local>,
+    compression_level: jint,
+    cancel_flag_path: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<CdcCreateResult> {
+            let vault = read_required_jstring(&mut env, &vault_dir, "vaultDir")?;
+            let manifest = read_required_jstring(&mut env, &manifest_json, "manifestJson")?;
+            let sources = read_jstring_array(&mut env, &source_paths, "sourcePaths")?;
+            let entries = read_jstring_array(&mut env, &archive_entries, "archiveEntries")?;
+            let cancel_path =
+                read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
+
+            if callback.is_null() {
+                let mut noop = NoopProgressCallback;
+                cdc_create_snapshot(
+                    &vault,
+                    &manifest,
+                    &sources,
+                    &entries,
+                    compression_level,
+                    &cancel_path,
+                    &mut noop,
+                )
+            } else {
+                let mut jni_cb = JniProgressCallback {
+                    env: &mut env,
+                    callback_obj: &callback,
+                };
+                cdc_create_snapshot(
+                    &vault,
+                    &manifest,
+                    &sources,
+                    &entries,
+                    compression_level,
+                    &cancel_path,
+                    &mut jni_cb,
+                )
+            }
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CdcCreateResult::from_error(&err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CdcCreateResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeCdcCreateSnapshot".to_string(),
+        )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：从 FastCDC 去重仓库与快照 JSON 还原所有文件。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCdcRestoreSnapshot(vaultDir: String, snapshotPath: String, targetDir: String,
+/// cancelFlagPath: String, callback: BackupProgressCallback): String`
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCdcRestoreSnapshot<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    vault_dir: JString<'local>,
+    snapshot_path: JString<'local>,
+    target_dir: JString<'local>,
+    cancel_flag_path: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<CdcRestoreResult> {
+            let vault = read_required_jstring(&mut env, &vault_dir, "vaultDir")?;
+            let snap = read_required_jstring(&mut env, &snapshot_path, "snapshotPath")?;
+            let target = read_required_jstring(&mut env, &target_dir, "targetDir")?;
+            let cancel_path =
+                read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
+
+            if callback.is_null() {
+                let mut noop = NoopProgressCallback;
+                cdc_restore_snapshot(&vault, &snap, &target, &cancel_path, &mut noop)
+            } else {
+                let mut jni_cb = JniProgressCallback {
+                    env: &mut env,
+                    callback_obj: &callback,
+                };
+                cdc_restore_snapshot(&vault, &snap, &target, &cancel_path, &mut jni_cb)
+            }
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CdcRestoreResult::from_error(&err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CdcRestoreResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeCdcRestoreSnapshot".to_string(),
+        )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：回收 FastCDC 去重仓库中不再被保留快照引用的孤立块文件。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCdcPruneVault(vaultDir: String, keepSnapshotPaths: Array<String>): String`
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCdcPruneVault<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    vault_dir: JString<'local>,
+    keep_snapshot_paths: JObjectArray<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<CdcPruneResult> {
+            let vault = read_required_jstring(&mut env, &vault_dir, "vaultDir")?;
+            let keep = read_jstring_array(&mut env, &keep_snapshot_paths, "keepSnapshotPaths")?;
+            cdc_prune_vault(&vault, &keep)
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CdcPruneResult::from_error(&err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CdcPruneResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeCdcPruneVault".to_string(),
+        )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：无需解压落盘即可列出 `.cbak` 归档或 CDC 快照内部全部文件条目。
+///
+/// 对应 Kotlin 签名：
+/// `nativeArchiveListEntries(archivePath: String, passphrase: String?): String`
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeArchiveListEntries<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    passphrase: JString<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<ArchiveListResult> {
+            let path = read_required_jstring(&mut env, &archive_path, "archivePath")?;
+            let pass = read_optional_jstring(&mut env, &passphrase)?;
+            archive_list_entries(&path, pass.as_deref())
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => ArchiveListResult::from_error(&err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&ArchiveListResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeArchiveListEntries".to_string(),
+        )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：从 `.cbak` 归档或 CDC 快照中精准提取单个文件并原子落盘。
+///
+/// 对应 Kotlin 签名：
+/// `nativeArchiveExtractFile(archivePath: String, entryPath: String, outputPath: String,
+/// passphrase: String?): String`
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeArchiveExtractFile<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    entry_path: JString<'local>,
+    output_path: JString<'local>,
+    passphrase: JString<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<ArchiveExtractResult> {
+            let path = read_required_jstring(&mut env, &archive_path, "archivePath")?;
+            let entry = read_required_jstring(&mut env, &entry_path, "entryPath")?;
+            let out = read_required_jstring(&mut env, &output_path, "outputPath")?;
+            let pass = read_optional_jstring(&mut env, &passphrase)?;
+            archive_extract_file(&path, &entry, &out, pass.as_deref())
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => ArchiveExtractResult::from_error(&err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&ArchiveExtractResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeArchiveExtractFile".to_string(),
+        )))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：测试 WebDAV / SFTP / SMB 远端服务连通性。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCloudTestConnection(protocol: String, host: String, port: Int, username: String,
+/// password: String, remotePath: String, useTls: Boolean): String`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCloudTestConnection<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    protocol: JString<'local>,
+    host: JString<'local>,
+    port: jint,
+    username: JString<'local>,
+    password: JString<'local>,
+    remote_path: JString<'local>,
+    use_tls: jboolean,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let proto_s = read_optional_jstring(&mut env, &protocol)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "webdav".to_string());
+        let exec = (|| -> CoreResult<CloudTestResult> {
+            let host_s = read_required_jstring(&mut env, &host, "host")?;
+            let user_s = read_optional_jstring(&mut env, &username)?.unwrap_or_default();
+            let pass_s = read_optional_jstring(&mut env, &password)?.unwrap_or_default();
+            let dir_s = read_optional_jstring(&mut env, &remote_path)?.unwrap_or_default();
+            let port_u16 = u16::try_from(port).unwrap_or(0);
+            cloud_test_connection(
+                &proto_s,
+                &host_s,
+                port_u16,
+                &user_s,
+                &pass_s,
+                &dir_s,
+                use_tls != 0,
+            )
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CloudTestResult::from_error(&proto_s, &err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CloudTestResult::from_error(
+            "unknown",
+            &CoreError::Internal("unexpected native panic in nativeCloudTestConnection".into()),
+        ))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：通过 WebDAV / SFTP / SMB 上传文件（支持 `.resume.json` 断点续传与实时进度）。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCloudUpload(protocol: String, host: String, port: Int, username: String,
+/// password: String, remotePath: String, useTls: Boolean, localFilePath: String,
+/// remoteFileName: String, resumeStatePath: String, cancelFlagPath: String,
+/// callback: BackupProgressCallback): String`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCloudUpload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    protocol: JString<'local>,
+    host: JString<'local>,
+    port: jint,
+    username: JString<'local>,
+    password: JString<'local>,
+    remote_path: JString<'local>,
+    use_tls: jboolean,
+    local_file_path: JString<'local>,
+    remote_file_name: JString<'local>,
+    resume_state_path: JString<'local>,
+    cancel_flag_path: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let proto_s = read_optional_jstring(&mut env, &protocol)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "webdav".to_string());
+        let exec = (|| -> CoreResult<CloudTransferResult> {
+            let host_s = read_required_jstring(&mut env, &host, "host")?;
+            let user_s = read_optional_jstring(&mut env, &username)?.unwrap_or_default();
+            let pass_s = read_optional_jstring(&mut env, &password)?.unwrap_or_default();
+            let dir_s = read_optional_jstring(&mut env, &remote_path)?.unwrap_or_default();
+            let local_s = read_required_jstring(&mut env, &local_file_path, "localFilePath")?;
+            let remote_s = read_required_jstring(&mut env, &remote_file_name, "remoteFileName")?;
+            let resume_s = read_optional_jstring(&mut env, &resume_state_path)?.unwrap_or_default();
+            let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
+            let port_u16 = u16::try_from(port).unwrap_or(0);
+
+            if callback.is_null() {
+                let mut noop = NoopProgressCallback;
+                cloud_upload(
+                    &proto_s,
+                    &host_s,
+                    port_u16,
+                    &user_s,
+                    &pass_s,
+                    &dir_s,
+                    use_tls != 0,
+                    &local_s,
+                    &remote_s,
+                    &resume_s,
+                    &cancel_s,
+                    &mut noop,
+                )
+            } else {
+                let mut jni_cb = JniProgressCallback {
+                    env: &mut env,
+                    callback_obj: &callback,
+                };
+                cloud_upload(
+                    &proto_s,
+                    &host_s,
+                    port_u16,
+                    &user_s,
+                    &pass_s,
+                    &dir_s,
+                    use_tls != 0,
+                    &local_s,
+                    &remote_s,
+                    &resume_s,
+                    &cancel_s,
+                    &mut jni_cb,
+                )
+            }
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CloudTransferResult::from_error(&proto_s, &err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CloudTransferResult::from_error(
+            "unknown",
+            &CoreError::Internal("unexpected native panic in nativeCloudUpload".into()),
+        ))
+    });
+
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：通过 WebDAV / SFTP / SMB 下载文件（支持 `.resume.json` 断点续传与原子落盘）。
+///
+/// 对应 Kotlin 签名：
+/// `nativeCloudDownload(protocol: String, host: String, port: Int, username: String,
+/// password: String, remotePath: String, useTls: Boolean, remoteFileName: String,
+/// localOutputPath: String, resumeStatePath: String, cancelFlagPath: String,
+/// callback: BackupProgressCallback): String`
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeCloudDownload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    protocol: JString<'local>,
+    host: JString<'local>,
+    port: jint,
+    username: JString<'local>,
+    password: JString<'local>,
+    remote_path: JString<'local>,
+    use_tls: jboolean,
+    remote_file_name: JString<'local>,
+    local_output_path: JString<'local>,
+    resume_state_path: JString<'local>,
+    cancel_flag_path: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let proto_s = read_optional_jstring(&mut env, &protocol)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "webdav".to_string());
+        let exec = (|| -> CoreResult<CloudTransferResult> {
+            let host_s = read_required_jstring(&mut env, &host, "host")?;
+            let user_s = read_optional_jstring(&mut env, &username)?.unwrap_or_default();
+            let pass_s = read_optional_jstring(&mut env, &password)?.unwrap_or_default();
+            let dir_s = read_optional_jstring(&mut env, &remote_path)?.unwrap_or_default();
+            let remote_s = read_required_jstring(&mut env, &remote_file_name, "remoteFileName")?;
+            let out_s = read_required_jstring(&mut env, &local_output_path, "localOutputPath")?;
+            let resume_s = read_optional_jstring(&mut env, &resume_state_path)?.unwrap_or_default();
+            let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
+            let port_u16 = u16::try_from(port).unwrap_or(0);
+
+            if callback.is_null() {
+                let mut noop = NoopProgressCallback;
+                cloud_download(
+                    &proto_s,
+                    &host_s,
+                    port_u16,
+                    &user_s,
+                    &pass_s,
+                    &dir_s,
+                    use_tls != 0,
+                    &remote_s,
+                    &out_s,
+                    &resume_s,
+                    &cancel_s,
+                    &mut noop,
+                )
+            } else {
+                let mut jni_cb = JniProgressCallback {
+                    env: &mut env,
+                    callback_obj: &callback,
+                };
+                cloud_download(
+                    &proto_s,
+                    &host_s,
+                    port_u16,
+                    &user_s,
+                    &pass_s,
+                    &dir_s,
+                    use_tls != 0,
+                    &remote_s,
+                    &out_s,
+                    &resume_s,
+                    &cancel_s,
+                    &mut jni_cb,
+                )
+            }
+        })();
+
+        let result = match exec {
+            Ok(ok_res) => ok_res,
+            Err(err) => CloudTransferResult::from_error(&proto_s, &err),
+        };
+        serialize_result(&result)
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&CloudTransferResult::from_error(
+            "unknown",
+            &CoreError::Internal("unexpected native panic in nativeCloudDownload".into()),
+        ))
     });
 
     to_jstring_safe(env, &json_output)

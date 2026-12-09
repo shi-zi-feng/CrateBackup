@@ -285,6 +285,12 @@ private fun BackupSessionCard(
     val verifyingAny = remember(session.archives) {
         session.archives.any { it.verifiedState == VerifyState.VERIFYING }
     }
+    val hasLockedArchive = remember(session.archives) {
+        session.archives.any { it.isLocked }
+    }
+    val firstNote = remember(session.archives) {
+        session.archives.firstOrNull { it.note.isNotBlank() }?.note.orEmpty()
+    }
 
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
@@ -313,13 +319,26 @@ private fun BackupSessionCard(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(onClick = onDeleteClick) {
+                IconButton(
+                    onClick = onDeleteClick,
+                    enabled = !hasLockedArchive
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "删除此备份批次",
-                        tint = CrateColors.DangerRed
+                        imageVector = if (hasLockedArchive) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
+                        contentDescription = if (hasLockedArchive) "包含已锁定快照，不可删除" else "删除此备份批次",
+                        tint = if (hasLockedArchive) MaterialTheme.colorScheme.primary else CrateColors.DangerRed
                     )
                 }
+            }
+
+            if (firstNote.isNotBlank()) {
+                Text(
+                    text = "备注：$firstNote",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             // 应用图标横向缩略预览条（最多展示 5 个，超出显示 +N）。
@@ -371,6 +390,13 @@ private fun BackupSessionCard(
                         CrateColors.TapeAmber.copy(alpha = 0.4f)
                     }
                 )
+                if (hasLockedArchive) {
+                    CartoonChip(
+                        text = "已锁定防误删",
+                        icon = Icons.Rounded.Lock,
+                        containerColor = CrateColors.TapeAmber
+                    )
+                }
                 if (session.encryptedCount > 0) {
                     CartoonChip(
                         text = "含加密 (${session.encryptedCount})",

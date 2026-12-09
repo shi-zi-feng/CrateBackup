@@ -103,7 +103,7 @@ private suspend fun queryBackupUsableSpaceBytes(
  * @param uiState 全局 UI 状态快照。
  * @param onOpenBackupPicker 点击「开始备份」卡片进入竖版应用选择页回调。
  * @param onOpenRestoreVault 点击「恢复备份」卡片进入纸箱仓库回调。
- * @param onOpenTransferHub 点击「传输与实验室」卡片进入局域网/FTP/性能压测中心回调。
+ * @param onOpenTransferHub 点击「局域网与云端传输」卡片回调。
  * @param onResumeActiveBackup 当已有后台打包任务运行时，点击返回 2.5D 打包舞台回调。
  * @param onRefreshStats 刷新应用与归档统计数据回调。
  */
@@ -178,8 +178,12 @@ fun HomeDashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CartoonChip(
-                            text = if (uiState.settings.mode == BackupMode.ROOT) "Root 全量" else "无 Root",
-                            containerColor = if (uiState.settings.mode == BackupMode.ROOT) {
+                            text = when (uiState.settings.mode) {
+                                BackupMode.ROOT -> "Root 全量"
+                                BackupMode.SHIZUKU -> "Shizuku 增强"
+                                BackupMode.NON_ROOT -> "无 Root"
+                            },
+                            containerColor = if (uiState.settings.mode != BackupMode.NON_ROOT) {
                                 CrateColors.StampGreenLight
                             } else {
                                 CrateColors.TapeAmber.copy(alpha = 0.5f)
@@ -322,14 +326,14 @@ fun HomeDashboardScreen(
                     }
                     Column {
                         Text(
-                            text = "局域网与 FTP 传输",
+                            text = "局域网与云端传输",
                             style = MaterialTheme.typography.titleMedium.copy(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         )
                         Text(
-                            text = "局域网自动发现互传 · FTP 远程备份",
+                            text = "扫码一键换机 · WebDAV / SFTP / SMB / FTP",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -339,7 +343,7 @@ fun HomeDashboardScreen(
                 }
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                    contentDescription = "进入局域网与 FTP 传输",
+                    contentDescription = "进入局域网与云端传输",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
