@@ -1,0 +1,462 @@
+package io.cratebackup.app.ui.screens
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.RestoreStage
+import io.cratebackup.app.ui.animation.BackupStageCanvas
+import io.cratebackup.app.ui.animation.ChoreographyDirection
+import io.cratebackup.app.ui.animation.ChoreographyItem
+import io.cratebackup.app.ui.components.AppIconImage
+import io.cratebackup.app.ui.components.CartoonButton
+import io.cratebackup.app.ui.components.CartoonCard
+import io.cratebackup.app.ui.components.CartoonChip
+import io.cratebackup.app.ui.components.formatBytes
+import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.viewmodel.CrateBackupUiState
+
+/**
+ * 反向「拆箱与重建」批量恢复 2.5D 连续动画舞台界面。
+ *
+ * 与打包舞台形成镜像对称：
+ * 1. 顶部横向 `LazyRow` 仅展示本次选中的待恢复应用队列，自动滚动至当前视觉恢复应用并闪耀重构光束。
+ * 2. 中央全尺寸 2.5D 舞台运行 [ChoreographyDirection.RESTORE] 反向连续编排：
+ *    封箱滑入 -> 撕开琥珀胶带并弹开四折耳 -> 厚实 4×4×4 卡通亚克力立方体弹跃至左下角底座 ->
+ *    体素切片逐块向上沿抛物线飞入顶部 4×4 图标框重建真实应用图标！
+ * 3. 当后端已全部恢复完毕（`restoreState.isEngineFinished`）而视觉编排仍在收尾时，
+ *    显示「后台已全部恢复 · 跳过动画」胶囊按钮。
+ *
+ * @param uiState 全局 UI 状态快照。
+ * @param onCancelRestore 取消正在进行的批量恢复任务回调。
+ * @param onFinishGoHome 恢复结束返回首页回调。
+ * @param onFinishBackToVault 恢复结束返回纸箱仓库回调。
+ */
+@Composable
+fun RestoreProgressStageScreen(
+    uiState: CrateBackupUiState,
+    onCancelRestore: () -> Unit,
+    onFinishGoHome: () -> Unit,
+    onFinishBackToVault: () -> Unit
+) {
+    val restore = uiState.restoreState
+    val batchArchives = remember(uiState.archives, uiState.selectedRestoreIds, restore.currentArchive) {
+        val selected = uiState.archives.filter { it.id in uiState.selectedRestoreIds }
+        if (selected.isNotEmpty()) {
+            selected
+        } else {
+            listOfNotNull(restore.currentArchive)
+        }
+    }
+    val choreographyItems = remember(batchArchives) {
+        batchArchives.map { archive ->
+            ChoreographyItem(
+                key = archive.id,
+                label = archive.appName,
+                iconPixelGrid = archive.iconPixelGrid,
+                accentColors = emptyList()
+            )
+        }
+    }
+
+    val isEngineFinished = restore.isEngineFinished || (
+        !restore.isRunning && (restore.stage == RestoreStage.SUCCESS || restore.stage == RestoreStage.FAILED)
+        )
+
+    var skipAnimation by remember { mutableStateOf(false) }
+    var visualActiveId by remember { mutableStateOf<String?>(null) }
+    var visualCompletedCount by remember { mutableIntStateOf(0) }
+    var isVisuallyFinished by remember { mutableStateOf(false) }
+
+    val carouselState = rememberLazyListState()
+    val highlightId = visualActiveId ?: restore.currentArchive?.id
+
+    LaunchedEffect(highlightId, batchArchives) {
+        val targetId = highlightId ?: return@LaunchedEffect
+        val idx = batchArchives.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            carouselState.animateScrollToItem(index = idx)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 顶部状态栏。
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onFinishBackToVault) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "返回仓库",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                Text(
+                    text = when {
+                        !isEngineFinished -> "正在拆箱恢复中"
+                        restore.stage == RestoreStage.SUCCESS -> "批量恢复已完成"
+                        restore.stage == RestoreStage.FAILED -> "恢复部分或全部失败"
+                        else -> "拆箱恢复舞台"
+                    },
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
+                )
+            }
+            CartoonChip(
+                text = "已拆箱 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}",
+                containerColor = CrateColors.StampGreenLight,
+                contentColor = CrateColors.StampGreen
+            )
+        }
+
+        // 1. 顶部本次批量恢复的应用队列轮播。
+        if (batchArchives.isNotEmpty()) {
+            LazyRow(
+                state = carouselState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(108.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+            ) {
+                items(
+                    items = batchArchives,
+                    key = { it.id }
+                ) { archive ->
+                    val isCurrent = !isVisuallyFinished && highlightId == archive.id
+                    val isDone = archive.id in restore.completedIds
+                    val isFailed = archive.id in restore.failedIds
+
+                    RestoreQueueCard(
+                        archive = archive,
+                        isCurrent = isCurrent,
+                        isCompleted = isDone,
+                        isFailed = isFailed
+                    )
+                }
+            }
+        }
+
+        // 2. 中央全尺寸反向「拆箱与重建」2.5D 舞台 + 跳过动画胶囊。
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            BackupStageCanvas(
+                direction = ChoreographyDirection.RESTORE,
+                items = choreographyItems,
+                completedKeys = restore.completedIds,
+                liveChunkIndex = (restore.progressFraction * 64f).toInt().coerceIn(0, 64),
+                liveActiveKey = restore.currentArchive?.id,
+                isEngineFinished = isEngineFinished,
+                skipAnimation = skipAnimation,
+                statusMessage = restore.message,
+                onVisualStateChanged = { key, doneCount, done ->
+                    visualActiveId = key
+                    visualCompletedCount = doneCount
+                    isVisuallyFinished = done
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            if (isEngineFinished && !isVisuallyFinished && !skipAnimation) {
+                CartoonChip(
+                    text = "后台已全部恢复 · 跳过动画",
+                    icon = Icons.Rounded.FastForward,
+                    containerColor = CrateColors.AcrylicMint,
+                    contentColor = CrateColors.InkOutline,
+                    onClick = { skipAnimation = true },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                )
+            }
+        }
+
+        // 3. 底部实时恢复进度与操作区。
+        val fallbackTotal = remember(batchArchives) {
+            batchArchives.sumOf { it.archiveSizeBytes }
+        }
+        val displayTotal = if (restore.totalBytes > 0L) restore.totalBytes else fallbackTotal
+        val displayRestored = when {
+            restore.bytesRestored > 0L -> restore.bytesRestored
+            isEngineFinished && restore.stage == RestoreStage.SUCCESS -> displayTotal
+            else -> 0L
+        }
+
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.CreamCard,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RestoreStatColumn(
+                        label = "后台完成",
+                        value = "${restore.completedIds.size}/${batchArchives.size.coerceAtLeast(restore.totalCount)}"
+                    )
+                    RestoreStatColumn(
+                        label = "失败数",
+                        value = "${restore.failedIds.size}"
+                    )
+                    RestoreStatColumn(
+                        label = "已恢复 / 总计",
+                        value = "${formatBytes(displayRestored)} / ${formatBytes(displayTotal)}"
+                    )
+                }
+
+                if (restore.message.isNotBlank()) {
+                    Text(
+                        text = restore.message,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = if (restore.stage == RestoreStage.SUCCESS) {
+                                CrateColors.StampGreen
+                            } else if (restore.stage == RestoreStage.FAILED) {
+                                CrateColors.DangerRed
+                            } else {
+                                CrateColors.InkSecondary
+                            },
+                            fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (!isEngineFinished) {
+                    CartoonButton(
+                        text = "取消剩余恢复",
+                        leadingIcon = Icons.Rounded.Close,
+                        containerColor = CrateColors.DangerRed,
+                        contentColor = Color.White,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onCancelRestore
+                    )
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CartoonButton(
+                            text = "返回首页",
+                            leadingIcon = Icons.Rounded.Home,
+                            containerColor = CrateColors.KraftPaperSurface,
+                            modifier = Modifier.weight(1f),
+                            onClick = onFinishGoHome
+                        )
+                        CartoonButton(
+                            text = "返回仓库",
+                            leadingIcon = Icons.Rounded.Archive,
+                            containerColor = CrateColors.AcrylicMint,
+                            modifier = Modifier.weight(1f),
+                            onClick = onFinishBackToVault
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 恢复舞台顶部队列中的单个应用卡片（带薄荷绿重建扫描光束）。
+ */
+@Composable
+private fun RestoreQueueCard(
+    archive: ArchiveRecord,
+    isCurrent: Boolean,
+    isCompleted: Boolean,
+    isFailed: Boolean
+) {
+    val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
+    val beamProgress by scanTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "restoreBeamY"
+    )
+
+    val bg = when {
+        isCurrent -> CrateColors.StampGreenLight
+        isFailed -> CrateColors.DangerRedLight
+        isCompleted -> CrateColors.StampGreenLight.copy(alpha = 0.7f)
+        else -> CrateColors.CreamCard
+    }
+
+    CartoonCard(
+        modifier = Modifier
+            .width(96.dp)
+            .height(100.dp),
+        containerColor = bg,
+        borderColor = if (isCurrent) CrateColors.StampGreen else CrateColors.InkOutline,
+        cornerRadius = 15.dp,
+        shadowOffset = 2.dp,
+        contentPadding = PaddingValues(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawWithContent {
+                    drawContent()
+                    if (isCurrent) {
+                        val beamY = size.height * (1f - beamProgress)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    CrateColors.AcrylicMint.copy(alpha = 0.45f),
+                                    Color.Transparent
+                                ),
+                                startY = (beamY - 16f).coerceAtLeast(0f),
+                                endY = (beamY + 16f).coerceAtMost(size.height)
+                            )
+                        )
+                        drawLine(
+                            color = CrateColors.StampGreen,
+                            start = Offset(0f, beamY),
+                            end = Offset(size.width, beamY),
+                            strokeWidth = 3f
+                        )
+                    }
+                }
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                AppIconImage(
+                    packageName = archive.packageName,
+                    contentDescription = archive.appName,
+                    size = 42.dp
+                )
+                Text(
+                    text = archive.appName,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        color = CrateColors.InkOutline,
+                        fontWeight = FontWeight.ExtraBold
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (archive.userId != 0) archive.userLabel else formatBytes(archive.archiveSizeBytes),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isCompleted) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(CrateColors.StampGreen)
+                        .border(1.5.dp, CrateColors.InkOutline, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DoneAll,
+                        contentDescription = "已恢复",
+                        tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 恢复舞台底部单列指标展示。
+ */
+@Composable
+private fun RestoreStatColumn(
+    label: String,
+    value: String
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelLarge.copy(
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.ExtraBold
+            )
+        )
+    }
+}

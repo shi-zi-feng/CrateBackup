@@ -1,0 +1,8 @@
+<resources>
+    <!-- 夜间系统配置下仍沿用暖色牛皮纸工坊启动背景 -->
+    <style name="Theme.CrateBackup" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">#FBF5EA</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

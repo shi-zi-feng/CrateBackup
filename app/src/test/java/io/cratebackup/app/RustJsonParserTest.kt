@@ -1,0 +1,196 @@
+package io.cratebackup.app
+
+import io.cratebackup.app.nativebridge.RustJsonResultParser
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * [RustJsonResultParser] 单元测试。
+ *
+ * 验证 Rust JNI 返回的成功、失败、取消、篡改校验及畸形 JSON 降级解析逻辑，
+ * 防止底层响应格式变更或字段缺失导致 Kotlin 端解析崩溃。
+ */
+class RustJsonParserTest {
+
+    /**
+     * 验证正常打包成功 JSON 能准确提取路径、体积、BLAKE3 摘要、加密标志与耗时。
+     */
+    @Test
+    fun parseCreateBackup_validSuccessJson_parsesAllFields() {
+        val raw = """
+            {
+              "ok": true,
+              "archivePath": "/sdcard/CrateBackups/demo.cbak",
+              "archiveSize": 204800,
+              "blake3": "abcdef0123456789",
+              "encrypted": true,
+              "filesCount": 12,
+              "elapsedMs": 420
+            }
+        """.trimIndent()
+
+        val result = RustJsonResultParser.parseCreateBackup(raw)
+        assertTrue(result.ok)
+        assertFalse(result.cancelled)
+        assertEquals("/sdcard/CrateBackups/demo.cbak", result.archivePath)
+        assertEquals(204800L, result.archiveSize)
+        assertEquals("abcdef0123456789", result.blake3)
+        assertTrue(result.encrypted)
+        assertEquals(12, result.filesCount)
+        assertEquals(420L, result.elapsedMs)
+        assertNull(result.error)
+    }
+
+    /**
+     * 验证用户取消打包时的 JSON 响应能够正确标记 `cancelled = true`。
+     */
+    @Test
+    fun parseCreateBackup_cancelledJson_setsCancelledFlag() {
+        val raw = """{"ok":false,"cancelled":true,"error":"cancelled"}"""
+        val result = RustJsonResultParser.parseCreateBackup(raw)
+        assertFalse(result.ok)
+        assertTrue(result.cancelled)
+        assertEquals("cancelled", result.error)
+    }
+
+    /**
+     * 验证损坏的 JSON 文本不会抛出异常，而是安全降级为带错误说明的失败对象。
+     */
+    @Test
+    fun parseCreateBackup_malformedJson_degradesSafely() {
+        val result = RustJsonResultParser.parseCreateBackup("{not-json")
+        assertFalse(result.ok)
+        assertTrue(result.error?.contains("解析打包结果 JSON 失败") == true)
+    }
+
+    /**
+     * 验证归档校验通过与校验失败（篡改/口令错误）两种响应的准确解析。
+     */
+    @Test
+    fun parseVerifyArchive_validAndInvalidResponses_parseCorrectly() {
+        val validRaw = """
+            {
+              "ok": true,
+              "valid": true,
+              "actualBlake3": "1234abcd",
+              "manifestJson": "{\"packageName\":\"io.demo\"}",
+              "encrypted": false
+            }
+        """.trimIndent()
+        val valid = RustJsonResultParser.parseVerifyArchive(validRaw)
+        assertTrue(valid.ok)
+        assertTrue(valid.valid)
+        assertEquals("1234abcd", valid.actualBlake3)
+        assertFalse(valid.encrypted)
+        assertTrue(valid.manifestJson?.contains("io.demo") == true)
+
+        val invalidRaw = """{"ok":false,"valid":false,"error":"BLAKE3 mismatch"}"""
+        val invalid = RustJsonResultParser.parseVerifyArchive(invalidRaw)
+        assertFalse(invalid.ok)
+        assertFalse(invalid.valid)
+        assertEquals("BLAKE3 mismatch", invalid.error)
+    }
+
+    /**
+     * 验证归档还原成功 JSON 的文件数、字节数与清单字段解析。
+     */
+    @Test
+    fun parseRestoreBackup_successJson_parsesCounts() {
+        val raw = """
+            {
+              "ok": true,
+              "filesRestored": 8,
+              "bytesRestored": 65536,
+              "manifestJson": "{\"packageName\":\"io.demo\"}",
+              "elapsedMs": 150
+            }
+        """.trimIndent()
+        val result = RustJsonResultParser.parseRestoreBackup(raw)
+        assertTrue(result.ok)
+        assertEquals(8, result.filesRestored)
+        assertEquals(65536L, result.bytesRestored)
+        assertEquals(150L, result.elapsedMs)
+        assertNull(result.error)
+    }
+
+    /**
+     * 验证增量打包、增量链还原、FTP 测试/传输、局域网发现/接收以及 4 套件性能压测 JSON 解析。
+     */
+    @Test
+    fun parseIncrementalFtpLanAndBenchmarkResponses_parseAllFields() {
+        val incRaw = """
+            {
+              "ok": true,
+              "archivePath": "/data/inc1.cbak",
+              "archiveSize": 4096,
+              "blake3": "inc_hash",
+              "encrypted": false,
+              "filesCount": 3,
+              "skippedFiles": 97,
+              "totalScannedFiles": 100,
+              "savedBytes": 5000000,
+              "elapsedMs": 80,
+              "avgSpeedBytesPerSec": 12000000,
+              "isIncremental": true
+            }
+        """.trimIndent()
+        val inc = RustJsonResultParser.parseIncrementalBackup(incRaw)
+        assertTrue(inc.ok)
+        assertTrue(inc.isIncremental)
+        assertEquals(97, inc.skippedFiles)
+        assertEquals(5_000_000L, inc.savedBytes)
+
+        val ftpTest = RustJsonResultParser.parseFtpTest(
+            """{"ok":true,"latencyMs":12,"serverBanner":"220 CrateFTP Ready"}"""
+        )
+        assertTrue(ftpTest.ok)
+        assertEquals(12L, ftpTest.latencyMs)
+        assertTrue(ftpTest.serverBanner.contains("CrateFTP"))
+
+        val transfer = RustJsonResultParser.parseTransferStats(
+            """{"ok":true,"bytesTransferred":1048576,"elapsedMs":10,"avgSpeedBytesPerSec":104857600,"blake3":"abc","peerAck":true}"""
+        )
+        assertTrue(transfer.ok)
+        assertTrue(transfer.peerAck)
+        assertEquals(1_048_576L, transfer.bytesTransferred)
+
+        val peers = RustJsonResultParser.parseLanDiscoverUdp(
+            """{"ok":true,"peers":[{"deviceName":"Pixel 9","host":"192.168.1.20","tcpPort":45872,"protocol":1}]}"""
+        )
+        assertEquals(1, peers.size)
+        assertEquals("Pixel 9", peers.first().deviceName)
+        assertEquals("UDP", peers.first().source)
+
+        val bench = RustJsonResultParser.parseBenchmarkReport(
+            """
+            {
+              "ok": true,
+              "scale": "quick",
+              "totalElapsedMs": 450,
+              "results": [
+                {
+                  "suite": "incremental",
+                  "workload": "small_files",
+                  "filesCount": 500,
+                  "totalBytes": 8000000,
+                  "outputBytes": 400000,
+                  "elapsedMs": 95,
+                  "throughputMBps": 84.2,
+                  "compressionRatio": 0.05,
+                  "skippedFiles": 475,
+                  "blake3Verified": true
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertTrue(bench.ok)
+        assertEquals(1, bench.results.size)
+        assertEquals("incremental", bench.results.first().suite)
+        assertEquals(475, bench.results.first().skippedFiles)
+        assertTrue(bench.results.first().blake3Verified)
+    }
+}

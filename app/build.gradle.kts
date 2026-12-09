@@ -1,105 +1,76 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
 plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.android")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 android {
-    namespace = "com.wechatpro.phonebackup"
-    compileSdk = 36
+    namespace = "io.cratebackup.app"
+    compileSdk {
+        version = release(37)
+    }
 
     defaultConfig {
-        applicationId = "com.wechatpro.phonebackup"
-        minSdk = 26
-        targetSdk = 36
+        applicationId = "io.cratebackup.app"
+        minSdk = 31
+        targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0"
-        ndk { abiFilters += "arm64-v8a" }
-    }
+        versionName = "1.0.0"
 
-    buildFeatures {
-        buildConfig = true
-        compose = true
-    }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.15"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
-
-    sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/rustJniLibs").get().asFile)
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
-            // TODO: formal release needs a real keystore. Do NOT ship with debug signing.
-            signingConfig = signingConfigs["debug"]
+            optimization {
+                enable = true
+                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
+            }
         }
+    }
+
+    buildFeatures {
+        compose = true
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
 
-    packaging {
-        jniLibs {
-            useLegacyPackaging = false
-            keepDebugSymbols += setOf("**/libphone_backup.so", "**/libphone_backup_worker.so")
-            excludes += setOf("**/armeabi/**", "**/armeabi-v7a/**", "**/x86/**", "**/x86_64/**")
-        }
-        resources {
-            excludes += "META-INF/*.version"
-            excludes += "META-INF/{AL2.0,LGPL2.1}"
-        }
-    }
-
-    lint {
-        abortOnError = true
-        checkReleaseBuilds = false
-    }
-}
-
-kotlin {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.activity:activity-compose:1.9.3")
-    implementation(platform("androidx.compose:compose-bom:2024.09.00"))
-    implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.work:work-runtime-ktx:2.10.0")
-    implementation("androidx.documentfile:documentfile:1.1.0")
-    implementation("com.tencent.wcdb:wcdb-android:1.1-19")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0") // WebDAV sync
-    implementation("eu.agno3.jcifs:jcifs-ng:2.1.9") // NAS sync over SMB
-    testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20260814")
-}
+    implementation(libs.androidx.appcompat)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.material)
 
-val buildRustBackup by tasks.registering(Exec::class) {
-    group = "build"
-    description = "Build the ARM64 backup JNI library and worker (no APK)."
-    inputs.dir(rootProject.file("native/rust-phone-backup/src"))
-    inputs.files(rootProject.file("native/rust-phone-backup/Cargo.toml"))
-    outputs.dir(layout.buildDirectory.dir("generated/rustJniLibs"))
-    commandLine(
-        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-        "-File", rootProject.file("tools/build-rust-backup.ps1"),
-        "-OutputDir", layout.buildDirectory.dir("generated/rustJniLibs/arm64-v8a").get().asFile.absolutePath
-    )
-}
-tasks.configureEach {
-    if (name.startsWith("merge") && (name.endsWith("NativeLibs") || name.endsWith("JniLibFolders"))) {
-        dependsOn(buildRustBackup)
-    }
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.datastore.preferences)
+    implementation(libs.androidx.documentfile)
+
+    debugImplementation(libs.androidx.compose.ui.tooling)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.org.json)
+
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.junit)
 }

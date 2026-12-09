@@ -1,4 +1,8 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.PhoneBackup" parent="android:Theme.Material.Light.NoActionBar" />
+    <!-- CrateBackup 卡通牛皮纸工坊基础主题（供 Compose 接管前防白屏） -->
+    <style name="Theme.CrateBackup" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="android:windowBackground">#FBF5EA</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

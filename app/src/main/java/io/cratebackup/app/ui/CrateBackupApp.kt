@@ -1,0 +1,481 @@
+package io.cratebackup.app.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.ui.screens.AppSelectionScreen
+import io.cratebackup.app.ui.screens.ArchiveVaultScreen
+import io.cratebackup.app.ui.screens.BackupProgressStageScreen
+import io.cratebackup.app.ui.screens.HomeDashboardScreen
+import io.cratebackup.app.ui.screens.OobeScreen
+import io.cratebackup.app.ui.screens.RestoreProgressStageScreen
+import io.cratebackup.app.ui.screens.RestoreSelectionScreen
+import io.cratebackup.app.ui.screens.SettingsScreen
+import io.cratebackup.app.ui.screens.TransferHubScreen
+import io.cratebackup.app.ui.theme.CrateBackupTheme
+import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.viewmodel.CrateBackupViewModel
+
+/**
+ * 顶层底部导航栏标签枚举。
+ *
+ * @property label 底部栏显示中文名称。
+ * @property icon 底部栏矢量图标。
+ */
+private enum class WorkshopTab(
+    val label: String,
+    val icon: ImageVector
+) {
+    /** 首页仪表盘（大小统计 + 开始备份/恢复备份双卡片）。 */
+    HOME("首页", Icons.Rounded.Home),
+
+    /** 恢复仓库（按日期分组的备份批次列表、完整性校验与批量还原）。 */
+    VAULT("恢复仓库", Icons.Rounded.Archive),
+
+    /** 工坊设置（主题、模式切换、压缩、密码保护、自定义目录）。 */
+    SETTINGS("设置", Icons.Rounded.Settings)
+}
+
+/**
+ * 二级子流程路由枚举（按层级顺序定义，便于驱动方向性左右滑动过渡动画）。
+ *
+ * @property depth 页面深度，用于判断前进左滑还是返回右滑。
+ */
+private enum class SubFlowRoute(val depth: Int) {
+    /** 顶层主框架（首页 / 恢复仓库 / 设置）。 */
+    NONE(0),
+
+    /** 竖版应用多选页面（由首页「开始备份」进入）。 */
+    APP_SELECTION(1),
+
+    /** 专属 2.5D 打包动画舞台页面（由「开始打包」进入）。 */
+    BACKUP_STAGE(2),
+
+    /** 竖版批次恢复选择页面（由纸箱仓库点击某个备份批次进入，默认全选）。 */
+    RESTORE_SELECTION(1),
+
+    /** 反向「拆箱与重建」批量恢复 2.5D 动画舞台页面（由「开始恢复」进入）。 */
+    RESTORE_STAGE(2),
+
+    /** 局域网与 FTP 传输中心页面。 */
+    TRANSFER_HUB(1)
+}
+
+/**
+ * CrateBackup 顶层应用根组件。
+ *
+ * 订阅 [CrateBackupViewModel.uiState]，外层挂载响应式的 [CrateBackupTheme]：
+ * - 当 `!settings.oobeCompleted` 时进入两步式首次引导页 [OobeScreen]。
+ * - 主框架与子流程之间采用方向性水平滑动 + 淡入淡出 [AnimatedContent]；
+ * - 顶层三标签切换采用柔和缩放 + 淡入淡出 [AnimatedContent]。
+ *
+ * @param viewModel 应用主状态管理 ViewModel。
+ */
+@Composable
+fun CrateBackupApp(
+    viewModel: CrateBackupViewModel = viewModel()
+) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var currentTab by rememberSaveable { mutableStateOf(WorkshopTab.HOME) }
+    var subFlow by rememberSaveable { mutableStateOf(SubFlowRoute.NONE) }
+
+    LaunchedEffect(uiState.toastMessage) {
+        val message = uiState.toastMessage
+        if (!message.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(message)
+            viewModel.clearToast()
+        }
+    }
+
+    CrateBackupTheme(themeStyle = uiState.settings.themeStyle) {
+        if (!uiState.settings.oobeCompleted) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                OobeScreen(
+                    uiState = uiState,
+                    onUpdateThemeStyle = viewModel::updateThemeStyle,
+                    onCheckRoot = viewModel::checkRootStatus,
+                    onCompleteOobe = { mode, customDirPath, treeUri, themeStyle ->
+                        viewModel.completeOobe(mode, customDirPath, treeUri, themeStyle)
+                    }
+                )
+                AdaptiveSnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(16.dp)
+                )
+            }
+            return@CrateBackupTheme
+        }
+
+        BackHandler(enabled = subFlow != SubFlowRoute.NONE) {
+            subFlow = SubFlowRoute.NONE
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            AnimatedContent(
+                targetState = subFlow,
+                transitionSpec = {
+                    val forward = targetState.depth >= initialState.depth
+                    if (forward) {
+                        (slideInHorizontally(tween(240)) { it / 4 } + fadeIn(tween(220))) togetherWith
+                            (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(160)))
+                    } else {
+                        (slideInHorizontally(tween(240)) { -it / 4 } + fadeIn(tween(220))) togetherWith
+                            (slideOutHorizontally(tween(200)) { it / 4 } + fadeOut(tween(160)))
+                    }
+                },
+                label = "subFlowTransition"
+            ) { activeRoute ->
+                when (activeRoute) {
+                    SubFlowRoute.NONE -> {
+                        Scaffold(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background),
+                            containerColor = MaterialTheme.colorScheme.background,
+                            bottomBar = {
+                                AdaptiveBottomNavBar(
+                                    currentTab = currentTab,
+                                    onSelectTab = { tab ->
+                                        currentTab = tab
+                                        if (tab == WorkshopTab.VAULT) {
+                                            viewModel.refreshArchives()
+                                        }
+                                    }
+                                )
+                            }
+                        ) { innerPadding ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .padding(bottom = innerPadding.calculateBottomPadding())
+                            ) {
+                                AnimatedContent(
+                                    targetState = currentTab,
+                                    transitionSpec = {
+                                        (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.97f)) togetherWith
+                                            fadeOut(tween(160))
+                                    },
+                                    label = "topTabTransition"
+                                ) { tab ->
+                                    when (tab) {
+                                        WorkshopTab.HOME -> {
+                                            HomeDashboardScreen(
+                                                uiState = uiState,
+                                                onOpenBackupPicker = {
+                                                    subFlow = SubFlowRoute.APP_SELECTION
+                                                },
+                                                onOpenRestoreVault = {
+                                                    currentTab = WorkshopTab.VAULT
+                                                    viewModel.refreshArchives()
+                                                },
+                                                onOpenTransferHub = {
+                                                    subFlow = SubFlowRoute.TRANSFER_HUB
+                                                },
+                                                onResumeActiveBackup = {
+                                                    subFlow = SubFlowRoute.BACKUP_STAGE
+                                                },
+                                                onRefreshStats = {
+                                                    viewModel.refreshApps()
+                                                    viewModel.refreshArchives()
+                                                }
+                                            )
+                                        }
+
+                                        WorkshopTab.VAULT -> {
+                                            ArchiveVaultScreen(
+                                                uiState = uiState,
+                                                onRefreshArchives = viewModel::refreshArchives,
+                                                onOpenSession = { sessionId ->
+                                                    viewModel.openRestoreSession(sessionId)
+                                                    subFlow = SubFlowRoute.RESTORE_SELECTION
+                                                },
+                                                onVerifySession = viewModel::verifySessionArchives,
+                                                onDeleteSession = viewModel::deleteSession
+                                            )
+                                        }
+
+                                        WorkshopTab.SETTINGS -> {
+                                            SettingsScreen(
+                                                uiState = uiState,
+                                                onUpdateThemeStyle = viewModel::updateThemeStyle,
+                                                onCheckRoot = viewModel::checkRootStatus,
+                                                onUpdateBackupMode = viewModel::updateBackupMode,
+                                                onUpdateCompressionLevel = viewModel::updateCompressionLevel,
+                                                onUpdateEncryption = viewModel::updateEncryption,
+                                                onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
+                                                onUpdateIncludeSystemApps = viewModel::updateIncludeSystemApps,
+                                                onUpdateBackupDirectory = viewModel::updateBackupDirectory,
+                                                onOpenTransferHub = {
+                                                    subFlow = SubFlowRoute.TRANSFER_HUB
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SubFlowRoute.APP_SELECTION -> {
+                        AppSelectionScreen(
+                            uiState = uiState,
+                            onNavigateBack = { subFlow = SubFlowRoute.NONE },
+                            onSelectCategory = viewModel::updateCategoryFilter,
+                            onUpdateSortField = viewModel::updateSortField,
+                            onUpdateSortDirection = viewModel::updateSortDirection,
+                            onSearchQueryChange = viewModel::updateSearchQuery,
+                            onToggleApp = viewModel::toggleAppSelection,
+                            onToggleAppApk = viewModel::toggleAppBackupApk,
+                            onToggleAppData = viewModel::toggleAppBackupData,
+                            onApplyScopeToVisible = viewModel::applyScopeToVisibleApps,
+                            onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
+                            onSelectAllVisible = viewModel::selectAllVisible,
+                            onClearSelection = viewModel::clearSelection,
+                            onRefreshApps = viewModel::refreshApps,
+                            onConfirmStartBackup = { passphraseOverride ->
+                                viewModel.startBackup(passphraseOverride)
+                                subFlow = SubFlowRoute.BACKUP_STAGE
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.BACKUP_STAGE -> {
+                        BackupProgressStageScreen(
+                            uiState = uiState,
+                            onCancelBackup = viewModel::cancelBackup,
+                            onFinishGoHome = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.HOME
+                                viewModel.refreshArchives()
+                            },
+                            onFinishOpenVault = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.VAULT
+                                viewModel.refreshArchives()
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.RESTORE_SELECTION -> {
+                        RestoreSelectionScreen(
+                            uiState = uiState,
+                            onNavigateBack = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.VAULT
+                            },
+                            onToggleArchive = viewModel::toggleRestoreSelection,
+                            onSelectAll = viewModel::selectAllRestoreInSession,
+                            onClearSelection = viewModel::clearRestoreSelection,
+                            onConfirmStartRestore = { passphraseOverride ->
+                                viewModel.startBatchRestore(passphraseOverride)
+                                subFlow = SubFlowRoute.RESTORE_STAGE
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.RESTORE_STAGE -> {
+                        RestoreProgressStageScreen(
+                            uiState = uiState,
+                            onCancelRestore = viewModel::cancelBatchRestore,
+                            onFinishGoHome = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.HOME
+                                viewModel.refreshApps()
+                                viewModel.refreshArchives()
+                            },
+                            onFinishBackToVault = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.VAULT
+                                viewModel.refreshArchives()
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.TRANSFER_HUB -> {
+                        TransferHubScreen(
+                            uiState = uiState,
+                            onNavigateBack = { subFlow = SubFlowRoute.NONE },
+                            onStartLanScan = viewModel::startLanPeerScan,
+                            onStopLanScan = viewModel::stopLanPeerScan,
+                            onStartLanReceiver = viewModel::startLanReceiver,
+                            onStopLanReceiver = viewModel::stopLanReceiver,
+                            onSendArchivesToLanPeer = viewModel::sendArchivesToLanPeer,
+                            onUpdateFtpConfig = viewModel::updateFtpConfig,
+                            onTestFtpConnection = viewModel::testFtpConnection,
+                            onUploadArchivesToFtp = viewModel::uploadArchivesToFtp,
+                            onDownloadFromFtp = viewModel::downloadFromFtp
+                        )
+                    }
+                }
+            }
+
+            // 全局统一 Snackbar 悬浮层。
+            AdaptiveSnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 72.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 双主题自适应 Snackbar 容器。
+ */
+@Composable
+private fun AdaptiveSnackbarHost(
+    hostState: SnackbarHostState,
+    modifier: Modifier = Modifier
+) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    SnackbarHost(hostState = hostState, modifier = modifier) { data ->
+        Snackbar(
+            snackbarData = data,
+            containerColor = if (isMd3) MaterialTheme.colorScheme.inverseSurface else CrateColors.InkOutline,
+            contentColor = if (isMd3) MaterialTheme.colorScheme.inverseOnSurface else CrateColors.CreamCard,
+            shape = RoundedCornerShape(14.dp)
+        )
+    }
+}
+
+/**
+ * 双主题自适应底部导航栏。
+ */
+@Composable
+private fun AdaptiveBottomNavBar(
+    currentTab: WorkshopTab,
+    onSelectTab: (WorkshopTab) -> Unit
+) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    if (isMd3) {
+        NavigationBar {
+            WorkshopTab.entries.forEach { tab ->
+                val selected = tab == currentTab
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { onSelectTab(tab) },
+                    icon = { Icon(imageVector = tab.icon, contentDescription = tab.label) },
+                    label = { Text(text = tab.label, style = MaterialTheme.typography.labelMedium) }
+                )
+            }
+        }
+        return
+    }
+
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(scheme.surfaceContainer)
+            .border(width = 2.dp, color = semantics.borderColor)
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            WorkshopTab.entries.forEach { tab ->
+                val selected = tab == currentTab
+                val pillShape = RoundedCornerShape(14.dp)
+                val fg = if (selected) semantics.onAccentContainer else scheme.onSurface
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(pillShape)
+                        .background(if (selected) semantics.accentContainer else scheme.background)
+                        .border(
+                            width = if (selected) 2.dp else 1.5.dp,
+                            color = if (selected) semantics.borderColor else scheme.outlineVariant,
+                            shape = pillShape
+                        )
+                        .clickable { onSelectTab(tab) }
+                        .padding(vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = tab.icon,
+                        contentDescription = tab.label,
+                        tint = fg,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = tab.label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = fg,
+                            fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
