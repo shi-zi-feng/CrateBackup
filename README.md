@@ -156,4 +156,3 @@ settings.gradle.kts / build.gradle.kts / gradle.properties
 ./build.ps1 -JdkPath 'C:/tools/jdk-21' -SdkPath 'C:/tools/android-sdk'
 ```
 
-注意：这台机器上的 Rust 工具链之前安装被打断，`cargo test` 目前跑不起来（toolchain 不完整），请在你的 Windows 开发机上按 WeChatBackup 那套装好 JDK 21 / SDK 36 / NDK / Rust 再构建。
