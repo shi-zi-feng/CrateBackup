@@ -12,9 +12,12 @@ import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BackupStage
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
+import io.cratebackup.app.shizuku.ShizukuShellHelper
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -132,6 +135,8 @@ class BackupPipelineRepository(
     private val rootShellHelper: RootShellHelper,
     private val catalogStore: ArchiveCatalogStore,
     private val safMirrorHelper: SafMirrorHelper? = null,
+    private val shizukuShellHelper: ShizukuShellHelper? = null,
+    private val extendedDataBackupService: ExtendedDataBackupService? = null,
     private val apkInstallerLauncher: ((File) -> Boolean)? = null,
     private val pacing: StagePacingConfig = StagePacingConfig()
 ) {
@@ -234,6 +239,22 @@ class BackupPipelineRepository(
                     sourcePaths.add(metaDir.absolutePath)
                     archiveEntries.add("meta")
                 }
+            } else if (settings.mode == BackupMode.SHIZUKU && shizukuShellHelper != null) {
+                // Shizuku 免 Root 增强模式：采集受限的 Android/data、Android/obb 与 Android/media 目录
+                val extStage = shizukuShellHelper.stageExternalAndroidDirs(app.packageName, stagingRoot)
+                if (extStage.hasData) {
+                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
+                    archiveEntries.add("external_data")
+                }
+                if (extStage.hasObb) {
+                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
+                    archiveEntries.add("external_obb")
+                }
+                if (extStage.hasMedia) {
+                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
+                    archiveEntries.add("external_media")
+                }
+                includesExternalData = extStage.hasAny
             } else {
                 val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
                 if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
@@ -439,8 +460,33 @@ class BackupPipelineRepository(
             var parentArchiveId: String? = null
             var savedIndexPath: String? = null
             var skippedFilesCount = 0
+            var isCdcSnapshot = false
 
-            if (settings.incrementalEnabled) {
+            if (settings.cdcDedupeEnabled && !encrypted) {
+                val vaultDir = File(outputDir, CDC_VAULT_DIR_NAME).apply { mkdirs() }
+                val cdcResult = nativeEngine.cdcCreateSnapshot(
+                    vaultDir = vaultDir.absolutePath,
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = prepared.sourcePaths,
+                    archiveEntries = prepared.archiveEntries,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
+                )
+                if (cdcResult.cancelled || cancelFlagFile.exists()) {
+                    return@withContext SingleBackupOutcome(cancelled = true)
+                }
+                if (!cdcResult.ok) {
+                    return@withContext SingleBackupOutcome(
+                        error = cdcResult.error ?: "创建块级去重快照失败"
+                    )
+                }
+                finalArchivePath = cdcResult.snapshotPath
+                finalSize = cdcResult.newChunkBytes.coerceAtLeast(File(cdcResult.snapshotPath).length())
+                blake3Hash = cdcResult.snapshotId
+                finalEncrypted = false
+                isCdcSnapshot = true
+            } else if (settings.incrementalEnabled) {
                 val existingRecords = catalogStore.loadRecords(pruneMissing = true)
                 val baseArchive = existingRecords.firstOrNull { rec ->
                     rec.userId == app.userId &&
@@ -574,7 +620,8 @@ class BackupPipelineRepository(
                 isIncremental = isIncrementalArchive,
                 parentArchiveId = parentArchiveId,
                 indexPath = savedIndexPath,
-                skippedFilesCount = skippedFilesCount
+                skippedFilesCount = skippedFilesCount,
+                isCdcSnapshot = isCdcSnapshot
             )
             catalogStore.upsertRecord(record)
 
@@ -586,6 +633,309 @@ class BackupPipelineRepository(
             SingleBackupOutcome(error = t.message ?: "备份过程中出现未知错误")
         } finally {
             staging?.cleanup()
+        }
+    }
+
+    /**
+     * 将单项扩展数据（联系人/短信/通话记录/Wi-Fi/桌面布局）作为一等归档项接入统一 Rust 打包流水线。
+     *
+     * 先由 [ExtendedDataBackupService.backupSingle] 导出至应用私有临时暂存目录，
+     * 再按当前设置使用相同的 Rust 引擎（块级去重仓 / 增量差异包 / 全量归档 + 可选加密 + SAF 镜像 + FTP 自动上传）
+     * 生成与普通应用同属一个 [sessionId] 批次的 [ArchiveRecord]（`isExtendedData = true`）。
+     *
+     * @param type 目标扩展数据类型。
+     * @param index 当前项在整批任务（应用 + 扩展数据）中的 1-based 序号。
+     * @param totalItems 整批待备份总项数。
+     * @param settings 当前全局备份配置。
+     * @param effectivePassphrase 本次生效的加密口令（严禁写日志）。
+     * @param cancelFlagFile 取消标志文件。
+     * @param completedKeys 已完成项键集合快照。
+     * @param failedKeys 已失败项键及原因映射快照。
+     * @param sessionId 本次批量备份共享的批次 ID。
+     * @param sessionLabel 本次批量备份的中文可读标题。
+     * @param onStateUpdate 状态更新回调。
+     * @return 单项打包结果封装 [SingleBackupOutcome]。
+     */
+    suspend fun backupExtendedDataItem(
+        type: ExtendedDataType,
+        index: Int,
+        totalItems: Int,
+        settings: BackupSettings,
+        effectivePassphrase: String?,
+        cancelFlagFile: File,
+        completedKeys: Set<String>,
+        failedKeys: Map<String, String>,
+        sessionId: String,
+        sessionLabel: String,
+        onStateUpdate: (ActiveBackupState) -> Unit
+    ): SingleBackupOutcome = withContext(Dispatchers.IO) {
+        val service = extendedDataBackupService
+            ?: return@withContext SingleBackupOutcome(error = "扩展数据备份服务未初始化")
+
+        val outputDir = File(settings.backupDirPath).apply { if (!exists()) mkdirs() }
+        workCacheDir.mkdirs()
+        val stagingRoot = File(
+            workCacheDir,
+            "stage_ext_${type.name.lowercase()}_${System.nanoTime()}"
+        ).apply { mkdirs() }
+
+        val syntheticPkg = "ext.${type.name.lowercase()}"
+        val syntheticApp = AppItem(
+            packageName = syntheticPkg,
+            appName = type.label,
+            versionName = "扩展数据",
+            versionCode = 1L,
+            apkPaths = emptyList(),
+            estimatedSizeBytes = 0L,
+            isSystemApp = false,
+            accentColors = AppIconPaletteExtractor.DEFAULT_ACRYLIC_PALETTE
+        )
+        val totalChunks = DEFAULT_TOTAL_CHUNKS
+
+        fun emit(
+            stage: BackupStage,
+            chunkIndex: Int,
+            bytesProcessed: Long,
+            totalBytes: Long,
+            speedBytesPerSec: Long,
+            statusMessage: String
+        ) {
+            onStateUpdate(
+                ActiveBackupState(
+                    isRunning = true,
+                    currentApp = syntheticApp,
+                    currentIndex = index,
+                    totalApps = totalItems,
+                    stage = stage,
+                    chunkIndex = chunkIndex.coerceIn(0, totalChunks),
+                    totalChunks = totalChunks,
+                    progressFraction = (chunkIndex.toFloat() / totalChunks.toFloat()).coerceIn(0f, 1f),
+                    bytesProcessed = bytesProcessed,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = speedBytesPerSec,
+                    statusMessage = statusMessage,
+                    completedPackages = completedKeys,
+                    failedPackages = failedKeys
+                )
+            )
+        }
+
+        try {
+            if (cancelFlagFile.exists()) {
+                return@withContext SingleBackupOutcome(cancelled = true)
+            }
+
+            emit(
+                stage = BackupStage.SCANNING,
+                chunkIndex = 1,
+                bytesProcessed = 0L,
+                totalBytes = 1L,
+                speedBytesPerSec = 0L,
+                statusMessage = "正在导出 ${type.label}..."
+            )
+
+            val exportRes = service.backupSingle(type, stagingRoot.absolutePath)
+            if (!exportRes.success) {
+                return@withContext SingleBackupOutcome(error = exportRes.message)
+            }
+
+            val extendedDir = File(stagingRoot, "extended")
+            if (!extendedDir.exists() || extendedDir.listFiles().isNullOrEmpty()) {
+                return@withContext SingleBackupOutcome(error = "${type.label}导出目录为空")
+            }
+
+            val createdAt = System.currentTimeMillis()
+            val encrypted = settings.encryptionEnabled && !effectivePassphrase.isNullOrEmpty()
+            val manifest = ArchiveManifest(
+                packageName = syntheticPkg,
+                appName = type.label,
+                versionName = "扩展数据",
+                versionCode = 1L,
+                backupMode = settings.mode,
+                compressionLevel = settings.compressionLevel,
+                encrypted = encrypted,
+                createdAtEpochMs = createdAt,
+                apkEntryNames = emptyList(),
+                includesPrivateData = true,
+                includesApk = false,
+                userId = 0,
+                userLabel = "扩展数据"
+            )
+
+            val fileName = buildArchiveFileName(0, syntheticPkg, "ext", createdAt)
+            val outputFile = File(outputDir, fileName)
+            val sourcePaths = listOf(extendedDir.absolutePath)
+            val archiveEntries = listOf("extended")
+            var lastTotalBytes = extendedDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }.coerceAtLeast(1L)
+
+            val callback = object : BackupProgressCallback {
+                override fun onProgress(
+                    chunkIndex: Int,
+                    totalChunks: Int,
+                    bytesProcessed: Long,
+                    totalBytes: Long,
+                    speedBytesPerSec: Long
+                ) {
+                    val safeTotal = totalChunks.coerceAtLeast(1)
+                    val clamped = chunkIndex.coerceIn(0, safeTotal)
+                    lastTotalBytes = totalBytes.coerceAtLeast(bytesProcessed).coerceAtLeast(1L)
+                    emit(
+                        stage = BackupStage.SLICING,
+                        chunkIndex = clamped,
+                        bytesProcessed = bytesProcessed,
+                        totalBytes = lastTotalBytes,
+                        speedBytesPerSec = speedBytesPerSec,
+                        statusMessage = "正在打包 ${type.label} ($clamped/$safeTotal)..."
+                    )
+                }
+            }
+
+            var finalArchivePath: String
+            var finalSize: Long
+            var blake3Hash: String
+            var finalEncrypted: Boolean
+            var isIncrementalArchive = false
+            var parentArchiveId: String? = null
+            var savedIndexPath: String? = null
+            var skippedFilesCount = 0
+            var isCdcSnapshot = false
+
+            if (settings.cdcDedupeEnabled && !encrypted) {
+                val vaultDir = File(outputDir, CDC_VAULT_DIR_NAME).apply { mkdirs() }
+                val cdcRes = nativeEngine.cdcCreateSnapshot(
+                    vaultDir = vaultDir.absolutePath,
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = sourcePaths,
+                    archiveEntries = archiveEntries,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
+                )
+                if (cdcRes.cancelled || cancelFlagFile.exists()) return@withContext SingleBackupOutcome(cancelled = true)
+                if (!cdcRes.ok) return@withContext SingleBackupOutcome(error = cdcRes.error ?: "创建去重快照失败")
+                finalArchivePath = cdcRes.snapshotPath
+                finalSize = cdcRes.newChunkBytes.coerceAtLeast(File(cdcRes.snapshotPath).length())
+                blake3Hash = cdcRes.snapshotId
+                finalEncrypted = false
+                isCdcSnapshot = true
+            } else if (settings.incrementalEnabled) {
+                val existing = catalogStore.loadRecords(pruneMissing = true)
+                val baseArchive = existing.firstOrNull { rec ->
+                    rec.isExtendedData &&
+                        rec.extendedDataType == type &&
+                        !rec.indexPath.isNullOrBlank() &&
+                        File(rec.indexPath).exists()
+                }
+                val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
+                val incRes = nativeEngine.createIncrementalBackup(
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = sourcePaths,
+                    archiveEntries = archiveEntries,
+                    baseIndexPath = baseArchive?.indexPath,
+                    outputPath = outputFile.absolutePath,
+                    indexOutputPath = indexOutputFile.absolutePath,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    passphrase = if (encrypted) effectivePassphrase else null,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
+                )
+                if (incRes.cancelled || cancelFlagFile.exists()) return@withContext SingleBackupOutcome(cancelled = true)
+                if (!incRes.ok) return@withContext SingleBackupOutcome(error = incRes.error ?: "增量打包失败")
+                finalArchivePath = incRes.archivePath.ifBlank { outputFile.absolutePath }
+                finalSize = if (incRes.archiveSize > 0L) incRes.archiveSize else outputFile.length()
+                blake3Hash = incRes.blake3
+                finalEncrypted = incRes.encrypted || encrypted
+                isIncrementalArchive = incRes.isIncremental
+                parentArchiveId = if (incRes.isIncremental) baseArchive?.id else null
+                savedIndexPath = indexOutputFile.absolutePath.takeIf { indexOutputFile.exists() }
+                skippedFilesCount = incRes.skippedFiles
+            } else {
+                val nativeRes = nativeEngine.createBackup(
+                    manifestJson = manifest.toJsonString(),
+                    sourcePaths = sourcePaths,
+                    archiveEntries = archiveEntries,
+                    outputPath = outputFile.absolutePath,
+                    compressionLevel = settings.compressionLevel.zstdLevel,
+                    passphrase = if (encrypted) effectivePassphrase else null,
+                    cancelFlagPath = cancelFlagFile.absolutePath,
+                    callback = callback
+                )
+                if (nativeRes.cancelled || cancelFlagFile.exists()) return@withContext SingleBackupOutcome(cancelled = true)
+                if (!nativeRes.ok) return@withContext SingleBackupOutcome(error = nativeRes.error ?: "打包归档失败")
+                finalArchivePath = nativeRes.archivePath.ifBlank { outputFile.absolutePath }
+                finalSize = if (nativeRes.archiveSize > 0L) nativeRes.archiveSize else outputFile.length()
+                blake3Hash = nativeRes.blake3
+                finalEncrypted = nativeRes.encrypted || encrypted
+            }
+
+            if (!settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists()) {
+                safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
+            }
+
+            val ftp = settings.ftpConfig
+            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists()) {
+                runCatching {
+                    nativeEngine.ftpUpload(
+                        host = ftp.host,
+                        port = ftp.port,
+                        username = ftp.username,
+                        password = ftp.password,
+                        remoteDir = ftp.remoteDir,
+                        localFilePath = outputFile.absolutePath,
+                        remoteFileName = outputFile.name,
+                        cancelFlagPath = cancelFlagFile.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) = Unit
+                        }
+                    )
+                }
+            }
+
+            val record = ArchiveRecord(
+                id = "ext_${type.name.lowercase()}_$createdAt",
+                packageName = syntheticPkg,
+                appName = type.label,
+                versionName = "扩展数据",
+                backupMode = settings.mode,
+                archivePath = finalArchivePath,
+                archiveSizeBytes = finalSize,
+                blake3Hash = blake3Hash,
+                encrypted = finalEncrypted,
+                createdAtEpochMs = createdAt,
+                compressionLevel = settings.compressionLevel,
+                verifiedState = if (blake3Hash.isNotBlank()) VerifyState.VALID else VerifyState.UNKNOWN,
+                userId = 0,
+                userLabel = "扩展数据",
+                isSystemApp = false,
+                includesPrivateData = true,
+                preservesLoginMeta = false,
+                sessionId = sessionId,
+                sessionLabel = sessionLabel,
+                includesApk = false,
+                isIncremental = isIncrementalArchive,
+                parentArchiveId = parentArchiveId,
+                indexPath = savedIndexPath,
+                skippedFilesCount = skippedFilesCount,
+                isCdcSnapshot = isCdcSnapshot,
+                isExtendedData = true,
+                extendedDataType = type
+            )
+            catalogStore.upsertRecord(record)
+
+            SingleBackupOutcome(
+                record = record,
+                sourceBytesProcessed = lastTotalBytes
+            )
+        } catch (t: Throwable) {
+            SingleBackupOutcome(error = t.message ?: "${type.label}打包失败")
+        } finally {
+            stagingRoot.deleteRecursively()
         }
     }
 
@@ -696,7 +1046,25 @@ class BackupPipelineRepository(
             }
 
             val unpackManifestJson: String?
-            if (archive.isIncremental) {
+            if (archive.isCdcSnapshot) {
+                val snapshotFile = File(archive.archivePath)
+                val vaultDir = snapshotFile.parentFile?.parentFile
+                    ?: File(snapshotFile.parentFile ?: workCacheDir, CDC_VAULT_DIR_NAME)
+                val cdcRestore = nativeEngine.cdcRestoreSnapshot(
+                    vaultDir = vaultDir.absolutePath,
+                    snapshotPath = archive.archivePath,
+                    targetDir = restoreDir.absolutePath,
+                    cancelFlagPath = cancelFlag.absolutePath,
+                    callback = callback
+                )
+                if (!cdcRestore.ok) {
+                    return@withContext RestoreOutcome(
+                        success = false,
+                        message = cdcRestore.error ?: "去重快照解包失败"
+                    )
+                }
+                unpackManifestJson = cdcRestore.manifestJson
+            } else if (archive.isIncremental) {
                 val allRecords = catalogStore.loadRecords(pruneMissing = true)
                 val chain = resolveIncrementalChain(archive, allRecords)
                 val chainPaths = chain.map { it.archivePath }
@@ -734,6 +1102,22 @@ class BackupPipelineRepository(
             val manifest = unpackManifestJson?.let { ArchiveManifest.fromJsonString(it) }
                 ?: File(restoreDir, "manifest.json").takeIf { it.exists() }
                     ?.let { ArchiveManifest.fromJsonString(it.readText(Charsets.UTF_8)) }
+
+            // 扩展数据归档：解包后直接交给 ExtendedDataBackupService 恢复对应系统/个人数据
+            if (archive.isExtendedData && archive.extendedDataType != null) {
+                val service = extendedDataBackupService
+                    ?: return@withContext RestoreOutcome(
+                        success = false,
+                        message = "扩展数据恢复服务未初始化"
+                    )
+                onProgress(0.75f, "正在恢复 ${archive.extendedDataType.label}...")
+                val extRes = service.restoreSingle(archive.extendedDataType, restoreDir.absolutePath)
+                onProgress(1f, extRes.message)
+                return@withContext RestoreOutcome(
+                    success = extRes.success,
+                    message = extRes.message
+                )
+            }
 
             val targetUserId = manifest?.userId ?: archive.userId
             val isSystemApp = manifest?.isSystemApp ?: archive.isSystemApp
@@ -791,6 +1175,24 @@ class BackupPipelineRepository(
                     success = true,
                     message = "${archive.appName} (${archive.userLabel}) 应用与数据已还原完成"
                 )
+            } else if (activeMode == BackupMode.SHIZUKU && shizukuShellHelper != null) {
+                if (includesApk && apkFiles.isNotEmpty()) {
+                    onProgress(0.70f, "正在静默安装 ${archive.appName}...")
+                    val installed = shizukuShellHelper.installApksSilently(apkFiles)
+                    if (!installed) {
+                        return@withContext RestoreOutcome(
+                            success = false,
+                            message = "Shizuku 静默安装失败，请检查 Shizuku 授权状态"
+                        )
+                    }
+                }
+                onProgress(0.88f, "正在恢复外部应用数据...")
+                shizukuShellHelper.restoreExternalAndroidDirs(archive.packageName, restoreDir)
+                onProgress(1f, "应用与外部数据已还原完成")
+                RestoreOutcome(
+                    success = true,
+                    message = "${archive.appName} 已通过 Shizuku 静默还原完成"
+                )
             } else {
                 val baseApk = apkFiles.firstOrNull()
                     ?: return@withContext RestoreOutcome(
@@ -829,13 +1231,16 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 删除本地归档文件并同步移除仓库索引记录。
+     * 删除本地归档文件并同步移除仓库索引记录；若归档已锁定防误删则拒绝删除。
      *
      * @param archive 待删除的归档记录。
      * @return 更新后的归档列表。
      */
     suspend fun deleteArchive(archive: ArchiveRecord): List<ArchiveRecord> =
         withContext(Dispatchers.IO) {
+            if (archive.isLocked) {
+                return@withContext catalogStore.loadRecords(pruneMissing = true)
+            }
             runCatching { File(archive.archivePath).delete() }
             catalogStore.removeRecord(archive.id)
         }
@@ -845,6 +1250,11 @@ class BackupPipelineRepository(
          * 默认逻辑分片数（对应 4×4×4 亚克力体素立方体）。
          */
         const val DEFAULT_TOTAL_CHUNKS = 64
+
+        /**
+         * 省空间块级去重仓（FastCDC）子目录名称。
+         */
+        const val CDC_VAULT_DIR_NAME = "cdc_vault"
 
         /**
          * 从目标增量归档向上回溯 `parentArchiveId`，构造从基线包到目标包的有序增量还原链 `[base, inc1, ..., target]`。

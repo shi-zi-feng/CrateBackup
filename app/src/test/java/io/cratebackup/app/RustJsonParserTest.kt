@@ -193,4 +193,64 @@ class RustJsonParserTest {
         assertEquals(475, bench.results.first().skippedFiles)
         assertTrue(bench.results.first().blake3Verified)
     }
+
+    /**
+     * 验证 FastCDC 去重快照、冗余块清理、归档内部目录浏览、单文件提取以及云端/NAS 连接与断点续传 JSON 解析。
+     */
+    @Test
+    fun parseCdcBrowserAndCloudResponses_parseAllFields() {
+        val cdcSnap = RustJsonResultParser.parseCdcSnapshot(
+            """
+            {
+              "ok": true,
+              "snapshotPath": "/data/cdc_vault/snapshots/s1.json",
+              "snapshotId": "snap_001",
+              "totalLogicalBytes": 10485760,
+              "newChunkBytes": 1048576,
+              "dedupSavedBytes": 9437184,
+              "reusedChunks": 9,
+              "newChunks": 1,
+              "elapsedMs": 120,
+              "avgSpeedBytesPerSec": 87381333
+            }
+            """.trimIndent()
+        )
+        assertTrue(cdcSnap.ok)
+        assertEquals("snap_001", cdcSnap.snapshotId)
+        assertEquals(9, cdcSnap.reusedChunks)
+        assertEquals(9_437_184L, cdcSnap.dedupSavedBytes)
+
+        val prune = RustJsonResultParser.parseCdcPrune(
+            """{"ok":true,"deletedChunks":4,"reclaimedBytes":2097152,"remainingChunks":12}"""
+        )
+        assertTrue(prune.ok)
+        assertEquals(4, prune.deletedChunks)
+        assertEquals(2_097_152L, prune.reclaimedBytes)
+
+        val list = RustJsonResultParser.parseArchiveListEntries(
+            """{"ok":true,"entries":[{"path":"manifest.json","size":512,"isDir":false},{"path":"data_ce/db.sqlite","size":8192,"isDir":false}]}"""
+        )
+        assertTrue(list.ok)
+        assertEquals(2, list.entries.size)
+        assertEquals("data_ce/db.sqlite", list.entries[1].path)
+
+        val extract = RustJsonResultParser.parseExtractFile(
+            """{"ok":true,"outputPath":"/sdcard/Download/db.sqlite","bytesExtracted":8192}"""
+        )
+        assertTrue(extract.ok)
+        assertEquals(8192L, extract.bytesExtracted)
+
+        val cloudTest = RustJsonResultParser.parseCloudTest(
+            """{"ok":true,"latencyMs":18,"serverBanner":"WebDAV OK"}"""
+        )
+        assertTrue(cloudTest.ok)
+        assertEquals(18L, cloudTest.latencyMs)
+
+        val cloudTransfer = RustJsonResultParser.parseCloudTransfer(
+            """{"ok":true,"bytesTransferred":5242880,"resumedFromOffset":1048576,"elapsedMs":50,"avgSpeedBytesPerSec":104857600,"blake3":"deadbeef"}"""
+        )
+        assertTrue(cloudTransfer.ok)
+        assertEquals(1_048_576L, cloudTransfer.resumedFromOffset)
+        assertEquals("deadbeef", cloudTransfer.blake3)
+    }
 }

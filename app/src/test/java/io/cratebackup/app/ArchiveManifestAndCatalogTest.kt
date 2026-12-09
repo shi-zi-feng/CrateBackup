@@ -5,7 +5,9 @@ import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.viewmodel.CrateBackupViewModel
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -151,11 +153,17 @@ class ArchiveManifestAndCatalogTest {
         assertEquals(false, loaded[1].isIncremental)
         assertNull(loaded[1].parentArchiveId)
 
-        // 更新校验状态并确认落盘文件包含 UTF-8 中文文本
+        // 更新校验状态、备注与锁定防误删状态，并确认落盘文件包含 UTF-8 中文文本
         store.updateVerifyState("u0_pkg.a_100", VerifyState.VALID)
+        store.updateNote("u0_pkg.a_100", "刷机前留档")
+        store.toggleLock("u0_pkg.a_100")
         val afterVerify = store.loadRecords(pruneMissing = true)
-        assertEquals(VerifyState.VALID, afterVerify.first { it.id == "u0_pkg.a_100" }.verifiedState)
+        val recA = afterVerify.first { it.id == "u0_pkg.a_100" }
+        assertEquals(VerifyState.VALID, recA.verifiedState)
+        assertEquals("刷机前留档", recA.note)
+        assertTrue(recA.isLocked)
         assertTrue(indexFile.readText(Charsets.UTF_8).contains("分身 #999"))
+        assertTrue(indexFile.readText(Charsets.UTF_8).contains("刷机前留档"))
 
         // 删除磁盘文件后，pruneMissing = true 应自动过滤该失效条目
         assertTrue(archiveFile2.delete())
@@ -166,5 +174,68 @@ class ArchiveManifestAndCatalogTest {
         // 删除索引条目
         val remaining = store.removeRecord("u0_pkg.a_100")
         assertTrue(remaining.isEmpty())
+    }
+
+    /**
+     * 验证扩展数据归档（`isExtendedData = true`、`extendedDataType = CONTACTS`）的持久化往返，
+     * 以及与应用归档共享同一 `sessionId` 聚合进同一 [io.cratebackup.app.domain.BackupSession] 的行为。
+     */
+    @Test
+    fun catalogStore_extendedDataRecord_persistsAndGroupsIntoSameSession() = runTest {
+        val indexFile = File(tempFolder.root, "catalog_ext.json")
+        val appFile = tempFolder.newFile("app_shared.cbak")
+        val extFile = tempFolder.newFile("ext_contacts.cbak")
+        val store = ArchiveCatalogStore(indexFile)
+
+        val sharedSessionId = "batch_unified_1000"
+        val sharedLabel = "2026-12-09 19:30 备份"
+        val appRec = ArchiveRecord(
+            id = "u0_pkg.demo_1000",
+            packageName = "pkg.demo",
+            appName = "演示应用",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = appFile.absolutePath,
+            archiveSizeBytes = 4096L,
+            blake3Hash = "h_app",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            sessionId = sharedSessionId,
+            sessionLabel = sharedLabel
+        )
+        val extRec = ArchiveRecord(
+            id = "ext_contacts_1001",
+            packageName = "ext.contacts",
+            appName = "联系人",
+            versionName = "扩展数据",
+            backupMode = BackupMode.ROOT,
+            archivePath = extFile.absolutePath,
+            archiveSizeBytes = 1024L,
+            blake3Hash = "h_ext",
+            encrypted = false,
+            createdAtEpochMs = 1001L,
+            compressionLevel = CompressionLevel.BALANCED,
+            sessionId = sharedSessionId,
+            sessionLabel = sharedLabel,
+            includesApk = false,
+            isExtendedData = true,
+            extendedDataType = ExtendedDataType.CONTACTS
+        )
+
+        store.upsertRecord(appRec)
+        store.upsertRecord(extRec)
+
+        val loaded = store.loadRecords(pruneMissing = true)
+        assertEquals(2, loaded.size)
+        val loadedExt = loaded.first { it.id == "ext_contacts_1001" }
+        assertTrue(loadedExt.isExtendedData)
+        assertEquals(ExtendedDataType.CONTACTS, loadedExt.extendedDataType)
+
+        val sessions = CrateBackupViewModel.groupArchivesIntoSessions(loaded)
+        assertEquals(1, sessions.size)
+        assertEquals(sharedSessionId, sessions.first().sessionId)
+        assertEquals(2, sessions.first().archives.size)
+        assertEquals(5120L, sessions.first().totalSizeBytes)
     }
 }

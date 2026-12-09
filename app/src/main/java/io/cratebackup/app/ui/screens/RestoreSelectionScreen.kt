@@ -22,16 +22,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SelectAll
-import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -49,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
@@ -73,6 +81,9 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
  * @param uiState 全局 UI 状态快照。
  * @param onNavigateBack 返回纸箱仓库批次列表回调。
  * @param onToggleArchive 切换单个归档勾选状态回调。
+ * @param onBrowseArchive 打开归档内部文件浏览器回调。
+ * @param onUpdateArchiveNote 更新单个归档自定义备注回调。
+ * @param onToggleArchiveLock 切换单个归档锁定防误删状态回调。
  * @param onSelectAll 全选当前批次所有归档回调。
  * @param onClearSelection 清空当前批次勾选回调。
  * @param onConfirmStartRestore 确认启动批量恢复并跳转反向拆箱动画舞台回调。
@@ -82,6 +93,9 @@ fun RestoreSelectionScreen(
     uiState: CrateBackupUiState,
     onNavigateBack: () -> Unit,
     onToggleArchive: (String) -> Unit,
+    onBrowseArchive: (ArchiveRecord, String?) -> Unit,
+    onUpdateArchiveNote: (archiveId: String, note: String) -> Unit,
+    onToggleArchiveLock: (archiveId: String) -> Unit,
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onConfirmStartRestore: (passphraseOverride: String?) -> Unit
@@ -99,6 +113,46 @@ fun RestoreSelectionScreen(
 
     var showRootRestoreHint by remember { mutableStateOf(false) }
     var showPassphrasePrompt by remember { mutableStateOf(false) }
+    var editingNoteTarget by remember { mutableStateOf<ArchiveRecord?>(null) }
+    var noteDraft by remember { mutableStateOf("") }
+
+    // 自定义快照备注编辑弹窗。
+    val noteTarget = editingNoteTarget
+    if (noteTarget != null) {
+        AlertDialog(
+            onDismissRequest = { editingNoteTarget = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(22.dp),
+            title = { Text("编辑快照备注", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                OutlinedTextField(
+                    value = noteDraft,
+                    onValueChange = { noteDraft = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("例如：刷机前留档、重要版本") },
+                    shape = RoundedCornerShape(14.dp)
+                )
+            },
+            confirmButton = {
+                CartoonButton(
+                    text = "保存备注",
+                    containerColor = CrateColors.TapeAmber,
+                    onClick = {
+                        onUpdateArchiveNote(noteTarget.id, noteDraft.trim())
+                        editingNoteTarget = null
+                    }
+                )
+            },
+            dismissButton = {
+                CartoonButton(
+                    text = "取消",
+                    containerColor = CrateColors.KraftPaperSurface,
+                    onClick = { editingNoteTarget = null }
+                )
+            }
+        )
+    }
 
     val proceedWithPassphraseCheck = {
         val needsPassphrase = selectedArchives.any { it.encrypted } &&
@@ -248,19 +302,79 @@ fun RestoreSelectionScreen(
                     )
                 }
             } else {
+                val appArchives = remember(sessionArchives) { sessionArchives.filter { !it.isExtendedData } }
+                val extendedArchives = remember(sessionArchives) { sessionArchives.filter { it.isExtendedData } }
+                val showHeaders = appArchives.isNotEmpty() && extendedArchives.isNotEmpty()
+
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
+                    if (showHeaders) {
+                        item(key = "hdr_apps") {
+                            Text(
+                                text = "应用 (${appArchives.size})",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.ExtraBold
+                                ),
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                    }
                     items(
-                        items = sessionArchives,
+                        items = appArchives,
                         key = { it.id }
                     ) { archive ->
                         RestoreArchiveRowCard(
                             archive = archive,
                             selected = archive.id in uiState.selectedRestoreIds,
-                            onToggle = { onToggleArchive(archive.id) }
+                            onToggle = { onToggleArchive(archive.id) },
+                            onBrowse = {
+                                onBrowseArchive(
+                                    archive,
+                                    uiState.settings.defaultPassphrase.ifBlank { null }
+                                )
+                            },
+                            onEditNote = {
+                                editingNoteTarget = archive
+                                noteDraft = archive.note
+                            },
+                            onToggleLock = { onToggleArchiveLock(archive.id) }
+                        )
+                    }
+                    if (showHeaders) {
+                        item(key = "hdr_ext") {
+                            Text(
+                                text = "扩展数据 (${extendedArchives.size})",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.ExtraBold
+                                ),
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                    }
+                    items(
+                        items = extendedArchives,
+                        key = { it.id }
+                    ) { archive ->
+                        RestoreArchiveRowCard(
+                            archive = archive,
+                            selected = archive.id in uiState.selectedRestoreIds,
+                            onToggle = { onToggleArchive(archive.id) },
+                            onBrowse = {
+                                onBrowseArchive(
+                                    archive,
+                                    uiState.settings.defaultPassphrase.ifBlank { null }
+                                )
+                            },
+                            onEditNote = {
+                                editingNoteTarget = archive
+                                noteDraft = archive.note
+                            },
+                            onToggleLock = { onToggleArchiveLock(archive.id) }
                         )
                     }
                 }
@@ -334,7 +448,10 @@ fun RestoreSelectionScreen(
 private fun RestoreArchiveRowCard(
     archive: ArchiveRecord,
     selected: Boolean,
-    onToggle: () -> Unit
+    onToggle: () -> Unit,
+    onBrowse: () -> Unit,
+    onEditNote: () -> Unit,
+    onToggleLock: () -> Unit
 ) {
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
@@ -348,128 +465,210 @@ private fun RestoreArchiveRowCard(
         contentPadding = PaddingValues(11.dp),
         onClick = onToggle
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            AppIconImage(
-                packageName = archive.packageName,
-                contentDescription = archive.appName,
-                size = 46.dp
-            )
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = archive.appName,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "v${archive.versionName} · ${archive.packageName}",
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                if (archive.isExtendedData) {
+                    val extIcon = when (archive.extendedDataType) {
+                        ExtendedDataType.CONTACTS -> Icons.Rounded.Contacts
+                        ExtendedDataType.SMS -> Icons.Rounded.Sms
+                        ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
+                        ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
+                        ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
+                        null -> Icons.Rounded.FolderOpen
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(46.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.tertiaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = extIcon,
+                            contentDescription = archive.appName,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                } else {
+                    AppIconImage(
+                        packageName = archive.packageName,
+                        contentDescription = archive.appName,
+                        size = 46.dp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    if (archive.userId != 0) {
-                        RestoreMicroTag(
-                            text = archive.userLabel,
-                            bg = CrateColors.AcrylicViolet.copy(alpha = 0.28f),
-                            fg = CrateColors.InkOutline
+                    Text(
+                        text = archive.appName,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "v${archive.versionName} · ${archive.packageName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (archive.note.isNotBlank()) {
+                        Text(
+                            text = "备注：${archive.note}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (archive.isSystemApp) {
-                        RestoreMicroTag(
-                            text = "系统",
-                            bg = CrateColors.KraftPaperDeep,
-                            fg = CrateColors.InkSecondary
-                        )
-                    }
-                    if (archive.includesPrivateData && archive.preservesLoginMeta) {
-                        RestoreMicroTag(
-                            text = "含完整数据·保登录态",
-                            bg = CrateColors.StampGreenLight,
-                            fg = CrateColors.StampGreen
-                        )
-                    }
-                    if (archive.isIncremental) {
-                        RestoreMicroTag(
-                            text = if (archive.skippedFilesCount > 0) {
-                                "增量 · 跳过 ${archive.skippedFilesCount} 项"
-                            } else {
-                                "增量"
-                            },
-                            bg = CrateColors.TapeAmber.copy(alpha = 0.45f),
-                            fg = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    if (archive.encrypted) {
-                        RestoreMicroTag(
-                            text = "已加密",
-                            bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
-                            fg = CrateColors.InkOutline
-                        )
-                    }
-                    when (archive.verifiedState) {
-                        VerifyState.VALID -> RestoreMicroTag(
-                            text = "文件完好",
-                            bg = CrateColors.StampGreenLight,
-                            fg = CrateColors.StampGreen
-                        )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (archive.isExtendedData) {
+                            RestoreMicroTag(
+                                text = "扩展数据",
+                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.35f),
+                                fg = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (archive.isLocked) {
+                            RestoreMicroTag(
+                                text = "已锁定",
+                                bg = CrateColors.TapeAmber,
+                                fg = CrateColors.InkOutline
+                            )
+                        }
+                        if (archive.isCdcSnapshot) {
+                            RestoreMicroTag(
+                                text = "省空间去重",
+                                bg = CrateColors.StampGreenLight,
+                                fg = CrateColors.StampGreen
+                            )
+                        }
+                        if (archive.userId != 0) {
+                            RestoreMicroTag(
+                                text = archive.userLabel,
+                                bg = CrateColors.AcrylicViolet.copy(alpha = 0.28f),
+                                fg = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (archive.isSystemApp) {
+                            RestoreMicroTag(
+                                text = "系统",
+                                bg = CrateColors.KraftPaperDeep,
+                                fg = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (archive.includesPrivateData && archive.preservesLoginMeta) {
+                            RestoreMicroTag(
+                                text = "含完整数据·保登录态",
+                                bg = CrateColors.StampGreenLight,
+                                fg = CrateColors.StampGreen
+                            )
+                        }
+                        if (archive.isIncremental) {
+                            RestoreMicroTag(
+                                text = if (archive.skippedFilesCount > 0) {
+                                    "增量 · 跳过 ${archive.skippedFilesCount} 项"
+                                } else {
+                                    "增量"
+                                },
+                                bg = CrateColors.TapeAmber.copy(alpha = 0.45f),
+                                fg = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (archive.encrypted) {
+                            RestoreMicroTag(
+                                text = "密码保护",
+                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
+                                fg = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        when (archive.verifiedState) {
+                            VerifyState.VALID -> RestoreMicroTag(
+                                text = "文件完好",
+                                bg = CrateColors.StampGreenLight,
+                                fg = CrateColors.StampGreen
+                            )
 
-                        VerifyState.CORRUPTED -> RestoreMicroTag(
-                            text = "校验异常",
-                            bg = CrateColors.DangerRedLight,
-                            fg = CrateColors.DangerRed
-                        )
+                            VerifyState.CORRUPTED -> RestoreMicroTag(
+                                text = "校验异常",
+                                bg = CrateColors.DangerRedLight,
+                                fg = CrateColors.DangerRed
+                            )
 
-                        VerifyState.VERIFYING -> RestoreMicroTag(
-                            text = "校验中",
-                            bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
-                            fg = CrateColors.InkOutline
-                        )
+                            VerifyState.VERIFYING -> RestoreMicroTag(
+                                text = "校验中",
+                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
+                                fg = MaterialTheme.colorScheme.onSurface
+                            )
 
-                        VerifyState.UNKNOWN -> Unit
+                            VerifyState.UNKNOWN -> Unit
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = formatBytes(archive.archiveSizeBytes),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    )
+                    val boxShape = RoundedCornerShape(8.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(boxShape)
+                            .background(if (selected) CrateColors.AcrylicMint else MaterialTheme.colorScheme.background)
+                            .border(2.dp, MaterialTheme.colorScheme.outline, boxShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "已勾选恢复",
+                                tint = CrateColors.InkOutline,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
                 }
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+
+            // 快照快捷工具栏：浏览内容 / 备注 / 锁定防误删。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = formatBytes(archive.archiveSizeBytes),
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = CrateColors.InkOutline,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                CartoonChip(
+                    text = "浏览内容",
+                    icon = Icons.Rounded.FolderOpen,
+                    containerColor = CrateColors.KraftPaperSurface,
+                    onClick = onBrowse
                 )
-                val boxShape = RoundedCornerShape(8.dp)
-                Box(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(boxShape)
-                        .background(if (selected) CrateColors.AcrylicMint else CrateColors.KraftPaperLight)
-                        .border(2.dp, CrateColors.InkOutline, boxShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (selected) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = "已勾选恢复",
-                            tint = CrateColors.InkOutline,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
+                CartoonChip(
+                    text = if (archive.note.isBlank()) "备注" else "改备注",
+                    icon = Icons.Rounded.EditNote,
+                    containerColor = CrateColors.KraftPaperSurface,
+                    onClick = onEditNote
+                )
+                CartoonChip(
+                    text = if (archive.isLocked) "已锁定" else "锁定",
+                    icon = if (archive.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                    containerColor = if (archive.isLocked) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                    onClick = onToggleLock
+                )
             }
         }
     }

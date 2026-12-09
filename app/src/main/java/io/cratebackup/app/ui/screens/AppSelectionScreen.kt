@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Inventory2
@@ -131,7 +132,7 @@ private fun compactCategoryLabel(category: AppCategory, count: Int): String {
  * @param onSelectAllVisible 全选当前分类及搜索条件下可见应用回调。
  * @param onClearSelection 清空已选应用回调。
  * @param onRefreshApps 重新扫描应用列表回调。
- * @param onConfirmStartBackup 确认启动打包并跳转 2.5D 打包舞台回调。
+ * @param onNextStepToExtended 进入备份第 2 步「选择扩展数据（可选）」回调。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -150,7 +151,7 @@ fun AppSelectionScreen(
     onSelectAllVisible: () -> Unit,
     onClearSelection: () -> Unit,
     onRefreshApps: () -> Unit,
-    onConfirmStartBackup: (passphraseOverride: String?) -> Unit
+    onNextStepToExtended: () -> Unit
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
@@ -159,7 +160,6 @@ fun AppSelectionScreen(
 
     var searchExpanded by remember { mutableStateOf(uiState.searchQuery.isNotEmpty()) }
     var showFilterSheet by remember { mutableStateOf(false) }
-    var showPassphrasePrompt by remember { mutableStateOf(false) }
 
     val latestState by rememberUpdatedState(uiState)
 
@@ -348,19 +348,6 @@ fun AppSelectionScreen(
                 Spacer(modifier = Modifier.height(6.dp))
             }
         }
-    }
-
-    if (showPassphrasePrompt) {
-        PassphraseDialog(
-            title = "输入本次备份密码",
-            subtitle = "已开启密码保护且未保存默认密码，请输入本次归档密码。",
-            confirmLabel = "开始打包",
-            onDismiss = { showPassphrasePrompt = false },
-            onConfirm = { passphrase ->
-                showPassphrasePrompt = false
-                onConfirmStartBackup(passphrase)
-            }
-        )
     }
 
     Column(
@@ -645,20 +632,11 @@ fun AppSelectionScreen(
 
                 val selectedCount = uiState.selectedPackages.size
                 CartoonButton(
-                    text = if (selectedCount > 0) "开始打包 ($selectedCount)" else "请先勾选至少一个应用",
-                    leadingIcon = Icons.Rounded.Inventory2,
-                    enabled = selectedCount > 0,
+                    text = if (selectedCount > 0) "下一步 · 扩展数据（已选 $selectedCount 个应用）" else "下一步 · 扩展数据",
+                    leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                     containerColor = CrateColors.TapeAmber,
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val needsPassphrase = uiState.settings.encryptionEnabled &&
-                            uiState.settings.defaultPassphrase.isBlank()
-                        if (needsPassphrase) {
-                            showPassphrasePrompt = true
-                        } else {
-                            onConfirmStartBackup(null)
-                        }
-                    }
+                    onClick = onNextStepToExtended
                 )
             }
         }

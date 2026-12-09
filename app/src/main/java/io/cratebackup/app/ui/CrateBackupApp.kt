@@ -55,8 +55,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.ui.screens.AppSelectionScreen
+import io.cratebackup.app.ui.screens.ArchiveBrowserScreen
 import io.cratebackup.app.ui.screens.ArchiveVaultScreen
 import io.cratebackup.app.ui.screens.BackupProgressStageScreen
+import io.cratebackup.app.ui.screens.ExtendedBackupScreen
 import io.cratebackup.app.ui.screens.HomeDashboardScreen
 import io.cratebackup.app.ui.screens.OobeScreen
 import io.cratebackup.app.ui.screens.RestoreProgressStageScreen
@@ -98,11 +100,14 @@ private enum class SubFlowRoute(val depth: Int) {
     /** 顶层主框架（首页 / 恢复仓库 / 设置）。 */
     NONE(0),
 
-    /** 竖版应用多选页面（由首页「开始备份」进入）。 */
+    /** 竖版应用多选页面（由首页「开始备份」进入，第 1 步）。 */
     APP_SELECTION(1),
 
+    /** 扩展数据选择页面（备份流程第 2 步，可选）。 */
+    BACKUP_EXTENDED_SELECTION(2),
+
     /** 专属 2.5D 打包动画舞台页面（由「开始打包」进入）。 */
-    BACKUP_STAGE(2),
+    BACKUP_STAGE(3),
 
     /** 竖版批次恢复选择页面（由纸箱仓库点击某个备份批次进入，默认全选）。 */
     RESTORE_SELECTION(1),
@@ -110,8 +115,11 @@ private enum class SubFlowRoute(val depth: Int) {
     /** 反向「拆箱与重建」批量恢复 2.5D 动画舞台页面（由「开始恢复」进入）。 */
     RESTORE_STAGE(2),
 
-    /** 局域网与 FTP 传输中心页面。 */
-    TRANSFER_HUB(1)
+    /** 局域网与云端传输中心页面。 */
+    TRANSFER_HUB(1),
+
+    /** 归档内部文件浏览器与单文件提取页面。 */
+    ARCHIVE_BROWSER(2)
 }
 
 /**
@@ -148,8 +156,17 @@ fun CrateBackupApp(
                     uiState = uiState,
                     onUpdateThemeStyle = viewModel::updateThemeStyle,
                     onCheckRoot = viewModel::checkRootStatus,
-                    onCompleteOobe = { mode, customDirPath, treeUri, themeStyle ->
-                        viewModel.completeOobe(mode, customDirPath, treeUri, themeStyle)
+                    onCheckShizuku = viewModel::checkShizukuStatus,
+                    onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                    onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule ->
+                        viewModel.completeOobe(
+                            mode = mode,
+                            customDirPath = customDirPath,
+                            treeUri = treeUri,
+                            themeStyle = themeStyle,
+                            keepAliveEnabled = keepAlive,
+                            enableAutoSchedule = autoSchedule
+                        )
                     }
                 )
                 AdaptiveSnackbarHost(
@@ -164,7 +181,11 @@ fun CrateBackupApp(
         }
 
         BackHandler(enabled = subFlow != SubFlowRoute.NONE) {
-            subFlow = SubFlowRoute.NONE
+            subFlow = when (subFlow) {
+                SubFlowRoute.ARCHIVE_BROWSER -> SubFlowRoute.RESTORE_SELECTION
+                SubFlowRoute.BACKUP_EXTENDED_SELECTION -> SubFlowRoute.APP_SELECTION
+                else -> SubFlowRoute.NONE
+            }
         }
 
         Box(
@@ -261,10 +282,16 @@ fun CrateBackupApp(
                                                 uiState = uiState,
                                                 onUpdateThemeStyle = viewModel::updateThemeStyle,
                                                 onCheckRoot = viewModel::checkRootStatus,
+                                                onCheckShizuku = viewModel::checkShizukuStatus,
+                                                onRequestShizukuPermission = viewModel::requestShizukuPermission,
                                                 onUpdateBackupMode = viewModel::updateBackupMode,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
                                                 onUpdateEncryption = viewModel::updateEncryption,
                                                 onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
+                                                onUpdateCdcDedupeEnabled = viewModel::updateCdcDedupeEnabled,
+                                                onPruneCdcVault = viewModel::pruneCdcVault,
+                                                onUpdateScheduleConfig = viewModel::updateScheduleConfig,
+                                                onUpdateKeepAliveEnabled = viewModel::updateKeepAliveConfig,
                                                 onUpdateIncludeSystemApps = viewModel::updateIncludeSystemApps,
                                                 onUpdateBackupDirectory = viewModel::updateBackupDirectory,
                                                 onOpenTransferHub = {
@@ -294,6 +321,17 @@ fun CrateBackupApp(
                             onSelectAllVisible = viewModel::selectAllVisible,
                             onClearSelection = viewModel::clearSelection,
                             onRefreshApps = viewModel::refreshApps,
+                            onNextStepToExtended = {
+                                subFlow = SubFlowRoute.BACKUP_EXTENDED_SELECTION
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.BACKUP_EXTENDED_SELECTION -> {
+                        ExtendedBackupScreen(
+                            uiState = uiState,
+                            onNavigateBack = { subFlow = SubFlowRoute.APP_SELECTION },
+                            onToggleExtendedType = viewModel::toggleExtendedBackupType,
                             onConfirmStartBackup = { passphraseOverride ->
                                 viewModel.startBackup(passphraseOverride)
                                 subFlow = SubFlowRoute.BACKUP_STAGE
@@ -326,6 +364,12 @@ fun CrateBackupApp(
                                 currentTab = WorkshopTab.VAULT
                             },
                             onToggleArchive = viewModel::toggleRestoreSelection,
+                            onBrowseArchive = { archive, passphrase ->
+                                viewModel.openArchiveBrowser(archive, passphrase)
+                                subFlow = SubFlowRoute.ARCHIVE_BROWSER
+                            },
+                            onUpdateArchiveNote = viewModel::updateArchiveNote,
+                            onToggleArchiveLock = viewModel::toggleArchiveLock,
                             onSelectAll = viewModel::selectAllRestoreInSession,
                             onClearSelection = viewModel::clearRestoreSelection,
                             onConfirmStartRestore = { passphraseOverride ->
@@ -362,10 +406,24 @@ fun CrateBackupApp(
                             onStartLanReceiver = viewModel::startLanReceiver,
                             onStopLanReceiver = viewModel::stopLanReceiver,
                             onSendArchivesToLanPeer = viewModel::sendArchivesToLanPeer,
+                            onGenerateLanQr = viewModel::generateLanPairingQr,
+                            onHandleScannedQr = viewModel::handleScannedQrText,
                             onUpdateFtpConfig = viewModel::updateFtpConfig,
                             onTestFtpConnection = viewModel::testFtpConnection,
                             onUploadArchivesToFtp = viewModel::uploadArchivesToFtp,
-                            onDownloadFromFtp = viewModel::downloadFromFtp
+                            onDownloadFromFtp = viewModel::downloadFromFtp,
+                            onUpdateCloudConfig = viewModel::updateCloudConfig,
+                            onTestCloudConnection = viewModel::testCloudConnection,
+                            onUploadArchivesToCloud = viewModel::uploadArchivesToCloud,
+                            onDownloadFromCloud = viewModel::downloadFromCloud
+                        )
+                    }
+
+                    SubFlowRoute.ARCHIVE_BROWSER -> {
+                        ArchiveBrowserScreen(
+                            uiState = uiState,
+                            onNavigateBack = { subFlow = SubFlowRoute.RESTORE_SELECTION },
+                            onExtractFile = viewModel::extractArchiveFile
                         )
                     }
                 }

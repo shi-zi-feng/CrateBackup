@@ -5,11 +5,15 @@ import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppCategory
 import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.AppSortField
+import io.cratebackup.app.domain.ArchiveBrowserUiState
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BenchmarkUiState
+import io.cratebackup.app.domain.CloudUiState
+import io.cratebackup.app.domain.ExtendedBackupUiState
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.FtpUiState
 import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.RestoreUiState
@@ -20,11 +24,15 @@ import io.cratebackup.app.domain.SortDirection
  *
  * 由 [CrateBackupViewModel] 统一维护并通过 `StateFlow` 暴露给所有 Compose 页面消费。
  *
- * @property settings 当前持久化的全局备份设置（含 OOBE 完成状态、模式、压缩等级、主题风格与加密配置）。
+ * @property settings 当前持久化的全局备份设置。
  * @property rootAvailable 当前设备是否检测到可用 Root（`su`）权限。
+ * @property shizukuAvailable 当前设备是否检测到运行中的 Shizuku 服务。
+ * @property shizukuGranted 当前应用是否已获得 Shizuku 授权。
+ * @property batteryOptimizationIgnored 当前应用是否已加入系统电池优化白名单。
  * @property apps 设备上扫描到的可备份应用列表（含主空间用户应用、多用户分身应用及系统应用）。
  * @property isLoadingApps 是否正在扫描已安装应用列表。
- * @property selectedPackages 用户当前在工坊中勾选待备份的应用唯一键（`app.appKey`，即 `"$userId:$packageName"`）集合。
+ * @property selectedPackages 用户当前在工坊中勾选待备份的应用唯一键（`app.appKey`）集合。
+ * @property selectedExtendedTypes 用户在主备份流程第二步勾选待一并打包的扩展数据类型集合（联系人/短信/通话记录/Wi-Fi/桌面布局）。
  * @property appBackupScopes 按应用 `appKey` 记录的细粒度备份内容配置（本体 / 数据开关覆盖映射）。
  * @property searchQuery 应用搜索框当前的过滤关键词。
  * @property selectedCategory 当前工坊顶部选中的应用分类过滤器。
@@ -33,22 +41,29 @@ import io.cratebackup.app.domain.SortDirection
  * @property availableUsers 当前设备检测到的 Android 用户空间列表（`userId` 到中文空间标签的映射）。
  * @property activeBackup 正在执行的批量打包流水线状态与 2.5D 动画驱动数据。
  * @property archives 纸箱仓库中的所有归档记录（按创建时间倒序）。
- * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序，兼容无 `sessionId` 的旧归档）。
+ * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序）。
  * @property activeRestoreSessionId 当前已点开准备批量还原的批次会话 ID。
  * @property selectedRestoreIds 当前还原批次内已勾选待还原的归档 ID 集合（打开批次时默认全选）。
  * @property restoreState 纸箱仓库单条或批量还原任务的实时进度状态。
- * @property lanState 局域网自动发现与 P2P 互传状态。
+ * @property lanState 局域网自动发现与一键换机互传状态。
  * @property ftpState 远程 FTP 连接测试与上传/下载状态。
- * @property benchmarkState 性能实验室（Benchmark Lab）压测状态与结果。
- * @property rustEngineVersion Rust 原生引擎版本号与算法描述。
+ * @property cloudState 云端 / NAS（WebDAV / SFTP / SMB）远程备份与断点续传状态。
+ * @property archiveBrowserState 归档内部文件浏览器与单文件提取状态。
+ * @property extendedBackupState 扩展个人与系统数据（联系人/短信/通话记录/Wi-Fi/桌面布局）备份状态。
+ * @property benchmarkState 性能压测状态与结果（仅供内部诊断）。
+ * @property rustEngineVersion 引擎版本号描述。
  * @property toastMessage 一次性提示消息（展示后由 UI 调用 `clearToast()` 消费）。
  */
 data class CrateBackupUiState(
     val settings: BackupSettings = BackupSettings(),
     val rootAvailable: Boolean = false,
+    val shizukuAvailable: Boolean = false,
+    val shizukuGranted: Boolean = false,
+    val batteryOptimizationIgnored: Boolean = false,
     val apps: List<AppItem> = emptyList(),
     val isLoadingApps: Boolean = false,
     val selectedPackages: Set<String> = emptySet(),
+    val selectedExtendedTypes: Set<ExtendedDataType> = emptySet(),
     val appBackupScopes: Map<String, AppBackupScope> = emptyMap(),
     val searchQuery: String = "",
     val selectedCategory: AppCategory = AppCategory.ALL,
@@ -63,13 +78,16 @@ data class CrateBackupUiState(
     val restoreState: RestoreUiState = RestoreUiState(),
     val lanState: LanTransferState = LanTransferState(),
     val ftpState: FtpUiState = FtpUiState(),
+    val cloudState: CloudUiState = CloudUiState(),
+    val archiveBrowserState: ArchiveBrowserUiState = ArchiveBrowserUiState(),
+    val extendedBackupState: ExtendedBackupUiState = ExtendedBackupUiState(),
     val benchmarkState: BenchmarkUiState = BenchmarkUiState(),
     val rustEngineVersion: String = "",
     val toastMessage: String? = null
 ) {
 
     /**
-     * 获取指定应用实例当前生效的备份内容范围（若未单独设置，则默认开启本体，并在 Root 模式下默认开启数据）。
+     * 获取指定应用实例当前生效的备份内容范围（若未单独设置，则默认开启本体，并在 Root/Shizuku 模式下默认开启数据）。
      *
      * @param appKey 应用多用户唯一键（`"$userId:$packageName"`）。
      * @return 该应用的 [AppBackupScope]。
@@ -77,7 +95,7 @@ data class CrateBackupUiState(
     fun scopeFor(appKey: String): AppBackupScope {
         return appBackupScopes[appKey] ?: AppBackupScope(
             includeApk = true,
-            includeData = settings.mode == BackupMode.ROOT
+            includeData = settings.mode == BackupMode.ROOT || settings.mode == BackupMode.SHIZUKU
         )
     }
 }

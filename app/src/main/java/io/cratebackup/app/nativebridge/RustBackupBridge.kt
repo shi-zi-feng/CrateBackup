@@ -316,4 +316,178 @@ object RustBackupBridge {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): String
+
+    /**
+     * 调用 Rust FastCDC 块级去重仓创建应用快照，跨版本与跨应用自动复用相同数据块。
+     *
+     * @param vaultDir 去重仓根目录（包含 `chunks/` 与 `snapshots/`）。
+     * @param manifestJson UTF-8 清单 JSON。
+     * @param sourcePaths 源文件路径数组。
+     * @param archiveEntries 归档相对路径数组。
+     * @param compressionLevel Zstandard 压缩等级。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 进度回调。
+     * @return Rust 返回的 UTF-8 JSON 快照结果串。
+     */
+    @JvmStatic
+    external fun nativeCdcCreateSnapshot(
+        vaultDir: String,
+        manifestJson: String,
+        sourcePaths: Array<String>,
+        archiveEntries: Array<String>,
+        compressionLevel: Int,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 从 Rust FastCDC 去重仓按快照清单重组并还原应用文件至目标目录。
+     *
+     * @param vaultDir 去重仓根目录。
+     * @param snapshotPath 快照 JSON 文件路径。
+     * @param targetDir 还原输出目标目录。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 进度回调。
+     * @return Rust 返回的 UTF-8 JSON 还原结果串。
+     */
+    @JvmStatic
+    external fun nativeCdcRestoreSnapshot(
+        vaultDir: String,
+        snapshotPath: String,
+        targetDir: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 清理 Rust FastCDC 去重仓中不再被任何保留快照引用的孤立数据块以回收存储空间。
+     *
+     * @param vaultDir 去重仓根目录。
+     * @param keepSnapshotPaths 需要保留的快照 JSON 路径数组。
+     * @return Rust 返回的 UTF-8 JSON 回收统计串。
+     */
+    @JvmStatic
+    external fun nativeCdcPruneVault(
+        vaultDir: String,
+        keepSnapshotPaths: Array<String>
+    ): String
+
+    /**
+     * 列出 `.cbak` 归档或 CDC 快照内部的所有目录与文件条目（不向磁盘解包数据载荷）。
+     *
+     * @param archivePath `.cbak` 归档路径或 CDC 快照 `.json` 路径。
+     * @param passphrase 若为加密 `.cbak` 则传入解密口令（严禁日志输出）。
+     * @return Rust 返回的 UTF-8 JSON 条目列表串。
+     */
+    @JvmStatic
+    external fun nativeArchiveListEntries(
+        archivePath: String,
+        passphrase: String?
+    ): String
+
+    /**
+     * 从 `.cbak` 归档或 CDC 快照中按原子方式单独提取指定内部文件至本地路径。
+     *
+     * @param archivePath `.cbak` 归档路径或 CDC 快照 `.json` 路径。
+     * @param entryPath 归档内部目标文件相对路径。
+     * @param outputPath 本地提取输出绝对路径。
+     * @param passphrase 若为加密 `.cbak` 则传入解密口令（严禁日志输出）。
+     * @return Rust 返回的 UTF-8 JSON 提取结果串。
+     */
+    @JvmStatic
+    external fun nativeArchiveExtractFile(
+        archivePath: String,
+        entryPath: String,
+        outputPath: String,
+        passphrase: String?
+    ): String
+
+    /**
+     * 通过纯 Rust 客户端测试 WebDAV / SFTP / SMB 远程存储服务器的连通性与认证。
+     *
+     * @param protocol 协议标识：`webdav`、`sftp` 或 `smb`。
+     * @param host 服务器地址。
+     * @param port 端口。
+     * @param username 用户名。
+     * @param password 密码（严禁记录日志）。
+     * @param remotePath 远程目录或共享路径。
+     * @param useTls 是否启用 TLS/HTTPS。
+     * @return Rust 返回的 UTF-8 JSON 连接测试结果串。
+     */
+    @JvmStatic
+    external fun nativeCloudTestConnection(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean
+    ): String
+
+    /**
+     * 通过纯 Rust 客户端上传本地归档至 WebDAV / SFTP / SMB，支持 `.resume.json` 断点续传。
+     *
+     * @param protocol 协议标识：`webdav`、`sftp` 或 `smb`。
+     * @param host 服务器地址。
+     * @param port 端口。
+     * @param username 用户名。
+     * @param password 密码（严禁记录日志）。
+     * @param remotePath 远程目录或共享路径。
+     * @param useTls 是否启用 TLS/HTTPS。
+     * @param localFilePath 本地待上传文件路径。
+     * @param remoteFileName 远程保存文件名。
+     * @param resumeStatePath 断点续传检查点 `.resume.json` 路径。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 上传进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 上传结果串。
+     */
+    @JvmStatic
+    external fun nativeCloudUpload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        localFilePath: String,
+        remoteFileName: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
+
+    /**
+     * 通过纯 Rust 客户端从 WebDAV / SFTP / SMB 下载远程归档，支持 `.resume.json` 断点续传。
+     *
+     * @param protocol 协议标识：`webdav`、`sftp` 或 `smb`。
+     * @param host 服务器地址。
+     * @param port 端口。
+     * @param username 用户名。
+     * @param password 密码（严禁记录日志）。
+     * @param remotePath 远程目录或共享路径。
+     * @param useTls 是否启用 TLS/HTTPS。
+     * @param remoteFileName 远程文件名。
+     * @param localOutputPath 本地最终输出文件路径。
+     * @param resumeStatePath 断点续传检查点 `.resume.json` 路径。
+     * @param cancelFlagPath 取消标志文件路径。
+     * @param callback 下载进度与速率回调。
+     * @return Rust 返回的 UTF-8 JSON 下载结果串。
+     */
+    @JvmStatic
+    external fun nativeCloudDownload(
+        protocol: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String,
+        remotePath: String,
+        useTls: Boolean,
+        remoteFileName: String,
+        localOutputPath: String,
+        resumeStatePath: String,
+        cancelFlagPath: String,
+        callback: BackupProgressCallback
+    ): String
 }

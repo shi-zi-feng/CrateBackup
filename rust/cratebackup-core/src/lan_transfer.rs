@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +27,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::atomic_replace_file;
+use crate::cloud_protocols::{
+    clear_resume_checkpoint, load_resume_checkpoint, save_resume_checkpoint, ResumeCheckpoint,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::incremental::compute_avg_speed;
 use crate::progress::{CancelChecker, ProgressCallback, TOTAL_PROGRESS_CHUNKS};
@@ -470,11 +475,19 @@ pub fn lan_send_file(
     let mut peer_stripes = [0u8; 1];
     ctrl.read_exact(&mut peer_stripes)?;
     let active_stripes = (peer_stripes[0] as usize).clamp(1, PARALLEL_STRIPE_COUNT);
+    let mut skip_mask_buf = [0u8; 1];
+    ctrl.read_exact(&mut skip_mask_buf)?;
+    let skip_mask = skip_mask_buf[0];
     let ranges = build_stripe_ranges(file_size, active_stripes);
 
-    // 4. 在 `std::thread::scope` 中启动 N 路并发条带发送，主 JNI 线程每 50ms 节流上报进度
+    // 4. 在 `std::thread::scope` 中启动 N 路并发条带发送（自动跳过对端断点续传已完成条带）
     let started = Instant::now();
-    let transferred_atomic = Arc::new(AtomicU64::new(0));
+    let pre_completed_bytes: u64 = ranges
+        .iter()
+        .filter(|r| (skip_mask & (1u8 << r.index)) != 0)
+        .map(|r| r.length)
+        .sum();
+    let transferred_atomic = Arc::new(AtomicU64::new(pre_completed_bytes));
     let cancel_atomic = Arc::new(AtomicBool::new(false));
     let done_workers = Arc::new(AtomicUsize::new(0));
     let digests_slot: Arc<Mutex<Vec<Option<[u8; HASH_LEN]>>>> =
@@ -490,6 +503,7 @@ pub fn lan_send_file(
     thread::scope(|scope| {
         for range in &ranges {
             let range = *range;
+            let already_done = (skip_mask & (1u8 << range.index)) != 0;
             let transferred = Arc::clone(&transferred_atomic);
             let cancelled = Arc::clone(&cancel_atomic);
             let done_ref = Arc::clone(&done_workers);
@@ -501,41 +515,52 @@ pub fn lan_send_file(
             let src_path_copy = local_path.to_path_buf();
 
             scope.spawn(move || {
-                let mut attempt = 0usize;
-                let outcome = loop {
-                    if cancelled.load(Ordering::Relaxed) {
-                        break Err(CoreError::Cancelled);
-                    }
+                let outcome = if already_done {
+                    // 对端已缓存并校验过该条带：本地仅快速计算该条带摘要用于最终一致性核对
                     #[cfg(unix)]
-                    let res = send_single_stripe_unix(
-                        addr,
-                        session_id,
-                        range,
-                        &src_file_ref,
-                        buf_size,
-                        &transferred,
-                        &cancelled,
-                    );
+                    let res = hash_local_stripe_unix(&src_file_ref, range, buf_size);
                     #[cfg(not(unix))]
-                    let res = send_single_stripe_portable(
-                        addr,
-                        session_id,
-                        range,
-                        &src_path_copy,
-                        buf_size,
-                        &transferred,
-                        &cancelled,
-                    );
-                    match res {
-                        Ok(digest) => break Ok(digest),
-                        Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
-                        Err(err) => {
-                            if attempt < MAX_STRIPE_RETRIES && !cancelled.load(Ordering::Relaxed) {
-                                attempt += 1;
-                                thread::sleep(Duration::from_millis(30 * attempt as u64));
-                                continue;
+                    let res = hash_local_stripe_portable(&src_path_copy, range, buf_size);
+                    res
+                } else {
+                    let mut attempt = 0usize;
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break Err(CoreError::Cancelled);
+                        }
+                        #[cfg(unix)]
+                        let res = send_single_stripe_unix(
+                            addr,
+                            session_id,
+                            range,
+                            &src_file_ref,
+                            buf_size,
+                            &transferred,
+                            &cancelled,
+                        );
+                        #[cfg(not(unix))]
+                        let res = send_single_stripe_portable(
+                            addr,
+                            session_id,
+                            range,
+                            &src_path_copy,
+                            buf_size,
+                            &transferred,
+                            &cancelled,
+                        );
+                        match res {
+                            Ok(digest) => break Ok(digest),
+                            Err(CoreError::Cancelled) => break Err(CoreError::Cancelled),
+                            Err(err) => {
+                                if attempt < MAX_STRIPE_RETRIES
+                                    && !cancelled.load(Ordering::Relaxed)
+                                {
+                                    attempt += 1;
+                                    thread::sleep(Duration::from_millis(30 * attempt as u64));
+                                    continue;
+                                }
+                                break Err(err);
                             }
-                            break Err(err);
                         }
                     }
                 };
@@ -736,6 +761,55 @@ fn send_single_stripe_portable(
     Ok(digest)
 }
 
+/// 仅在本地快速计算指定条带区间的 BLAKE3 摘要（Unix 无锁 `read_at`，用于断点续传跳过条带）。
+#[cfg(unix)]
+fn hash_local_stripe_unix(
+    file: &File,
+    range: StripeRange,
+    buf_size: usize,
+) -> CoreResult<[u8; HASH_LEN]> {
+    let mut buf = vec![0u8; buf_size];
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = range.length;
+    let mut pos = range.offset;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = read_chunk_at(file, pos, &mut buf[..to_read])?;
+        if n == 0 {
+            return Err(CoreError::Io("unexpected EOF hashing local stripe".into()));
+        }
+        hasher.update(&buf[..n]);
+        pos = pos.saturating_add(n as u64);
+        remaining = remaining.saturating_sub(n as u64);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// 仅在本地快速计算指定条带区间的 BLAKE3 摘要（非 Unix 平台 `seek` 实现）。
+#[cfg(not(unix))]
+fn hash_local_stripe_portable(
+    path: &Path,
+    range: StripeRange,
+    buf_size: usize,
+) -> CoreResult<[u8; HASH_LEN]> {
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; buf_size];
+    let mut hasher = blake3::Hasher::new();
+    let mut remaining = range.length;
+    let mut pos = range.offset;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = read_chunk_at(&mut file, pos, &mut buf[..to_read])?;
+        if n == 0 {
+            return Err(CoreError::Io("unexpected EOF hashing local stripe".into()));
+        }
+        hasher.update(&buf[..n]);
+        pos = pos.saturating_add(n as u64);
+        remaining = remaining.saturating_sub(n as u64);
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// 建立一条 `CBL2` 并行数据连接并写入 `DATA` 条带帧头。
 fn open_data_stream(
     addr: SocketAddr,
@@ -859,11 +933,48 @@ pub(crate) fn lan_receive_on_listener(
     fs::create_dir_all(save_root)?;
     let final_path = save_root.join(&safe_name);
     let tmp_path = PathBuf::from(format!("{}.tmp", final_path.to_string_lossy()));
-    let _ = fs::remove_file(&tmp_path);
+    let resume_path = format!("{}.resume.json", final_path.to_string_lossy());
+    let transfer_id = format!("cbl2:{}:{}", safe_name, header.file_size);
+
+    // 检测是否存在未完成的 CBL2 断点续传检查点与匹配长度的 `.tmp` 文件
+    let mut initial_digests: Vec<Option<[u8; HASH_LEN]>> = vec![None; stripe_count];
+    let mut skip_mask: u8 = 0;
+    let mut initial_verified_count: usize = 0;
+    let mut initial_received_bytes: u64 = 0;
+    let can_resume = tmp_path.exists()
+        && fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0) == header.file_size
+        && load_resume_checkpoint(&resume_path)
+            .map(|cp| cp.transfer_id == transfer_id && cp.file_size == header.file_size)
+            .unwrap_or(false);
+
+    if can_resume {
+        if let Some(cp) = load_resume_checkpoint(&resume_path) {
+            #[cfg(unix)]
+            let tmp_read = File::open(&tmp_path)?;
+            for &idx in &cp.completed_stripes {
+                if idx < stripe_count && idx < 8 {
+                    let r = expected_ranges[idx];
+                    #[cfg(unix)]
+                    let d_res = hash_local_stripe_unix(&tmp_read, r, MIN_LAN_BUF_SIZE);
+                    #[cfg(not(unix))]
+                    let d_res = hash_local_stripe_portable(&tmp_path, r, MIN_LAN_BUF_SIZE);
+                    if let Ok(digest) = d_res {
+                        initial_digests[idx] = Some(digest);
+                        skip_mask |= 1u8 << idx;
+                        initial_verified_count += 1;
+                        initial_received_bytes = initial_received_bytes.saturating_add(r.length);
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+        clear_resume_checkpoint(&resume_path);
+    }
 
     let prealloc = OpenOptions::new()
         .create(true)
-        .truncate(true)
+        .truncate(!can_resume)
         .read(true)
         .write(true)
         .open(&tmp_path)?;
@@ -873,25 +984,26 @@ pub(crate) fn lan_receive_on_listener(
     #[cfg(not(unix))]
     drop(prealloc);
 
-    // 5. 生成会话令牌并下发 `OK2\n || session_id || stripe_count`
+    // 5. 生成会话令牌并下发 `OK2\n || session_id || stripe_count || skip_mask`
     let mut session_id = [0u8; SESSION_ID_LEN];
     OsRng.fill_bytes(&mut session_id);
     ctrl.write_all(b"OK2\n")?;
     ctrl.write_all(&session_id)?;
-    ctrl.write_all(&[stripe_count as u8])?;
+    ctrl.write_all(&[stripe_count as u8, skip_mask])?;
     ctrl.flush()?;
 
-    // 6. 并行接收 N 路条带数据流，原始 JNI 线程每 50ms 上报节流进度
+    // 6. 并行接收剩余条带数据流，原始 JNI 线程每 50ms 上报节流进度
     let started = Instant::now();
-    let received_atomic = Arc::new(AtomicU64::new(0));
+    let received_atomic = Arc::new(AtomicU64::new(initial_received_bytes));
     let cancel_atomic = Arc::new(AtomicBool::new(false));
-    let verified_stripes = Arc::new(AtomicUsize::new(0));
+    let verified_stripes = Arc::new(AtomicUsize::new(initial_verified_count));
     let digests_slot: Arc<Mutex<Vec<Option<[u8; HASH_LEN]>>>> =
-        Arc::new(Mutex::new(vec![None; stripe_count]));
+        Arc::new(Mutex::new(initial_digests));
     let first_error: Arc<Mutex<Option<CoreError>>> = Arc::new(Mutex::new(None));
     let buf_size = (header.file_size / (stripe_count as u64).max(1))
         .clamp(MIN_LAN_BUF_SIZE as u64, MAX_LAN_BUF_SIZE as u64) as usize;
-    let max_accepts = stripe_count * (MAX_STRIPE_RETRIES + 1);
+    let remaining_stripes = stripe_count.saturating_sub(initial_verified_count);
+    let max_accepts = remaining_stripes * (MAX_STRIPE_RETRIES + 1);
     let transfer_deadline = Instant::now() + Duration::from_secs(120);
 
     thread::scope(|scope| {
@@ -1009,7 +1121,28 @@ pub(crate) fn lan_receive_on_listener(
     });
 
     if let Some(err) = first_error.lock().ok().and_then(|mut g| g.take()) {
-        let _ = fs::remove_file(&tmp_path);
+        // 中断时持久化已完成条带检查点，保留 `.tmp` 供重连续传
+        if let Ok(guard) = digests_slot.lock() {
+            let done_list: Vec<usize> = guard
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| d.map(|_| i))
+                .collect();
+            if !done_list.is_empty() {
+                let _ = save_resume_checkpoint(
+                    &resume_path,
+                    &ResumeCheckpoint {
+                        transfer_id,
+                        file_size: header.file_size,
+                        offset_bytes: received_atomic.load(Ordering::Relaxed),
+                        completed_stripes: done_list,
+                        blake3_partial: String::new(),
+                    },
+                );
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
         return Err(err);
     }
 
@@ -1054,6 +1187,7 @@ pub(crate) fn lan_receive_on_listener(
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    clear_resume_checkpoint(&resume_path);
 
     let final_hash = combine_stripe_digests(&digests);
     let _ = ctrl.write_all(b"DONE");
