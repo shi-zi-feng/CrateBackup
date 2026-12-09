@@ -30,6 +30,8 @@ import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -54,6 +56,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.service.BackupProgressNotificationEffect
+import io.cratebackup.app.ui.components.CartoonButton
+import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.screens.AppSelectionScreen
 import io.cratebackup.app.ui.screens.ArchiveBrowserScreen
 import io.cratebackup.app.ui.screens.ArchiveVaultScreen
@@ -136,6 +141,7 @@ private enum class SubFlowRoute(val depth: Int) {
 fun CrateBackupApp(
     viewModel: CrateBackupViewModel = viewModel()
 ) {
+    BackupProgressNotificationEffect(viewModel)
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(WorkshopTab.HOME) }
@@ -427,6 +433,79 @@ fun CrateBackupApp(
                         )
                     }
                 }
+            }
+
+            val verification = uiState.verification
+            if (verification.isRunning && !verification.dialogVisible) {
+                CartoonCard(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 78.dp),
+                    containerColor = CrateColors.CreamCard,
+                    onClick = viewModel::showVerificationDialog
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "正在后台校验 · ${(verification.progressFraction.coerceIn(0f, 1f) * 100).toInt()}%",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        LinearProgressIndicator(
+                            progress = { verification.progressFraction.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "${verification.completedCount} / ${verification.totalCount} 个归档 · 点击查看进度",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            if (verification.dialogVisible) {
+                AlertDialog(
+                    onDismissRequest = viewModel::hideVerificationDialog,
+                    title = {
+                        Text(if (verification.isRunning) "完整性校验" else "完整性校验完成")
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Text(
+                                text = "${verification.completedCount} / ${verification.totalCount} 个归档 · ${(verification.progressFraction.coerceIn(0f, 1f) * 100).toInt()}%",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            LinearProgressIndicator(
+                                progress = { verification.progressFraction.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            if (verification.currentAppName.isNotBlank()) {
+                                Text(
+                                    text = verification.currentAppName,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            Text(
+                                text = verification.statusMessage,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                text = "通过 ${verification.validCount} · 异常 ${verification.invalidCount}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (verification.invalidCount > 0) {
+                                    MaterialTheme.colorScheme.error
+                                } else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        CartoonButton(
+                            text = if (verification.isRunning) "后台检验" else "完成",
+                            containerColor = CrateColors.TapeAmber,
+                            onClick = viewModel::hideVerificationDialog
+                        )
+                    }
+                )
             }
 
             // 全局统一 Snackbar 悬浮层。

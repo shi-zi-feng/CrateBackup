@@ -375,11 +375,26 @@ class BackupPipelineAndPaletteTest {
         assertFalse(terminal.isRunning)
         assertEquals(64, terminal.chunkIndex)
         assertEquals(1f, terminal.progressFraction)
+        assertEquals(1f, terminal.batchProgressFraction)
         assertEquals(29_300_000L, terminal.bytesProcessed)
         assertEquals(29_300_000L, terminal.totalBytes)
         assertEquals(5_800_000L, terminal.speedBytesPerSec)
         assertTrue(terminal.statusMessage.contains("全部 2 个应用已封箱归档"))
         assertTrue(terminal.statusMessage.contains("→"))
+
+        val cancelled = CrateBackupViewModel.buildBatchTerminalState(
+            totalApps = 2,
+            completedPackages = setOf("0:app.a"),
+            failedPackages = emptyMap(),
+            cancelled = true,
+            batchProcessedBytes = 10L,
+            batchTotalBytes = 20L,
+            batchCompressedBytes = 8L,
+            avgSpeedBytesPerSec = 2L,
+            fallbackState = io.cratebackup.app.domain.ActiveBackupState(batchProgressFraction = 0.42f)
+        )
+        assertEquals(BackupStage.CANCELLED, cancelled.stage)
+        assertEquals(0.42f, cancelled.batchProgressFraction)
 
         val defaultPacing = StagePacingConfig()
         assertEquals(0L, defaultPacing.scanningHoldMs)

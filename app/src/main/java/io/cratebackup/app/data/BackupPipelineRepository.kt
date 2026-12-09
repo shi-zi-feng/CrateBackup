@@ -948,7 +948,8 @@ class BackupPipelineRepository(
      */
     suspend fun verifyArchive(
         archive: ArchiveRecord,
-        passphrase: String?
+        passphrase: String?,
+        onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): VerifyOutcome = withContext(Dispatchers.IO) {
         val file = File(archive.archivePath)
         if (!file.exists()) {
@@ -962,7 +963,18 @@ class BackupPipelineRepository(
         val result = nativeEngine.verifyArchive(
             archivePath = archive.archivePath,
             expectedBlake3 = archive.blake3Hash.takeIf { it.isNotBlank() },
-            passphrase = passphrase
+            passphrase = passphrase,
+            callback = object : BackupProgressCallback {
+                override fun onProgress(
+                    chunkIndex: Int,
+                    totalChunks: Int,
+                    bytesProcessed: Long,
+                    totalBytes: Long,
+                    speedBytesPerSec: Long
+                ) {
+                    onProgress(bytesProcessed, totalBytes)
+                }
+            }
         )
         val state = if (result.ok && result.valid) VerifyState.VALID else VerifyState.CORRUPTED
         catalogStore.updateVerifyState(archive.id, state)

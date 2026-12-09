@@ -19,17 +19,21 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Sms
@@ -44,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.ui.components.AppIconImage
@@ -104,6 +110,19 @@ fun RestoreSelectionScreen(
         uiState.backupSessions.firstOrNull { it.sessionId == uiState.activeRestoreSessionId }
     }
     val sessionArchives = activeSession?.archives.orEmpty()
+    val failedApps = activeSession?.failedApps.orEmpty()
+    var restoreSearchQuery by rememberSaveable(activeSession?.sessionId) { mutableStateOf("") }
+    val searchTerm = restoreSearchQuery.trim().lowercase()
+    val visibleArchives = remember(sessionArchives, searchTerm) {
+        if (searchTerm.isBlank()) sessionArchives else sessionArchives.filter {
+            it.appName.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm)
+        }
+    }
+    val visibleFailedApps = remember(failedApps, searchTerm) {
+        if (searchTerm.isBlank()) failedApps else failedApps.filter {
+            it.appName.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm)
+        }
+    }
     val selectedArchives = remember(sessionArchives, uiState.selectedRestoreIds) {
         sessionArchives.filter { it.id in uiState.selectedRestoreIds }
     }
@@ -251,11 +270,30 @@ fun RestoreSelectionScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "默认全选本批次所有应用，可按需取消勾选",
+                    text = "默认全选可恢复应用；失败项目可查看原因",
                     style = MaterialTheme.typography.labelMedium
                 )
             }
         }
+
+        OutlinedTextField(
+            value = restoreSearchQuery,
+            onValueChange = { restoreSearchQuery = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp),
+            singleLine = true,
+            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+            trailingIcon = {
+                if (restoreSearchQuery.isNotEmpty()) {
+                    IconButton(onClick = { restoreSearchQuery = "" }) {
+                        Icon(Icons.Rounded.Close, contentDescription = "清除搜索")
+                    }
+                }
+            },
+            placeholder = { Text("搜索应用名或包名") },
+            shape = RoundedCornerShape(14.dp)
+        )
 
         Row(
             modifier = Modifier
@@ -289,7 +327,7 @@ fun RestoreSelectionScreen(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            if (sessionArchives.isEmpty()) {
+            if (sessionArchives.isEmpty() && failedApps.isEmpty()) {
                 CartoonCard(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -301,20 +339,38 @@ fun RestoreSelectionScreen(
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
+            } else if (visibleArchives.isEmpty() && visibleFailedApps.isEmpty()) {
+                CartoonCard(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    containerColor = CrateColors.KraftPaperSurface
+                ) { Text("没有匹配的应用或失败记录", style = MaterialTheme.typography.bodyMedium) }
             } else {
-                val appArchives = remember(sessionArchives) { sessionArchives.filter { !it.isExtendedData } }
-                val extendedArchives = remember(sessionArchives) { sessionArchives.filter { it.isExtendedData } }
-                val showHeaders = appArchives.isNotEmpty() && extendedArchives.isNotEmpty()
-
+                val appArchives = remember(visibleArchives) { visibleArchives.filter { !it.isExtendedData } }
+                val extendedArchives = remember(visibleArchives) { visibleArchives.filter { it.isExtendedData } }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
-                    if (showHeaders) {
+                    if (visibleFailedApps.isNotEmpty()) {
+                        item(key = "hdr_failed_apps") {
+                            Text(
+                                text = "备份失败 (${visibleFailedApps.size})",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.ExtraBold
+                                ),
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        items(visibleFailedApps, key = { "failed_${it.appKey}" }) { failure ->
+                            RestoreFailureCard(failure)
+                        }
+                    }
+                    if (appArchives.isNotEmpty()) {
                         item(key = "hdr_apps") {
                             Text(
-                                text = "应用 (${appArchives.size})",
+                                text = "可恢复应用 (${appArchives.size})",
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.ExtraBold
@@ -344,7 +400,7 @@ fun RestoreSelectionScreen(
                             onToggleLock = { onToggleArchiveLock(archive.id) }
                         )
                     }
-                    if (showHeaders) {
+                    if (extendedArchives.isNotEmpty()) {
                         item(key = "hdr_ext") {
                             Text(
                                 text = "扩展数据 (${extendedArchives.size})",
@@ -431,6 +487,53 @@ fun RestoreSelectionScreen(
                         }
                     }
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RestoreFailureCard(failure: BackupFailureRecord) {
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.42f),
+        cornerRadius = 16.dp,
+        shadowOffset = 2.dp,
+        contentPadding = PaddingValues(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(11.dp)
+        ) {
+            AppIconImage(
+                packageName = failure.packageName,
+                contentDescription = failure.appName,
+                size = 42.dp
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = failure.appName,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                Text(
+                    text = "${failure.packageName} · ${failure.userLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.82f)
+                )
+                Text(
+                    text = "失败原因：${failure.reason}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer
+                )
+                if (failure.possibleCause.isNotBlank()) {
+                    Text(
+                        text = "可能原因：${failure.possibleCause}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
+                    )
+                }
             }
         }
     }

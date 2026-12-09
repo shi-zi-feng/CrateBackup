@@ -10,3 +10,9 @@
 #-keepclassmembers class fqcn.of.javascript.interface.for.webview {
 #   public *;
 #}
+
+# WorkManager creates its Room database through reflection.
+# Preserve the generated implementation's no-argument constructor for R8.
+-keep class androidx.work.impl.WorkDatabase_Impl {
+    public <init>();
+}

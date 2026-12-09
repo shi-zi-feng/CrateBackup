@@ -2,6 +2,7 @@ package io.cratebackup.app.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -64,11 +65,12 @@ import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
- * 首次启动三步式 OOBE 引导页。
+ * 首次启动四步式 OOBE 引导页。
  *
  * - **第 1 步（1/3 视觉主题）**：卡通纸箱工坊 / Material Design 3，点选实时热切换预览。
- * - **第 2 步（2/3 运行模式与目录）**：Root 全量模式 / Shizuku 增强模式（实时状态与一键授权） / 无 Root 轻享模式 + 自定义目录。
- * - **第 3 步（3/3 后台守护 · 可选）**：一键加入电池优化白名单、开启后台保活通知与可选夜间自动增量备份，支持「跳过并进入」或「完成设置」。
+ * - **第 2 步（运行模式）**：Root 全量模式 / Shizuku 增强模式 / 无 Root 轻享模式。
+ * - **第 3 步（备份目录）**：选择并授权备份目录，或沿用默认目录。
+ * - **第 4 步（后台守护 · 可选）**：电池优化白名单、后台保活通知与夜间自动增量备份。
  *
  * @param uiState 当前全局 UI 状态。
  * @param onUpdateThemeStyle 实时切换界面主题风格回调。
@@ -104,7 +106,8 @@ fun OobeScreen(
             }
         )
     }
-    var selectedTreeUri by remember { mutableStateOf(uiState.settings.backupDirTreeUri) }
+    var selectedTreeUri by rememberSaveable { mutableStateOf(uiState.settings.backupDirTreeUri) }
+    var directoryError by rememberSaveable { mutableStateOf<String?>(null) }
     var keepAliveChecked by rememberSaveable { mutableStateOf(false) }
     var autoScheduleChecked by rememberSaveable { mutableStateOf(false) }
     val selectedTheme = uiState.settings.themeStyle
@@ -118,8 +121,15 @@ fun OobeScreen(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+                check(DocumentFile.fromTreeUri(context, uri)?.canWrite() == true) {
+                    "所选目录不可写，请重新选择并授予读写权限"
+                }
+            }.onSuccess {
+                selectedTreeUri = uri.toString()
+                directoryError = null
+            }.onFailure {
+                directoryError = "无法访问所选目录，请重新选择并授予读写权限"
             }
-            selectedTreeUri = uri.toString()
         }
     }
 
@@ -148,9 +158,10 @@ fun OobeScreen(
             )
             CartoonChip(
                 text = when (currentStep) {
-                    1 -> "1 / 3 · 视觉主题"
-                    2 -> "2 / 3 · 运行模式"
-                    else -> "3 / 3 · 后台守护"
+                    1 -> "1 / 4 · 视觉主题"
+                    2 -> "2 / 4 · 运行模式"
+                    3 -> "3 / 4 · 备份目录"
+                    else -> "4 / 4 · 后台守护"
                 },
                 containerColor = CrateColors.TapeAmber
             )
@@ -282,43 +293,6 @@ fun OobeScreen(
                     onClick = { selectedMode = BackupMode.NON_ROOT }
                 )
 
-                CartoonCard(
-                    modifier = Modifier.fillMaxWidth(),
-                    containerColor = CrateColors.CreamCard,
-                    contentPadding = PaddingValues(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "自定义备份目录（可选）",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Text(
-                                text = selectedTreeUri ?: uiState.settings.backupDirPath.ifBlank {
-                                    "默认应用专属目录（无需额外授权）"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(modifier = Modifier.size(10.dp))
-                        CartoonButton(
-                            text = "选择目录",
-                            leadingIcon = Icons.Rounded.FolderOpen,
-                            containerColor = CrateColors.KraftPaperSurface,
-                            onClick = { directoryPicker.launch(null) }
-                        )
-                    }
-                }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -331,7 +305,7 @@ fun OobeScreen(
                         onClick = { currentStep = 1 }
                     )
                     CartoonButton(
-                        text = "下一步",
+                        text = "下一步 · 备份目录",
                         leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.58f),
@@ -340,8 +314,97 @@ fun OobeScreen(
                 }
             }
 
+            3 -> {
+                Text(
+                    text = "选择备份保存目录",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = "选择一个便于查找的文件夹保存备份。使用默认应用目录也可继续，稍后可在设置中修改。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (selectedTreeUri == null) "默认备份目录" else "已选择备份目录",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = selectedTreeUri?.let { tree ->
+                                    runCatching {
+                                        DocumentFile.fromTreeUri(context, Uri.parse(tree))?.name
+                                    }.getOrNull() ?: Uri.decode(tree.substringAfterLast('/'))
+                                } ?: uiState.settings.backupDirPath.ifBlank {
+                                    "默认应用专属目录（无需额外授权）"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.size(10.dp))
+                        CartoonButton(
+                            text = "选择目录",
+                            leadingIcon = Icons.Rounded.FolderOpen,
+                            containerColor = CrateColors.KraftPaperSurface,
+                            onClick = { directoryPicker.launch(selectedTreeUri?.let(Uri::parse)) }
+                        )
+                    }
+                }
+
+                if (directoryError != null) {
+                    Text(
+                        text = directoryError.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                if (selectedTreeUri != null) {
+                    CartoonButton(
+                        text = "改用默认目录",
+                        containerColor = CrateColors.KraftPaperSurface,
+                        onClick = { selectedTreeUri = null; directoryError = null }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CartoonButton(
+                        text = "上一步",
+                        leadingIcon = Icons.AutoMirrored.Rounded.ArrowBack,
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.weight(0.42f),
+                        onClick = { currentStep = 2 }
+                    )
+                    CartoonButton(
+                        text = "下一步",
+                        leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
+                        containerColor = CrateColors.TapeAmber,
+                        modifier = Modifier.weight(0.58f),
+                        onClick = { currentStep = 4 }
+                    )
+                }
+            }
+
             else -> {
-                // 第 3 步（可选）：后台守护与夜间自动备份。
+                // 第 4 步（可选）：后台守护与夜间自动备份。
                 CartoonCard(
                     modifier = Modifier.fillMaxWidth(),
                     containerColor = CrateColors.KraftPaperSurface,

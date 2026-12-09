@@ -84,6 +84,15 @@ object RustBackupBridge {
         passphrase: String?
     ): String
 
+    /** 带真实归档读取字节进度的多核完整性校验。 */
+    @JvmStatic
+    external fun nativeVerifyArchiveWithProgress(
+        archivePath: String,
+        expectedBlake3: String?,
+        passphrase: String?,
+        callback: BackupProgressCallback
+    ): String
+
     /**
      * 调用 Rust 引擎将归档文件解包还原至目标目录。
      *

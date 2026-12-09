@@ -10,8 +10,8 @@ use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::archive::{
-    create_backup, restore_backup, verify_archive, CreateBackupResult, RestoreBackupResult,
-    VerifyArchiveResult,
+    create_backup, restore_backup, verify_archive, verify_archive_with_progress, CreateBackupResult,
+    RestoreBackupResult, VerifyArchiveResult,
 };
 use crate::archive_browser::{
     archive_extract_file, archive_list_entries, ArchiveExtractResult, ArchiveListResult,
@@ -203,6 +203,51 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
         )))
     });
 
+    to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：带字节进度的多核校验。保留旧入口以兼容现有调用者。
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeVerifyArchiveWithProgress<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    archive_path: JString<'local>,
+    expected_blake3: JString<'local>,
+    passphrase: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<VerifyArchiveResult> {
+            let path = read_required_jstring(&mut env, &archive_path, "archivePath")?;
+            let expected = read_optional_jstring(&mut env, &expected_blake3)?;
+            let pass = read_optional_jstring(&mut env, &passphrase)?;
+            if callback.is_null() {
+                verify_archive(&path, expected.as_deref(), pass.as_deref())
+            } else {
+                let mut jni_cb = JniProgressCallback {
+                    env: &mut env,
+                    callback_obj: &callback,
+                };
+                verify_archive_with_progress(
+                    &path,
+                    expected.as_deref(),
+                    pass.as_deref(),
+                    &mut jni_cb,
+                )
+            }
+        })();
+        serialize_result(&match exec {
+            Ok(result) => result,
+            Err(error) => VerifyArchiveResult::from_error(&error),
+        })
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&VerifyArchiveResult::from_error(&CoreError::Internal(
+            "unexpected native panic in nativeVerifyArchiveWithProgress".to_string(),
+        )))
+    });
     to_jstring_safe(env, &json_output)
 }
 

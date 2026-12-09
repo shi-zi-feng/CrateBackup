@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import io.cratebackup.app.domain.AppItem
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +49,12 @@ class InstalledAppScanner(
     ): AppScanResult = withContext(Dispatchers.Default) {
         val pm = context.packageManager
         val packages: List<PackageInfo> = runCatching {
-            pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getInstalledPackages(0)
+            }
         }.getOrElse {
             @Suppress("DEPRECATION")
             pm.getInstalledPackages(0)

@@ -11,13 +11,16 @@ use serde::Serialize;
 
 use crate::crypto::{derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter};
 use crate::error::{CoreError, CoreResult};
-use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
+use crate::progress::{CancelChecker, NoopProgressCallback, ProgressCallback, ProgressTracker};
 
 /// tar 内部清单文件的固定归档路径。
 pub(crate) const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 
 /// 流式复制缓冲区大小（256 KiB），减少系统调用与 JNI 回调边界开销，同时保持及时取消响应。
 pub(crate) const COPY_BUF_SIZE: usize = 256 * 1024;
+
+/// 校验时按 8 MiB 批量送入 BLAKE3 Rayon，限制内存占用并让单个大归档也能使用多核。
+const VERIFY_HASH_BUF_SIZE: usize = 8 * 1024 * 1024;
 
 /// 预压缩文件占比阈值（百分比）：达到 80% 时自动降低 zstd 压缩等级避免无谓重压。
 const PRECOMPRESSED_RATIO_THRESHOLD_PERCENT: u128 = 80;
@@ -261,19 +264,27 @@ impl<W: Write> Write for HashingWriter<W> {
 }
 
 /// 边读取边计算 BLAKE3 哈希的流式读取包装器（用于归档完整性校验）。
-struct HashingReader<R: Read> {
+struct HashingReader<'a, 'b, R: Read> {
     /// 底层输入流。
     inner: R,
     /// 增量 BLAKE3 哈希计算器。
     hasher: blake3::Hasher,
+    buffer: Vec<u8>,
+    position: usize,
+    available: usize,
+    tracker: &'a mut ProgressTracker<'b>,
 }
 
-impl<R: Read> HashingReader<R> {
+impl<'a, 'b, R: Read> HashingReader<'a, 'b, R> {
     /// 创建带 BLAKE3 实时哈希能力的读取器。
-    fn new(inner: R) -> Self {
+    fn new(inner: R, size: u64, tracker: &'a mut ProgressTracker<'b>) -> Self {
         Self {
             inner,
             hasher: blake3::Hasher::new(),
+            buffer: vec![0; size.clamp(1, VERIFY_HASH_BUF_SIZE as u64) as usize],
+            position: 0,
+            available: 0,
+            tracker,
         }
     }
 
@@ -285,12 +296,31 @@ impl<R: Read> HashingReader<R> {
     }
 }
 
-impl<R: Read> Read for HashingReader<R> {
-    /// 从底层流读取字节并同步更新 BLAKE3 哈希状态。
+impl<R: Read> Read for HashingReader<'_, '_, R> {
+    /// 只读取一遍归档，每个有界缓冲区并行哈希后继续送入原有解密、解压与 tar 校验链。
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.position == self.available {
+            self.position = 0;
+            self.available = 0;
+            // 填满批次，避免下游 8 KiB 的读取请求使 Rayon 退化成大量小任务。
+            while self.available < self.buffer.len() {
+                match self.inner.read(&mut self.buffer[self.available..]) {
+                    Ok(0) => break,
+                    Ok(n) => self.available += n,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            self.hasher.update_rayon(&self.buffer[..self.available]);
+        }
+        let n = buf.len().min(self.available - self.position);
+        buf[..n].copy_from_slice(&self.buffer[self.position..self.position + n]);
+        self.position += n;
         if n > 0 {
-            self.hasher.update(&buf[..n]);
+            self.tracker.advance(n as u64).map_err(io::Error::other)?;
         }
         Ok(n)
     }
@@ -625,6 +655,21 @@ pub fn verify_archive(
     expected_blake3: Option<&str>,
     passphrase: Option<&str>,
 ) -> CoreResult<VerifyArchiveResult> {
+    verify_archive_with_progress(
+        archive_path,
+        expected_blake3,
+        passphrase,
+        &mut NoopProgressCallback,
+    )
+}
+
+/// 带真实字节进度的多核完整性校验；完成事件仅在结构和摘要全部校验通过后上报。
+pub fn verify_archive_with_progress(
+    archive_path: &str,
+    expected_blake3: Option<&str>,
+    passphrase: Option<&str>,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<VerifyArchiveResult> {
     if archive_path.trim().is_empty() {
         return Err(CoreError::InvalidArgument(
             "archive_path must not be empty".to_string(),
@@ -632,7 +677,10 @@ pub fn verify_archive(
     }
 
     let file = File::open(archive_path)?;
-    let mut hashing_reader = HashingReader::new(BufReader::with_capacity(COPY_BUF_SIZE, file));
+    let archive_size = file.metadata()?.len();
+    let mut tracker = ProgressTracker::new(archive_size, CancelChecker::new(""), callback);
+    tracker.advance(0)?;
+    let mut hashing_reader = HashingReader::new(file, archive_size, &mut tracker);
     let header = ArchiveHeader::read_from(&mut hashing_reader)?;
     let encrypted = header.is_encrypted();
 
@@ -698,6 +746,7 @@ pub fn verify_archive(
         }
     }
 
+    tracker.finish();
     Ok(VerifyArchiveResult::valid(
         actual_blake3,
         manifest_json,

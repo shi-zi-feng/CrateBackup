@@ -568,6 +568,7 @@ data class FtpConfig(
  * @property chunkIndex 当前已完成的逻辑分片数（0..totalChunks）。
  * @property totalChunks 单个应用的总逻辑分片数（默认 64，对应 4×4×4 体素立方体）。
  * @property progressFraction 当前应用的进度比例（0.0f..1.0f）。
+ * @property batchProgressFraction 整个批次的进度比例（0.0f..1.0f），由每项的局部进度汇总。
  * @property bytesProcessed 当前应用已处理字节数。
  * @property totalBytes 当前应用总字节数。
  * @property speedBytesPerSec 当前估算处理速度（字节/秒）。
@@ -584,6 +585,7 @@ data class ActiveBackupState(
     val chunkIndex: Int = 0,
     val totalChunks: Int = 64,
     val progressFraction: Float = 0f,
+    val batchProgressFraction: Float = 0f,
     val bytesProcessed: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
@@ -805,7 +807,25 @@ data class BackupSession(
     val backupMode: BackupMode,
     val archives: List<ArchiveRecord>,
     val totalSizeBytes: Long,
-    val encryptedCount: Int
+    val encryptedCount: Int,
+    val failedApps: List<BackupFailureRecord> = emptyList()
+)
+
+/**
+ * A failed backup item retained in the restore vault so the user can see what did not produce an archive.
+ */
+data class BackupFailureRecord(
+    val appKey: String,
+    val packageName: String,
+    val appName: String,
+    val userId: Int,
+    val userLabel: String,
+    val sessionId: String,
+    val sessionLabel: String,
+    val createdAtEpochMs: Long,
+    val backupMode: BackupMode,
+    val reason: String,
+    val possibleCause: String
 )
 
 /**

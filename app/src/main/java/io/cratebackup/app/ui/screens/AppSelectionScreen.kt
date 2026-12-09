@@ -36,12 +36,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,6 +67,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppCategory
@@ -397,12 +398,16 @@ fun AppSelectionScreen(
                     tint = scheme.onBackground
                 )
             }
-            IconButton(onClick = onRefreshApps) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "刷新应用列表",
-                    tint = scheme.onBackground
-                )
+            IconButton(
+                modifier = Modifier.semantics {
+                    contentDescription = if (allVisibleSelected) "取消全选当前列表" else "全选当前列表"
+                },
+                enabled = filteredAndSortedApps.isNotEmpty() && !uiState.isLoadingApps,
+                onClick = {
+                    if (allVisibleSelected) onClearSelection() else onSelectAllVisible()
+                }
+            ) {
+                AppSelectionCheckbox(checked = allVisibleSelected)
             }
         }
 
@@ -498,14 +503,12 @@ fun AppSelectionScreen(
                     onClick = { showFilterSheet = true }
                 )
             }
-            item(key = "select_toggle_btn") {
+            item(key = "refresh_apps_btn") {
                 CartoonChip(
-                    text = if (allVisibleSelected) "清空" else "全选",
-                    icon = Icons.Rounded.SelectAll,
+                    text = "刷新",
+                    icon = Icons.Rounded.Refresh,
                     containerColor = CrateColors.KraftPaperSurface,
-                    onClick = {
-                        if (allVisibleSelected) onClearSelection() else onSelectAllVisible()
-                    }
+                    onClick = onRefreshApps
                 )
             }
         }
@@ -776,29 +779,40 @@ private fun AppSelectionRow(
                         fontWeight = FontWeight.ExtraBold
                     )
                 )
-                val checkShape = RoundedCornerShape(8.dp)
-                Box(
-                    modifier = Modifier
-                        .size(24.dp)
-                        .clip(checkShape)
-                        .background(if (isSelected) semantics.accentContainer else scheme.background)
-                        .border(
-                            width = if (isMd3) 1.5.dp else 2.dp,
-                            color = if (isSelected) scheme.primary else semantics.borderColor,
-                            shape = checkShape
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    if (isSelected) {
-                        Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = "已勾选",
-                            tint = semantics.onAccentContainer,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
+                AppSelectionCheckbox(checked = isSelected)
             }
+        }
+    }
+}
+
+/** 应用行与页面全选入口共用同款勾选方框。 */
+@Composable
+private fun AppSelectionCheckbox(
+    checked: Boolean
+) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val checkShape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(checkShape)
+            .background(if (checked) semantics.accentContainer else scheme.background)
+            .border(
+                width = if (isMd3) 1.5.dp else 2.dp,
+                color = if (checked) scheme.primary else semantics.borderColor,
+                shape = checkShape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (checked) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "已勾选",
+                tint = semantics.onAccentContainer,
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }

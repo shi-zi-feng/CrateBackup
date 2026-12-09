@@ -6,10 +6,10 @@ import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
-import io.cratebackup.app.data.PreparedAppStaging
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
@@ -21,6 +21,7 @@ import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveBrowserUiState
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.BackupStage
@@ -53,11 +54,16 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -87,6 +93,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private val nativeEngine = DefaultRustNativeEngine()
     private val catalogStore = ArchiveCatalogStore(
         File(application.filesDir, "cratebackup_catalog.json")
+    )
+    private val failureStore = BackupFailureStore(
+        File(application.filesDir, "cratebackup_failures.json")
     )
     private val safMirrorHelper = SafMirrorHelper(application)
     private val lanDiscoveryManager = LanDiscoveryManager(application, nativeEngine)
@@ -129,6 +138,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var ftpTransferJob: Job? = null
     private var cloudTransferJob: Job? = null
     private var benchmarkJob: Job? = null
+    private var verificationJob: Job? = null
     private var lastIncludeSystemApps: Boolean? = null
 
     init {
@@ -306,10 +316,14 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
                     _uiState.update { state ->
                         val updatedApps = state.apps.map { app ->
-                            val dataBytes = measuredSizes[app.appKey] ?: 0L
+                            val dataBytes = measuredSizes[app.appKey] ?: if (rootReady) -1L else 0L
                             app.copy(
                                 dataSizeBytes = dataBytes,
-                                estimatedSizeBytes = app.apkSizeBytes + dataBytes
+                                estimatedSizeBytes = if (dataBytes >= 0L) {
+                                    app.apkSizeBytes + dataBytes
+                                } else {
+                                    -1L
+                                }
                             )
                         }
                         state.copy(apps = updatedApps)
@@ -327,7 +341,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     fun refreshArchives() {
         viewModelScope.launch {
             val records = catalogStore.loadRecords(pruneMissing = true)
-            updateArchivesState(records)
+            updateArchivesState(records, failureStore.loadRecords())
         }
     }
 
@@ -336,17 +350,31 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      *
      * @param records 最新归档记录列表。
      */
-    private fun updateArchivesState(records: List<ArchiveRecord>) {
-        val sessions = groupArchivesIntoSessions(records)
+    private fun updateArchivesState(
+        records: List<ArchiveRecord>,
+        failures: List<BackupFailureRecord>? = null
+    ) {
         val validIds = records.mapTo(HashSet()) { it.id }
         _uiState.update { state ->
+            val currentFailures = failures ?: state.backupFailures
+            val sessions = groupArchivesIntoSessions(records, currentFailures)
             val activeSessionStillExists = state.activeRestoreSessionId != null &&
                 sessions.any { it.sessionId == state.activeRestoreSessionId }
             state.copy(
                 archives = records,
+                backupFailures = currentFailures,
                 backupSessions = sessions,
                 activeRestoreSessionId = if (activeSessionStillExists) state.activeRestoreSessionId else null,
                 selectedRestoreIds = state.selectedRestoreIds.intersect(validIds)
+            )
+        }
+    }
+
+    private fun updateFailureState(failures: List<BackupFailureRecord>) {
+        _uiState.update { state ->
+            state.copy(
+                backupFailures = failures,
+                backupSessions = groupArchivesIntoSessions(state.archives, failures)
             )
         }
     }
@@ -558,12 +586,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val settings = snapshot.settings
         val effectivePassphrase = passphraseOverride?.takeIf { it.isNotEmpty() }
             ?: settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-
         if (settings.encryptionEnabled && effectivePassphrase.isNullOrEmpty()) {
             _uiState.update { it.copy(toastMessage = "已开启加密备份，请先输入加密口令") }
             return
         }
-
         if (settings.mode == BackupMode.ROOT && !snapshot.rootAvailable) {
             _uiState.update { it.copy(toastMessage = "当前未检测到 Root 权限，请在设置中切换模式或授予 su 权限") }
             return
@@ -572,54 +598,156 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val cancelDir = File(getApplication<Application>().cacheDir, "cratebackup_cancel").apply {
             if (!exists()) mkdirs()
         }
-        val cancelFlag = File(cancelDir, "cancel_${System.currentTimeMillis()}.flag")
+        val batchStartMs = System.currentTimeMillis()
+        val cancelFlag = File(cancelDir, "cancel_$batchStartMs.flag")
         currentCancelFlagFile = cancelFlag
 
         val resolvedScopes = selectedApps.associate { it.appKey to snapshot.scopeFor(it.appKey) }
-        val batchStartMs = System.currentTimeMillis()
         val sessionId = "batch_$batchStartMs"
         val sessionLabel = SimpleDateFormat("yyyy-MM-dd HH:mm 备份", Locale.getDefault())
             .format(Date(batchStartMs))
         val totalItemsCount = selectedApps.size + selectedExtended.size
+        // Set this synchronously so duplicate taps cannot start a second batch while icons are enriched.
+        _uiState.update {
+            it.copy(
+                activeBackup = ActiveBackupState(
+                    isRunning = true,
+                    totalApps = totalItemsCount,
+                    statusMessage = "正在准备备份..."
+                )
+            )
+        }
+
+        val finishNotificationSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun sendTerminalNotificationOnce() {
+            if (!finishNotificationSent.compareAndSet(false, true)) return
+            val state = _uiState.value
+            val backup = state.activeBackup
+            val completedCount = backup.completedPackages.size
+            val failedCount = backup.failedPackages.size
+            val statusText = when (backup.stage) {
+                BackupStage.COMPLETED -> "备份完成：成功 $completedCount 个，失败 $failedCount 个"
+                BackupStage.FAILED -> "备份失败：成功 $completedCount 个，失败 $failedCount 个" +
+                    backup.statusMessage.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                BackupStage.CANCELLED -> "备份已取消：成功 $completedCount 个，失败 $failedCount 个" +
+                    backup.statusMessage.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                else -> backup.statusMessage.ifBlank { "备份任务已结束" }
+            }
+            KeepAliveForegroundService.finishBackupProgress(
+                context = getApplication<Application>(),
+                statusText = statusText,
+                themeStyle = state.settings.themeStyle,
+                keepAliveEnabled = state.settings.keepAliveConfig.enabled
+            )
+        }
 
         backupJob = viewModelScope.launch {
-            // 仅对本次选中的应用懒加载提取 4×4 图标像素色阵，避免扫描阶段解码上千个图标
-            val enrichedApps = appScanner.enrichSelectedAppsIcons(selectedApps)
-            val enrichedMap = enrichedApps.associateBy { it.appKey }
-            _uiState.update { state ->
-                state.copy(apps = state.apps.map { enrichedMap[it.appKey] ?: it })
-            }
+            val completed = ConcurrentHashMap.newKeySet<String>()
+            val failed = ConcurrentHashMap<String, String>()
+            val inProgressFractions = ConcurrentHashMap<String, Float>()
+            val transientFailures = ConcurrentHashMap<Pair<String, String>, BackupFailureRecord>()
+            val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+            val processedBytes = AtomicLong(0L)
+            val compressedBytes = AtomicLong(0L)
+            var terminalStateWritten = false
 
-            val completed = LinkedHashSet<String>()
-            val failed = LinkedHashMap<String, String>()
-            var cancelled = false
-            var batchProcessedBytes = 0L
-            var batchCompressedBytes = 0L
-            val batchEstimatedTotalBytes = enrichedApps.sumOf { app ->
-                val sc = resolvedScopes[app.appKey] ?: AppBackupScope()
-                val apkPart = if (sc.includeApk) app.apkSizeBytes else 0L
-                val dataPart = if (sc.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L
-                (apkPart + dataPart).coerceAtLeast(0L)
+            fun mergeTransientFailures(records: List<BackupFailureRecord>): List<BackupFailureRecord> {
+                return (records + transientFailures.values)
+                    .associateBy { it.sessionId to it.appKey }
+                    .values
+                    .sortedByDescending { it.createdAtEpochMs }
             }
-            var nextStagingDeferred: Deferred<PreparedAppStaging>? = null
 
             try {
-                for ((idx, app) in enrichedApps.withIndex()) {
-                    if (cancelFlag.exists()) {
-                        cancelled = true
-                        break
+                val enrichedApps = appScanner.enrichSelectedAppsIcons(selectedApps)
+                val enrichedMap = enrichedApps.associateBy { it.appKey }
+                _uiState.update { state -> state.copy(apps = state.apps.map { enrichedMap[it.appKey] ?: it }) }
+                val appEstimatedTotal = enrichedApps.sumOf { app ->
+                    val scope = resolvedScopes[app.appKey] ?: AppBackupScope()
+                    (if (scope.includeApk) app.apkSizeBytes.coerceAtLeast(0L) else 0L) +
+                        (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
+                }
+                val batchEstimatedTotalBytes = appEstimatedTotal
+
+                fun currentBatchProgressFraction(): Float {
+                    // Read active items first: an item that becomes terminal during this snapshot
+                    // is then excluded, so its contribution can never be counted twice.
+                    val activeSnapshot = inProgressFractions.toMap()
+                    val terminalKeys = completed.toSet() + failed.keys.toSet()
+                    val activeFraction = activeSnapshot.entries
+                        .filterNot { it.key in terminalKeys }
+                        .sumOf { it.value.toDouble() }
+                    return ((terminalKeys.size + activeFraction) / totalItemsCount.coerceAtLeast(1))
+                        .toFloat()
+                        .coerceIn(0f, 1f)
+                }
+
+                fun syncBatchProgress() {
+                    _uiState.update { state ->
+                        state.copy(
+                            activeBackup = state.activeBackup.copy(
+                                batchProgressFraction = maxOf(
+                                    state.activeBackup.batchProgressFraction,
+                                    currentBatchProgressFraction()
+                                ),
+                                completedPackages = completed.toSet(),
+                                failedPackages = failed.toMap()
+                            )
+                        )
                     }
+                }
 
-                    // 若上一应用打包完成后已并发预热当前应用，直接复用其暂存结果
-                    val preStaged = nextStagingDeferred?.await()
-                    nextStagingDeferred = null
+                suspend fun recordFailure(
+                    appKey: String,
+                    packageName: String,
+                    appName: String,
+                    userId: Int,
+                    userLabel: String,
+                    reason: String
+                ) {
+                    val safeReason = reason.ifBlank { "未知错误" }
+                    failed[appKey] = safeReason
+                    completed.remove(appKey)
+                    inProgressFractions.remove(appKey)
+                    val failure = BackupFailureRecord(
+                        appKey = appKey,
+                        packageName = packageName,
+                        appName = appName,
+                        userId = userId,
+                        userLabel = userLabel,
+                        sessionId = sessionId,
+                        sessionLabel = sessionLabel,
+                        createdAtEpochMs = System.currentTimeMillis(),
+                        backupMode = settings.mode,
+                        reason = safeReason,
+                        possibleCause = possibleCauseFor(safeReason)
+                    )
+                    val persistedFailures = try {
+                        failureStore.upsert(failure).also {
+                            transientFailures.remove(sessionId to appKey)
+                        }
+                    } catch (error: Exception) {
+                        if (error is CancellationException) throw error
+                        transientFailures[sessionId to appKey] = failure
+                        _uiState.update {
+                            it.copy(toastMessage = "失败明细暂时无法写入本地索引，当前仍保留在备份记录中：${error.message ?: "存储错误"}")
+                        }
+                        _uiState.value.backupFailures
+                    }
+                    updateFailureState(mergeTransientFailures(persistedFailures))
+                    syncBatchProgress()
+                }
 
-                    val currentScope = resolvedScopes[app.appKey] ?: AppBackupScope()
-                    val nextApp = enrichedApps.getOrNull(idx + 1)
-                    val nextScope = nextApp?.let { resolvedScopes[it.appKey] ?: AppBackupScope() }
+                suspend fun executeApp(app: AppItem, index: Int) {
+                    if (cancelFlag.exists()) {
+                        cancelled.set(true)
+                        return
+                    }
+                    val key = app.appKey
+                    inProgressFractions[key] = 0f
                     val outcome = pipelineRepository.backupSingleApp(
                         app = app,
-                        index = idx + 1,
+                        index = index,
                         totalApps = totalItemsCount,
                         settings = settings,
                         effectivePassphrase = effectivePassphrase,
@@ -628,50 +756,107 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         failedPackages = failed.toMap(),
                         sessionId = sessionId,
                         sessionLabel = sessionLabel,
-                        scope = currentScope,
-                        preStaged = preStaged,
-                        onPackingComplete = {
-                            if (nextApp != null && !cancelFlag.exists() && nextStagingDeferred == null) {
-                                nextStagingDeferred = async(Dispatchers.IO) {
-                                    pipelineRepository.prepareAppStaging(
-                                        nextApp,
-                                        settings,
-                                        nextScope ?: AppBackupScope()
-                                    )
-                                }
-                            }
-                        },
+                        scope = resolvedScopes[key] ?: AppBackupScope(),
                         onStateUpdate = { activeState ->
-                            _uiState.update { it.copy(activeBackup = activeState) }
+                            val reportedFraction = activeState.progressFraction.coerceIn(0f, 1f)
+                            inProgressFractions.compute(key) { _, previous ->
+                                maxOf(previous ?: 0f, reportedFraction)
+                            }
+                            val completedSnapshot = completed.toSet()
+                            val failedSnapshot = failed.toMap()
+                            _uiState.update {
+                                it.copy(
+                                    activeBackup = activeState.copy(
+                                        batchProgressFraction = maxOf(
+                                            it.activeBackup.batchProgressFraction,
+                                            currentBatchProgressFraction()
+                                        ),
+                                        completedPackages = completedSnapshot,
+                                        failedPackages = failedSnapshot
+                                    )
+                                )
+                            }
                         }
                     )
-
-                    if (outcome.cancelled) {
-                        cancelled = true
-                        break
-                    } else if (outcome.record != null) {
-                        completed.add(app.appKey)
-                        batchProcessedBytes += outcome.sourceBytesProcessed.coerceAtLeast(0L)
-                        batchCompressedBytes += outcome.record.archiveSizeBytes.coerceAtLeast(0L)
-                        val updatedArchives = catalogStore.loadRecords(pruneMissing = true)
-                        updateArchivesState(updatedArchives)
-                    } else {
-                        failed[app.appKey] = outcome.error ?: "未知错误"
+                    when {
+                        outcome.cancelled -> cancelled.set(true)
+                        outcome.record != null -> {
+                            inProgressFractions.remove(key)
+                            completed.add(key)
+                            failed.remove(key)
+                            processedBytes.addAndGet(outcome.sourceBytesProcessed.coerceAtLeast(0L))
+                            compressedBytes.addAndGet(outcome.record.archiveSizeBytes.coerceAtLeast(0L))
+                            transientFailures.remove(sessionId to key)
+                            val remainingFailures = runCatching { failureStore.remove(sessionId, key) }
+                                .getOrElse { error ->
+                                    if (error is CancellationException) throw error
+                                    _uiState.update {
+                                        it.copy(toastMessage = "已完成备份，但旧失败明细暂时无法从索引移除：${error.message ?: "存储错误"}")
+                                    }
+                                    _uiState.value.backupFailures
+                                }
+                            updateFailureState(mergeTransientFailures(remainingFailures))
+                            syncBatchProgress()
+                        }
+                        else -> recordFailure(
+                            appKey = key,
+                            packageName = app.packageName,
+                            appName = app.appName,
+                            userId = app.userId,
+                            userLabel = app.userLabel,
+                            reason = outcome.error ?: "未知错误"
+                        )
                     }
                 }
 
-                // 在同一批次 sessionId 下顺序打包所有勾选的扩展数据项（享受增量/去重/加密/FTP 统一管线）
-                if (!cancelled) {
-                    for ((extIdx, extType) in selectedExtended.withIndex()) {
+                // Only known-small items are grouped; unknown sizes and apps at/above 100 MiB stay serial.
+                val appBatches = buildBackupBatches(enrichedApps, resolvedScopes)
+                for (batch in appBatches) {
+                    if (cancelFlag.exists()) {
+                        cancelled.set(true)
+                        break
+                    }
+                    coroutineScope {
+                        batch.map { app ->
+                            val itemIndex = enrichedApps.indexOf(app) + 1
+                            async { executeApp(app, itemIndex) }
+                        }.awaitAll()
+                    }
+                    if (cancelFlag.exists()) cancelled.set(true)
+                    val terminalItems = completed.size + failed.size
+                    _uiState.update { state ->
+                        state.copy(
+                            activeBackup = state.activeBackup.copy(
+                                currentIndex = terminalItems.coerceAtMost(totalItemsCount),
+                                completedPackages = completed.toSet(),
+                                failedPackages = failed.toMap(),
+                                batchProgressFraction = maxOf(
+                                    state.activeBackup.batchProgressFraction,
+                                    currentBatchProgressFraction()
+                                ),
+                                statusMessage = "已处理 $terminalItems/$totalItemsCount 个应用"
+                            )
+                        )
+                    }
+                    updateArchivesState(
+                        records = catalogStore.loadRecords(pruneMissing = true),
+                        failures = mergeTransientFailures(failureStore.loadRecords())
+                    )
+                    if (cancelled.get()) break
+                }
+
+                // Extended personal data items remain sequential and share this batch's failure group.
+                if (!cancelled.get()) {
+                    for ((extIndex, extType) in selectedExtended.withIndex()) {
                         if (cancelFlag.exists()) {
-                            cancelled = true
+                            cancelled.set(true)
                             break
                         }
-                        val itemIndex = enrichedApps.size + extIdx + 1
-                        val extKey = "0:ext.${extType.name.lowercase()}"
+                        val key = "0:ext.${extType.name.lowercase()}"
+                        inProgressFractions[key] = 0f
                         val outcome = pipelineRepository.backupExtendedDataItem(
                             type = extType,
-                            index = itemIndex,
+                            index = enrichedApps.size + extIndex + 1,
                             totalItems = totalItemsCount,
                             settings = settings,
                             effectivePassphrase = effectivePassphrase,
@@ -681,64 +866,147 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             sessionId = sessionId,
                             sessionLabel = sessionLabel,
                             onStateUpdate = { activeState ->
-                                _uiState.update { it.copy(activeBackup = activeState) }
+                                val reportedFraction = activeState.progressFraction.coerceIn(0f, 1f)
+                                inProgressFractions.compute(key) { _, previous ->
+                                    maxOf(previous ?: 0f, reportedFraction)
+                                }
+                                _uiState.update {
+                                    it.copy(
+                                        activeBackup = activeState.copy(
+                                            batchProgressFraction = maxOf(
+                                                it.activeBackup.batchProgressFraction,
+                                                currentBatchProgressFraction()
+                                            ),
+                                            completedPackages = completed.toSet(),
+                                            failedPackages = failed.toMap()
+                                        )
+                                    )
+                                }
                             }
                         )
-                        if (outcome.cancelled) {
-                            cancelled = true
-                            break
-                        } else if (outcome.record != null) {
-                            completed.add(extKey)
-                            batchProcessedBytes += outcome.sourceBytesProcessed.coerceAtLeast(0L)
-                            batchCompressedBytes += outcome.record.archiveSizeBytes.coerceAtLeast(0L)
-                            val updatedArchives = catalogStore.loadRecords(pruneMissing = true)
-                            updateArchivesState(updatedArchives)
-                        } else {
-                            failed[extKey] = outcome.error ?: "未知错误"
+                        when {
+                            outcome.cancelled -> {
+                                cancelled.set(true)
+                                break
+                            }
+                            outcome.record != null -> {
+                                inProgressFractions.remove(key)
+                                completed.add(key)
+                                failed.remove(key)
+                                processedBytes.addAndGet(outcome.sourceBytesProcessed.coerceAtLeast(0L))
+                                compressedBytes.addAndGet(outcome.record.archiveSizeBytes.coerceAtLeast(0L))
+                                transientFailures.remove(sessionId to key)
+                                val remainingFailures = runCatching { failureStore.remove(sessionId, key) }
+                                    .getOrElse { error ->
+                                        if (error is CancellationException) throw error
+                                        _uiState.value.backupFailures
+                                    }
+                                updateFailureState(mergeTransientFailures(remainingFailures))
+                                syncBatchProgress()
+                            }
+                            else -> recordFailure(
+                                appKey = key,
+                                packageName = "io.cratebackup.extended.${extType.name.lowercase()}",
+                                appName = extType.label,
+                                userId = 0,
+                                userLabel = "设备数据",
+                                reason = outcome.error ?: "未知错误"
+                            )
                         }
+                        updateArchivesState(
+                            catalogStore.loadRecords(pruneMissing = true),
+                            mergeTransientFailures(failureStore.loadRecords())
+                        )
                     }
                 }
 
                 val elapsedSec = ((System.currentTimeMillis() - batchStartMs).coerceAtLeast(1L)) / 1000.0
-                val avgSpeed = if (batchProcessedBytes > 0L) {
-                    (batchProcessedBytes / elapsedSec).toLong()
-                } else {
-                    0L
-                }
-                val batchTotalBytes = batchProcessedBytes.coerceAtLeast(batchEstimatedTotalBytes)
-
+                val processed = processedBytes.get()
                 val terminalState = buildBatchTerminalState(
                     totalApps = totalItemsCount,
                     completedPackages = completed.toSet(),
                     failedPackages = failed.toMap(),
-                    cancelled = cancelled,
-                    batchProcessedBytes = batchProcessedBytes,
-                    batchTotalBytes = batchTotalBytes,
-                    batchCompressedBytes = batchCompressedBytes,
-                    avgSpeedBytesPerSec = avgSpeed,
+                    cancelled = cancelled.get(),
+                    batchProcessedBytes = processed,
+                    batchTotalBytes = maxOf(processed, batchEstimatedTotalBytes),
+                    batchCompressedBytes = compressedBytes.get(),
+                    avgSpeedBytesPerSec = if (processed > 0L) (processed / elapsedSec).toLong() else 0L,
                     fallbackState = _uiState.value.activeBackup
                 )
-
+                updateArchivesState(
+                    catalogStore.loadRecords(pruneMissing = true),
+                    mergeTransientFailures(failureStore.loadRecords())
+                )
+                _uiState.update { state -> state.copy(activeBackup = terminalState, toastMessage = terminalState.statusMessage) }
+                terminalStateWritten = true
+                CrateBackupWidgetProvider.requestUpdate(getApplication())
+            } catch (cancel: CancellationException) {
+                cancelled.set(true)
+                throw cancel
+            } catch (error: Exception) {
+                val reason = error.message ?: "备份任务意外中断"
+                val (records, storedFailures) = withContext(NonCancellable + Dispatchers.IO) {
+                    val latestRecords = runCatching { catalogStore.loadRecords(pruneMissing = true) }.getOrNull()
+                    val latestFailures = runCatching { failureStore.loadRecords() }.getOrNull()
+                    latestRecords to latestFailures
+                }
+                if (records != null) {
+                    updateArchivesState(
+                        records,
+                        mergeTransientFailures(storedFailures ?: _uiState.value.backupFailures)
+                    )
+                } else if (storedFailures != null) {
+                    updateFailureState(mergeTransientFailures(storedFailures))
+                }
                 _uiState.update { state ->
                     state.copy(
-                        activeBackup = terminalState,
-                        toastMessage = terminalState.statusMessage
+                        activeBackup = state.activeBackup.copy(
+                            isRunning = false,
+                            stage = BackupStage.FAILED,
+                            completedPackages = completed.toSet(),
+                            failedPackages = failed.toMap(),
+                            statusMessage = "备份任务中断：$reason"
+                        ),
+                        toastMessage = "备份任务中断：$reason"
                     )
                 }
-                CrateBackupWidgetProvider.requestUpdate(getApplication())
+                terminalStateWritten = true
             } finally {
-                // 若因取消或异常提前退出，清理可能已在后台预热完成的下一应用暂存目录
-                nextStagingDeferred?.let { deferred ->
-                    if (deferred.isCompleted && !deferred.isCancelled) {
-                        runCatching { deferred.await().cleanup() }
-                    } else {
-                        deferred.cancel()
+                val wasCancelled = cancelFlag.exists() || cancelled.get()
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.IO) { cancelFlag.delete() }
+                    currentCancelFlagFile = null
+                    if (!terminalStateWritten) {
+                        _uiState.update { state ->
+                            if (!state.activeBackup.isRunning) state else state.copy(
+                                activeBackup = state.activeBackup.copy(
+                                    isRunning = false,
+                                    stage = if (wasCancelled) BackupStage.CANCELLED else BackupStage.FAILED,
+                                    statusMessage = if (wasCancelled) "备份已取消" else "备份任务未完成"
+                                )
+                            )
+                        }
                     }
+                    sendTerminalNotificationOnce()
                 }
-                withContext(Dispatchers.IO) {
-                    cancelFlag.delete()
+            }
+        }
+        backupJob?.invokeOnCompletion { cause ->
+            if (!finishNotificationSent.get()) {
+                val wasCancelled = cause is CancellationException || cancelFlag.exists()
+                _uiState.update { state ->
+                    if (!state.activeBackup.isRunning) state else state.copy(
+                        activeBackup = state.activeBackup.copy(
+                            isRunning = false,
+                            stage = if (wasCancelled) BackupStage.CANCELLED else BackupStage.FAILED,
+                            statusMessage = if (wasCancelled) "备份已取消" else "备份任务未能完成"
+                        ),
+                        toastMessage = if (wasCancelled) "备份已取消" else "备份任务未能完成"
+                    )
                 }
-                currentCancelFlagFile = null
+                runCatching { cancelFlag.delete() }
+                if (currentCancelFlagFile == cancelFlag) currentCancelFlagFile = null
+                sendTerminalNotificationOnce()
             }
         }
     }
@@ -770,25 +1038,138 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @param passphrase 可选解密口令（严禁输出到日志）。
      */
     fun verifyArchive(archive: ArchiveRecord, passphrase: String? = null) {
-        viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(
-                    archives = state.archives.map {
-                        if (it.id == archive.id) it.copy(verifiedState = VerifyState.VERIFYING) else it
-                    }
+        startVerification(listOf(archive), passphrase)
+    }
+
+    /** Start one verification job for a batch, reporting byte-weighted progress to the dialog. */
+    private fun startVerification(archives: List<ArchiveRecord>, passphrase: String?) {
+        if (archives.isEmpty() || verificationJob?.isActive == true) return
+        val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
+            ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+        val totalBytes = archives.sumOf { it.archiveSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
+        val completedBytes = AtomicLong(0L)
+
+        _uiState.update { state ->
+            state.copy(
+                archives = state.archives.map { record ->
+                    if (archives.any { it.id == record.id }) record.copy(verifiedState = VerifyState.VERIFYING) else record
+                },
+                verification = VerificationUiState(
+                    isRunning = true,
+                    dialogVisible = true,
+                    totalCount = archives.size,
+                    statusMessage = "准备校验归档…"
                 )
-            }
+            )
+        }
 
-            val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
-                ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-
-            val outcome = pipelineRepository.verifyArchive(archive, effectivePassphrase)
-            val refreshed = catalogStore.loadRecords(pruneMissing = true)
-            updateArchivesState(refreshed)
-            _uiState.update { state ->
-                state.copy(toastMessage = outcome.message)
+        verificationJob = viewModelScope.launch {
+            var validCount = 0
+            var invalidCount = 0
+            var completedCount = 0
+            try {
+                for (archive in archives) {
+                    val itemBytes = archive.archiveSizeBytes.coerceAtLeast(1L)
+                    val itemProgress = AtomicLong(0L)
+                    _uiState.update { state ->
+                        state.copy(verification = state.verification.copy(
+                            currentAppName = archive.appName,
+                            statusMessage = "正在校验 " + archive.appName
+                        ))
+                    }
+                    val outcome = runCatching {
+                        pipelineRepository.verifyArchive(archive, effectivePassphrase) { bytesProcessed, totalArchiveBytes ->
+                            val denominator = maxOf(itemBytes, totalArchiveBytes).coerceAtLeast(1L)
+                            val currentBytes = bytesProcessed.coerceIn(0L, denominator)
+                            val monotonicBytes = itemProgress.updateAndGet { previous -> maxOf(previous, currentBytes) }
+                            val overall = ((completedBytes.get() + monotonicBytes).toDouble() / totalBytes)
+                                .toFloat().coerceIn(0f, 1f)
+                            _uiState.update { state ->
+                                state.copy(verification = state.verification.copy(
+                                    progressFraction = overall,
+                                    statusMessage = "正在校验 " + archive.appName + " · " + (overall * 100).toInt() + "%"
+                                ))
+                            }
+                        }
+                    }.getOrElse { error ->
+                        if (error is CancellationException) throw error
+                        runCatching { catalogStore.updateVerifyState(archive.id, VerifyState.CORRUPTED) }
+                        io.cratebackup.app.data.VerifyOutcome(
+                            verifyState = VerifyState.CORRUPTED,
+                            message = error.message?.takeIf { it.isNotBlank() } ?: "校验失败，归档无法读取"
+                        )
+                    }
+                    if (outcome.verifyState == VerifyState.VALID) validCount++ else invalidCount++
+                    completedCount++
+                    completedBytes.addAndGet(itemBytes)
+                    val fraction = if (completedCount == archives.size) 1f else
+                        (completedBytes.get().toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
+                    _uiState.update { state ->
+                        state.copy(verification = state.verification.copy(
+                            completedCount = completedCount,
+                            progressFraction = fraction,
+                            validCount = validCount,
+                            invalidCount = invalidCount,
+                            statusMessage = "已校验 $completedCount / " + archives.size + " 个归档"
+                        ))
+                    }
+                }
+                val summary = if (invalidCount == 0) {
+                    "完整性校验通过：" + validCount + " 个归档完好"
+                } else {
+                    "完整性校验完成：" + validCount + " 个完好，" + invalidCount + " 个损坏或无法读取"
+                }
+                val refreshed = catalogStore.loadRecords(pruneMissing = true)
+                updateArchivesState(refreshed)
+                _uiState.update { state ->
+                    state.copy(
+                        verification = state.verification.copy(
+                            isRunning = false,
+                            completedCount = completedCount,
+                            progressFraction = 1f,
+                            currentAppName = "",
+                            statusMessage = summary,
+                            validCount = validCount,
+                            invalidCount = invalidCount
+                        ),
+                        toastMessage = summary
+                    )
+                }
+            } catch (error: Exception) {
+                if (error is CancellationException) {
+                    _uiState.update { state ->
+                        state.copy(verification = state.verification.copy(
+                            isRunning = false,
+                            statusMessage = "完整性校验已取消"
+                        ))
+                    }
+                    throw error
+                }
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: "读取归档索引失败"
+                val summary = "完整性校验未能完成：" + detail
+                _uiState.update { state ->
+                    state.copy(
+                        verification = state.verification.copy(
+                            isRunning = false,
+                            currentAppName = "",
+                            statusMessage = summary,
+                            validCount = validCount,
+                            invalidCount = invalidCount
+                        ),
+                        toastMessage = summary
+                    )
+                }
+                runCatching { updateArchivesState(catalogStore.loadRecords(pruneMissing = true)) }
             }
         }
+    }
+
+    fun hideVerificationDialog() {
+        _uiState.update { it.copy(verification = it.verification.copy(dialogVisible = false)) }
+    }
+
+    fun showVerificationDialog() {
+        _uiState.update { it.copy(verification = it.verification.copy(dialogVisible = true)) }
     }
 
     /**
@@ -1027,25 +1408,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun verifySessionArchives(sessionId: String, passphrase: String? = null) {
         val session = _uiState.value.backupSessions.firstOrNull { it.sessionId == sessionId } ?: return
-        val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
-            ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-
-        viewModelScope.launch {
-            var validCount = 0
-            var invalidCount = 0
-            for (archive in session.archives) {
-                val outcome = pipelineRepository.verifyArchive(archive, effectivePassphrase)
-                if (outcome.verifyState == VerifyState.VALID) validCount++ else invalidCount++
-            }
-            val refreshed = catalogStore.loadRecords(pruneMissing = true)
-            updateArchivesState(refreshed)
-            val summary = if (invalidCount == 0) {
-                "批次校验通过：全部 $validCount 个归档文件完好"
-            } else {
-                "批次校验完成：$validCount 个完好，$invalidCount 个损坏或密码错误"
-            }
-            _uiState.update { it.copy(toastMessage = summary) }
-        }
+        startVerification(session.archives, passphrase)
     }
 
     /**
@@ -1057,7 +1420,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val session = _uiState.value.backupSessions.firstOrNull { it.sessionId == sessionId } ?: return
         val unlocked = session.archives.filterNot { it.isLocked }
         val lockedCount = session.archives.size - unlocked.size
-        if (unlocked.isEmpty()) {
+        if (unlocked.isEmpty() && session.failedApps.isEmpty()) {
             _uiState.update { it.copy(toastMessage = "该批次全部归档均已锁定防误删，请先解锁后再删除") }
             return
         }
@@ -1066,7 +1429,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             for (archive in unlocked) {
                 latest = pipelineRepository.deleteArchive(archive)
             }
-            updateArchivesState(latest)
+            updateArchivesState(latest, failureStore.removeSession(sessionId))
             val msg = if (lockedCount > 0) {
                 "已删除 ${unlocked.size} 个归档，保留 $lockedCount 个已锁定快照"
             } else {
@@ -1471,7 +1834,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (enabled) {
             KeepAliveForegroundService.start(app)
-        } else {
+        } else if (backupJob?.isActive != true && !_uiState.value.activeBackup.isRunning) {
             KeepAliveForegroundService.stop(app)
         }
         viewModelScope.launch {
@@ -2638,18 +3001,31 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
          * @param archives 平铺的归档记录列表。
          * @return 按 [BackupSession.createdAtEpochMs] 降序排列的批次会话列表。
          */
-        fun groupArchivesIntoSessions(archives: List<ArchiveRecord>): List<BackupSession> {
-            if (archives.isEmpty()) return emptyList()
+        fun groupArchivesIntoSessions(
+            archives: List<ArchiveRecord>,
+            failures: List<BackupFailureRecord> = emptyList()
+        ): List<BackupSession> {
+            if (archives.isEmpty() && failures.isEmpty()) return emptyList()
             val grouped = archives.groupBy { record ->
                 record.sessionId.ifBlank { legacyDayBucket(record.createdAtEpochMs) }
             }
-            return grouped.map { (bucketId, items) ->
+            val failedBySession = failures.groupBy { it.sessionId }
+            val sessionIds = grouped.keys + failedBySession.keys
+            return sessionIds.map { bucketId ->
+                val items = grouped[bucketId].orEmpty()
+                val failedItems = failedBySession[bucketId].orEmpty().sortedByDescending { it.createdAtEpochMs }
                 val sortedItems = items.sortedByDescending { it.createdAtEpochMs }
-                val latestEpoch = sortedItems.first().createdAtEpochMs
+                val latestEpoch = maxOf(
+                    sortedItems.firstOrNull()?.createdAtEpochMs ?: 0L,
+                    failedItems.firstOrNull()?.createdAtEpochMs ?: 0L
+                )
                 val label = sortedItems.firstNotNullOfOrNull { it.sessionLabel.takeIf(String::isNotBlank) }
+                    ?: failedItems.firstNotNullOfOrNull { it.sessionLabel.takeIf(String::isNotBlank) }
                     ?: formatLegacyDayLabel(latestEpoch)
-                val primaryMode = if (sortedItems.any { it.backupMode == BackupMode.ROOT }) {
+                val primaryMode = if (sortedItems.any { it.backupMode == BackupMode.ROOT } || failedItems.any { it.backupMode == BackupMode.ROOT }) {
                     BackupMode.ROOT
+                } else if (sortedItems.any { it.backupMode == BackupMode.SHIZUKU } || failedItems.any { it.backupMode == BackupMode.SHIZUKU }) {
+                    BackupMode.SHIZUKU
                 } else {
                     BackupMode.NON_ROOT
                 }
@@ -2660,9 +3036,58 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     backupMode = primaryMode,
                     archives = sortedItems,
                     totalSizeBytes = sortedItems.sumOf { it.archiveSizeBytes.coerceAtLeast(0L) },
-                    encryptedCount = sortedItems.count { it.encrypted }
+                    encryptedCount = sortedItems.count { it.encrypted },
+                    failedApps = failedItems
                 )
             }.sortedByDescending { it.createdAtEpochMs }
+        }
+
+        /** Group consecutive small apps into bounded batches; a large or unknown item is always isolated. */
+        fun buildBackupBatches(
+            apps: List<AppItem>,
+            scopes: Map<String, AppBackupScope>,
+            allowSmallAppParallelism: Boolean = true,
+            maxParallel: Int = 3
+        ): List<List<AppItem>> {
+            val batches = mutableListOf<List<AppItem>>()
+            val pending = mutableListOf<AppItem>()
+            fun flush() {
+                if (pending.isNotEmpty()) {
+                    batches.add(pending.toList())
+                    pending.clear()
+                }
+            }
+            val limit = maxParallel.coerceIn(1, 4)
+            for (app in apps) {
+                val scope = scopes[app.appKey] ?: AppBackupScope()
+                val knownSize = (!scope.includeApk || app.apkSizeBytes > 0L) &&
+                    (!scope.includeData || app.dataSizeBytes >= 0L)
+                val size = (if (scope.includeApk) app.apkSizeBytes.coerceAtLeast(0L) else 0L) +
+                    (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
+                val small = allowSmallAppParallelism && knownSize && size < 100L * 1024L * 1024L
+                if (small) {
+                    pending.add(app)
+                    if (pending.size >= limit) flush()
+                } else {
+                    flush()
+                    batches.add(listOf(app))
+                }
+            }
+            flush()
+            return batches
+        }
+
+        fun possibleCauseFor(reason: String): String {
+            val value = reason.lowercase(Locale.ROOT)
+            return when {
+                value.contains("no space") || value.contains("空间不足") || value.contains("enospc") -> "备份目录或暂存目录空间不足，请清理空间后重试。"
+                value.contains("permission") || value.contains("denied") || value.contains("权限") || value.contains("eacces") -> "可能未授予 Root、Shizuku 或目录访问权限，请检查授权。"
+                value.contains("password") || value.contains("passphrase") || value.contains("口令") || value.contains("decrypt") -> "加密口令不正确或当前加密设置不可用，请检查口令。"
+                value.contains("not found") || value.contains("no such file") || value.contains("未能采集") || value.contains("不存在") -> "应用可能已卸载、数据目录不可读，或本次未选择可访问的备份内容。"
+                value.contains("timeout") || value.contains("超时") -> "文件访问、Root 命令或外部存储响应超时，请检查设备负载与存储连接。"
+                value.contains("native") || value.contains("原生") || value.contains("rust") -> "原生备份引擎加载或执行失败，请检查安装包是否与设备架构匹配。"
+                else -> "可能由目录访问失败、存储空间不足或应用数据变化引起，请按错误信息检查后重试。"
+            }
         }
 
         /**
@@ -2748,7 +3173,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 speedBytesPerSec = if (isCompleted) avgSpeedBytesPerSec else fallbackState.speedBytesPerSec,
                 statusMessage = summaryMessage,
                 completedPackages = completedPackages,
-                failedPackages = failedPackages
+                failedPackages = failedPackages,
+                batchProgressFraction = if (cancelled) fallbackState.batchProgressFraction else 1f
             )
         }
 
