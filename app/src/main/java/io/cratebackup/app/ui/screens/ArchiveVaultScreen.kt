@@ -124,7 +124,7 @@ fun ArchiveVaultScreen(
             },
             text = {
                 Text(
-                    text = "将永久删除「${deleteTarget.label}」内的 ${deleteTarget.archives.size} 个归档文件（共 ${formatBytes(deleteTarget.totalSizeBytes)}），操作不可撤销。",
+                text = "将永久删除「${deleteTarget.label}」内的 ${deleteTarget.archives.size} 个归档文件及 ${deleteTarget.failedApps.size} 条失败记录（共 ${formatBytes(deleteTarget.totalSizeBytes)}），操作不可撤销。",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -313,7 +313,11 @@ private fun BackupSessionCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${session.archives.size} 个应用 · 共 ${formatBytes(session.totalSizeBytes)} · ${formatTimestamp(session.createdAtEpochMs)}",
+                        text = buildString {
+                            append("${session.archives.size} 个归档")
+                            if (session.failedApps.isNotEmpty()) append(" · ${session.failedApps.size} 个失败")
+                            append(" · 共 ${formatBytes(session.totalSizeBytes)} · ${formatTimestamp(session.createdAtEpochMs)}")
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -374,6 +378,15 @@ private fun BackupSessionCard(
                         )
                     }
                 }
+                if (previewApps.isEmpty() && session.failedApps.isNotEmpty()) {
+                    Text(
+                        text = "${session.failedApps.size} 个应用备份失败",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.Bold
+                        )
+                    )
+                }
             }
 
             // 批次特性标签行。
@@ -412,7 +425,7 @@ private fun BackupSessionCard(
                         containerColor = CrateColors.TapeAmber
                     )
                 }
-                if (verifiedValidCount == session.archives.size && session.archives.isNotEmpty()) {
+                if (verifiedValidCount == session.archives.size && session.archives.isNotEmpty() && session.failedApps.isEmpty()) {
                     CartoonChip(
                         text = "全部文件完好",
                         icon = Icons.Rounded.Verified,
@@ -430,7 +443,7 @@ private fun BackupSessionCard(
                 CartoonButton(
                     text = if (verifyingAny) "校验中..." else "完整性校验",
                     leadingIcon = Icons.Rounded.Verified,
-                    enabled = !verifyingAny,
+                    enabled = !verifyingAny && session.archives.isNotEmpty(),
                     containerColor = CrateColors.KraftPaperSurface,
                     modifier = Modifier.weight(1f),
                     onClick = onVerifyClick
@@ -438,6 +451,7 @@ private fun BackupSessionCard(
                 CartoonButton(
                     text = "查看并恢复",
                     leadingIcon = Icons.Rounded.Restore,
+                    enabled = session.archives.isNotEmpty() || session.failedApps.isNotEmpty(),
                     containerColor = CrateColors.TapeAmber,
                     modifier = Modifier.weight(1f),
                     onClick = onOpenClick

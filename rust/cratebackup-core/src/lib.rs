@@ -38,7 +38,8 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::archive::{
-        create_backup, restore_backup, select_effective_zstd_level, verify_archive, PlannedEntry,
+        create_backup, restore_backup, select_effective_zstd_level, verify_archive,
+        verify_archive_with_progress, PlannedEntry,
     };
     use crate::archive_browser::{archive_extract_file, archive_list_entries};
     use crate::benchmark::run_benchmark_suite;
@@ -185,6 +186,101 @@ mod tests {
                 .len(),
             180 * 1024
         );
+    }
+
+    /// 跨越 8 MiB 哈希批次时，摘要必须与原始 BLAKE3 一致，且只在完整校验成功后发完成事件。
+    #[test]
+    fn test_parallel_verify_progress_across_buffers() {
+        use rand::{RngCore, SeedableRng};
+
+        let temp = TempDir::new().expect("tempdir");
+        let source = temp.path().join("random.bin");
+        let mut payload = vec![0u8; 9 * 1024 * 1024 + 137];
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut payload);
+        fs::write(&source, payload).expect("write incompressible payload");
+
+        for passphrase in [None, Some("parallel-verify-password")] {
+            let archive_path = temp.path().join(if passphrase.is_some() {
+                "parallel-encrypted.cbak"
+            } else {
+                "parallel-plain.cbak"
+            });
+            let created = create_backup(
+                r#"{"package":"io.cratebackup.parallel"}"#,
+                &[source.to_string_lossy().to_string()],
+                &["data/random.bin".to_string()],
+                &archive_path.to_string_lossy(),
+                1,
+                passphrase,
+                "",
+                &mut NoopProgressCallback,
+            )
+            .expect("create archive");
+            let bytes = fs::read(&archive_path).expect("read archive");
+            assert!(bytes.len() > 8 * 1024 * 1024);
+            let expected = blake3::hash(&bytes).to_hex().to_string();
+            assert_eq!(created.blake3.as_deref(), Some(expected.as_str()));
+
+            let mut progress = RecordingProgress::new();
+            let verified = verify_archive_with_progress(
+                &archive_path.to_string_lossy(),
+                Some(&expected),
+                passphrase,
+                &mut progress,
+            )
+            .expect("parallel verification succeeds");
+            assert_eq!(verified.actual_blake3.as_deref(), Some(expected.as_str()));
+            assert!(progress.events.len() > 3);
+            assert_eq!(progress.events.first().map(|event| event.2), Some(0));
+            for pair in progress.events.windows(2) {
+                assert!(pair[0].2 <= pair[1].2);
+                assert!(pair[1].2 <= pair[1].3);
+            }
+            assert_eq!(
+                progress.events.last().copied(),
+                Some((64, 64, bytes.len() as u64, bytes.len() as u64))
+            );
+
+            if let Some(password) = passphrase {
+                let mut wrong_pass_progress = RecordingProgress::new();
+                let error = verify_archive_with_progress(
+                    &archive_path.to_string_lossy(),
+                    Some(&expected),
+                    Some(&format!("{password}-wrong")),
+                    &mut wrong_pass_progress,
+                )
+                .expect_err("wrong passphrase must fail");
+                assert!(matches!(error, CoreError::AuthFailed(_)));
+                assert!(wrong_pass_progress.events.iter().all(|event| event.0 < 64));
+            }
+
+            let mut failed_progress = RecordingProgress::new();
+            let error = verify_archive_with_progress(
+                &archive_path.to_string_lossy(),
+                Some(&"0".repeat(64)),
+                passphrase,
+                &mut failed_progress,
+            )
+            .expect_err("wrong checksum must fail");
+            assert!(matches!(error, CoreError::ChecksumMismatch { .. }));
+            assert!(failed_progress.events.iter().all(|event| event.0 < 64));
+
+            OpenOptions::new()
+                .write(true)
+                .open(&archive_path)
+                .unwrap()
+                .set_len(bytes.len() as u64 - 32)
+                .unwrap();
+            let mut truncated_progress = RecordingProgress::new();
+            assert!(verify_archive_with_progress(
+                &archive_path.to_string_lossy(),
+                Some(&expected),
+                passphrase,
+                &mut truncated_progress,
+            )
+            .is_err());
+            assert!(truncated_progress.events.iter().all(|event| event.0 < 64));
+        }
     }
 
     /// 验证加密备份、正确口令校验与恢复，以及空口令/错误口令必须被 AEAD 拒绝。

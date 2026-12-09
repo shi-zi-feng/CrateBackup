@@ -9,6 +9,7 @@ import io.cratebackup.app.domain.ArchiveBrowserUiState
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
+import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BenchmarkUiState
 import io.cratebackup.app.domain.CloudUiState
@@ -18,6 +19,19 @@ import io.cratebackup.app.domain.FtpUiState
 import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.RestoreUiState
 import io.cratebackup.app.domain.SortDirection
+
+/** Progress and results for foreground or background archive integrity verification. */
+data class VerificationUiState(
+    val isRunning: Boolean = false,
+    val dialogVisible: Boolean = false,
+    val totalCount: Int = 0,
+    val completedCount: Int = 0,
+    val progressFraction: Float = 0f,
+    val currentAppName: String = "",
+    val statusMessage: String = "",
+    val validCount: Int = 0,
+    val invalidCount: Int = 0
+)
 
 /**
  * CrateBackup 全局界面状态快照（单一数据源）。
@@ -71,8 +85,10 @@ data class CrateBackupUiState(
     val sortDirection: SortDirection = SortDirection.DESC,
     val availableUsers: List<Pair<Int, String>> = listOf(0 to "主空间"),
     val activeBackup: ActiveBackupState = ActiveBackupState(),
+    val verification: VerificationUiState = VerificationUiState(),
     val archives: List<ArchiveRecord> = emptyList(),
     val backupSessions: List<BackupSession> = emptyList(),
+    val backupFailures: List<BackupFailureRecord> = emptyList(),
     val activeRestoreSessionId: String? = null,
     val selectedRestoreIds: Set<String> = emptySet(),
     val restoreState: RestoreUiState = RestoreUiState(),

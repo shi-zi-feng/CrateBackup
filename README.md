@@ -51,6 +51,8 @@ CrateBackup/
 
 需要安装 Rust 工具链、Android NDK 以及 Android 目标平台（`aarch64-linux-android`、`armv7-linux-androideabi`）：
 
+运行以下命令前，请将 NDK 中 `toolchains/llvm/prebuilt/<主机平台>/bin` 目录加入 `PATH`，供 Cargo 查找对应的 Android Clang 与 `llvm-ar`。
+
 ```bash
 cd rust/cratebackup-core
 

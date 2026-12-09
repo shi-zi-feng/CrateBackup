@@ -9,6 +9,8 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
@@ -39,6 +41,13 @@ const CDC_MASK_L: u64 = 0x0000_0000_0007_FFFF;
 
 /// 编译期生成的 256 项 Gear 哈希随机查找表（基于 SplitMix64 确定性派生）。
 const GEAR_TABLE: [u64; 256] = generate_gear_table();
+
+/// Process-wide counter gives simultaneous snapshot writers distinct temporary chunk filenames.
+static NEXT_CHUNK_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Only the final existence check and rename are serialized; chunk compression and writes remain
+/// concurrent. Unlike hard links, same-directory renames also work on Android external storage.
+static CHUNK_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
 /// 在编译期构造确定性 256 项 Gear 哈希表。
 const fn generate_gear_table() -> [u64; 256] {
@@ -389,11 +398,13 @@ pub fn cdc_create_snapshot(
                 }
                 let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
                     .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
-                let tmp = PathBuf::from(format!("{}.tmp", cpath.to_string_lossy()));
-                fs::write(&tmp, &compressed)?;
-                atomic_replace_file(&tmp, &cpath)?;
-                new_chunks = new_chunks.saturating_add(1);
-                new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
+                if publish_chunk(&cpath, &compressed)? {
+                    new_chunks = new_chunks.saturating_add(1);
+                    new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
+                } else {
+                    reused_chunks = reused_chunks.saturating_add(1);
+                    dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
+                }
             }
 
             chunk_hashes.push(hash_hex);
@@ -454,6 +465,63 @@ pub fn cdc_create_snapshot(
         error: None,
         cancelled: None,
     })
+}
+
+/// Create an exclusively owned, uniquely named temporary chunk file beside its final path.
+fn create_unique_chunk_temp(final_path: &Path) -> CoreResult<(PathBuf, File)> {
+    loop {
+        let id = NEXT_CHUNK_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = PathBuf::from(format!(
+            "{}.{}.{}.tmp",
+            final_path.to_string_lossy(),
+            std::process::id(),
+            id
+        ));
+        match File::options().write(true).create_new(true).open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Publish a complete compressed chunk without replacing a concurrently published identical hash.
+///
+/// The final name becomes visible only after a complete temporary file is synced and renamed.
+/// A short process-wide lock gives concurrent snapshot workers a single publisher without requiring
+/// hard-link support from FUSE/FAT storage. Another process may race the rename, but can only replace
+/// the final name with another complete representation of the same content-addressed chunk.
+fn publish_chunk(final_path: &Path, compressed_bytes: &[u8]) -> CoreResult<bool> {
+    let (temp_path, mut file) = create_unique_chunk_temp(final_path)?;
+    if let Err(error) = file.write_all(compressed_bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(error.into());
+    }
+    drop(file);
+    let result = commit_chunk_temp(&temp_path, final_path);
+    if !matches!(result, Ok(true)) {
+        // Reused chunks and failed commits both leave the uniquely owned temporary file behind.
+        let cleanup = fs::remove_file(&temp_path);
+        if result.is_ok() {
+            cleanup?;
+        }
+    }
+    result.map_err(Into::into)
+}
+
+fn commit_chunk_temp(temp_path: &Path, final_path: &Path) -> std::io::Result<bool> {
+    let _guard = CHUNK_PUBLISH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if final_path.try_exists()? {
+        return Ok(false);
+    }
+    match fs::rename(temp_path, final_path) {
+        Ok(()) => Ok(true),
+        // Windows rejects renaming over an existing destination. A writer in another process may
+        // have completed after our check; its complete chunk can be reused just like a local one.
+        Err(_) if final_path.try_exists()? => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3。
@@ -612,4 +680,82 @@ pub fn cdc_prune_vault(
         remaining_chunks: Some(remaining_chunks),
         error: None,
     })
+}
+
+#[cfg(test)]
+mod concurrent_publish_tests {
+    use super::{chunk_file_path, commit_chunk_temp, create_unique_chunk_temp, publish_chunk, read_and_verify_chunk};
+    use std::fs;
+    use std::io::Write;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn simultaneous_writers_publish_one_complete_verified_chunk() {
+        let temp = tempfile::TempDir::new().expect("create vault test directory");
+        let vault = temp.path();
+        let chunk = vec![0x5Au8; 2 * 1024 * 1024];
+        let digest = blake3::hash(&chunk).to_hex().to_string();
+        let final_path = chunk_file_path(vault, &digest).expect("derive chunk path");
+        fs::create_dir_all(final_path.parent().expect("chunk shard")).expect("create chunk shard");
+        let compressed = Arc::new(zstd::bulk::compress(&chunk, 3).expect("compress chunk"));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let writers: Vec<_> = (0..8)
+            .map(|_| {
+                let path = final_path.clone();
+                let bytes = Arc::clone(&compressed);
+                let start = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    start.wait();
+                    publish_chunk(&path, bytes.as_slice()).expect("publish chunk")
+                })
+            })
+            .collect();
+        let published = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("join writer"))
+            .filter(|did_publish| *did_publish)
+            .count();
+
+        assert_eq!(published, 1, "only one writer owns the shared chunk ID");
+        assert_eq!(read_and_verify_chunk(vault, &digest).expect("read published chunk"), chunk);
+        let chunk_files: Vec<_> = fs::read_dir(final_path.parent().expect("chunk shard"))
+            .expect("list chunk shard")
+            .map(|entry| entry.expect("read chunk entry").path())
+            .collect();
+        assert_eq!(chunk_files, vec![final_path]);
+    }
+
+    #[test]
+    fn existing_chunk_is_reused_without_replacing_its_compressed_bytes() {
+        let temp = tempfile::TempDir::new().expect("create vault test directory");
+        let chunk: Vec<_> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let digest = blake3::hash(&chunk).to_hex().to_string();
+        let final_path = chunk_file_path(temp.path(), &digest).expect("derive chunk path");
+        fs::create_dir_all(final_path.parent().expect("chunk shard")).expect("create chunk shard");
+        let first = zstd::bulk::compress(&chunk, 1).expect("compress initial chunk");
+        let later = zstd::bulk::compress(&chunk, 9).expect("compress racing chunk");
+
+        assert!(publish_chunk(&final_path, &first).expect("publish initial chunk"));
+        assert!(!publish_chunk(&final_path, &later).expect("reuse existing chunk"));
+        assert_eq!(fs::read(&final_path).expect("read stored bytes"), first);
+        assert_eq!(read_and_verify_chunk(temp.path(), &digest).expect("verify chunk"), chunk);
+        assert_eq!(fs::read_dir(final_path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn chunk_final_name_appears_only_after_complete_temp_is_committed() {
+        let temp = tempfile::TempDir::new().expect("create publication test directory");
+        let destination = temp.path().join("chunk.zst");
+        let (temp_path, mut file) = create_unique_chunk_temp(&destination).expect("create unique temp");
+        file.write_all(b"first half").expect("write partial chunk");
+        assert!(!destination.exists(), "readers cannot observe an incomplete chunk");
+        file.write_all(b" and second half").expect("finish chunk");
+        file.sync_all().expect("sync complete chunk");
+        drop(file);
+
+        assert!(commit_chunk_temp(&temp_path, &destination).expect("commit complete chunk"));
+        assert!(!temp_path.exists(), "rename consumes the temporary name");
+        assert_eq!(fs::read(destination).unwrap(), b"first half and second half");
+    }
 }

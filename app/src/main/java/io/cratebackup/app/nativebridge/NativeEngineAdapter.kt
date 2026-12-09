@@ -382,6 +382,14 @@ interface BackupNativeEngine {
         passphrase: String?
     ): NativeVerifyArchiveResult
 
+    /** 带字节进度的校验入口；旧的测试实现和替代引擎可继续实现三参数版本。 */
+    fun verifyArchive(
+        archivePath: String,
+        expectedBlake3: String?,
+        passphrase: String?,
+        callback: BackupProgressCallback?
+    ): NativeVerifyArchiveResult = verifyArchive(archivePath, expectedBlake3, passphrase)
+
     /**
      * 执行单归档解包还原。
      */
@@ -1127,16 +1135,32 @@ class DefaultRustNativeEngine : BackupNativeEngine {
         archivePath: String,
         expectedBlake3: String?,
         passphrase: String?
+    ): NativeVerifyArchiveResult = verifyArchive(archivePath, expectedBlake3, passphrase, null)
+
+    override fun verifyArchive(
+        archivePath: String,
+        expectedBlake3: String?,
+        passphrase: String?,
+        callback: BackupProgressCallback?
     ): NativeVerifyArchiveResult {
         if (!RustBackupBridge.isNativeLoaded) {
             return NativeVerifyArchiveResult(ok = false, valid = false, error = nativeUnavailableMessage())
         }
         return try {
-            val raw = RustBackupBridge.nativeVerifyArchive(
-                archivePath = archivePath,
-                expectedBlake3 = expectedBlake3?.takeIf { it.isNotEmpty() },
-                passphrase = passphrase?.takeIf { it.isNotEmpty() }
-            )
+            val raw = if (callback == null) {
+                RustBackupBridge.nativeVerifyArchive(
+                    archivePath = archivePath,
+                    expectedBlake3 = expectedBlake3?.takeIf { it.isNotEmpty() },
+                    passphrase = passphrase?.takeIf { it.isNotEmpty() }
+                )
+            } else {
+                RustBackupBridge.nativeVerifyArchiveWithProgress(
+                    archivePath = archivePath,
+                    expectedBlake3 = expectedBlake3?.takeIf { it.isNotEmpty() },
+                    passphrase = passphrase?.takeIf { it.isNotEmpty() },
+                    callback = callback
+                )
+            }
             RustJsonResultParser.parseVerifyArchive(raw)
         } catch (t: Throwable) {
             NativeVerifyArchiveResult(ok = false, valid = false, error = "调用原生校验失败: ${t.message ?: t.javaClass.simpleName}")
