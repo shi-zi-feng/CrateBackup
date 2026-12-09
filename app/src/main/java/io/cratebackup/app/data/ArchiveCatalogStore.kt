@@ -1,0 +1,234 @@
+package io.cratebackup.app.data
+
+import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.VerifyState
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 纸箱仓库归档索引持久化存储。
+ *
+ * 负责在指定目录中以显式 `Charsets.UTF_8` 读写 `cratebackup_catalog.json`，
+ * 采用“写入 `.tmp` 后原子重命名”策略避免中途断电导致索引损坏，并在加载时自动过滤已从磁盘移除的条目。
+ *
+ * @property indexFile 索引文件落盘路径。
+ */
+class ArchiveCatalogStore(private val indexFile: File) {
+
+    private val mutex = Mutex()
+
+    /**
+     * 读取当前已记录的所有归档条目，并按创建时间倒序返回。
+     *
+     * @param pruneMissing 若为 `true`，自动剔除磁盘上已不存在的归档记录。
+     * @return 按 [ArchiveRecord.createdAtEpochMs] 降序排列的归档列表。
+     */
+    suspend fun loadRecords(pruneMissing: Boolean = true): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val records = readRecordsUnsafe()
+                val filtered = if (pruneMissing) {
+                    records.filter { File(it.archivePath).exists() }
+                } else {
+                    records
+                }
+                val sorted = filtered.sortedByDescending { it.createdAtEpochMs }
+                if (pruneMissing && filtered.size != records.size) {
+                    writeRecordsUnsafe(sorted)
+                }
+                sorted
+            }
+        }
+
+    /**
+     * 新增或按 [ArchiveRecord.id] 覆盖写入一条归档记录。
+     *
+     * @param record 待保存的归档记录。
+     * @return 更新后的完整倒序归档列表。
+     */
+    suspend fun upsertRecord(record: ArchiveRecord): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val list = readRecordsUnsafe().toMutableList()
+                val existingIdx = list.indexOfFirst { it.id == record.id }
+                if (existingIdx >= 0) {
+                    list[existingIdx] = record
+                } else {
+                    list.add(record)
+                }
+                val sorted = list.sortedByDescending { it.createdAtEpochMs }
+                writeRecordsUnsafe(sorted)
+                sorted
+            }
+        }
+
+    /**
+     * 更新指定归档的校验状态（例如 `VERIFYING` -> `VALID` 或 `CORRUPTED`）。
+     *
+     * @param archiveId 目标归档记录 ID。
+     * @param verifyState 新的校验状态。
+     * @return 更新后的完整倒序归档列表。
+     */
+    suspend fun updateVerifyState(
+        archiveId: String,
+        verifyState: VerifyState
+    ): List<ArchiveRecord> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val updated = readRecordsUnsafe().map { record ->
+                if (record.id == archiveId) record.copy(verifiedState = verifyState) else record
+            }.sortedByDescending { it.createdAtEpochMs }
+            writeRecordsUnsafe(updated)
+            updated
+        }
+    }
+
+    /**
+     * 从索引中删除指定归档记录。
+     *
+     * @param archiveId 待移除的归档 ID。
+     * @return 删除后的完整倒序归档列表。
+     */
+    suspend fun removeRecord(archiveId: String): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val updated = readRecordsUnsafe()
+                    .filterNot { it.id == archiveId }
+                    .sortedByDescending { it.createdAtEpochMs }
+                writeRecordsUnsafe(updated)
+                updated
+            }
+        }
+
+    /**
+     * 在已持有 [mutex] 锁的前提下读取并反序列化索引文件。
+     *
+     * @return 索引中的全部记录；文件不存在或损坏时安全返回空列表。
+     */
+    private fun readRecordsUnsafe(): List<ArchiveRecord> {
+        if (!indexFile.exists() || !indexFile.isFile) return emptyList()
+        return try {
+            val content = indexFile.readText(Charsets.UTF_8)
+            if (content.isBlank()) return emptyList()
+            parseRecordsJson(content)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * 在已持有 [mutex] 锁的前提下以原子替换方式持久化索引列表。
+     *
+     * @param records 待写入的归档记录列表。
+     */
+    private fun writeRecordsUnsafe(records: List<ArchiveRecord>) {
+        indexFile.parentFile?.let { parent ->
+            if (!parent.exists()) parent.mkdirs()
+        }
+        val tmpFile = File(indexFile.parentFile, "${indexFile.name}.tmp")
+        val jsonText = serializeRecordsJson(records)
+        tmpFile.writeText(jsonText, Charsets.UTF_8)
+        if (indexFile.exists() && !tmpFile.renameTo(indexFile)) {
+            indexFile.delete()
+            tmpFile.renameTo(indexFile)
+        } else if (!indexFile.exists()) {
+            tmpFile.renameTo(indexFile)
+        }
+    }
+
+    companion object {
+
+        /**
+         * 将归档记录列表序列化为 UTF-8 JSON 字符串（含多用户空间、系统应用与登录态元信息字段）。
+         *
+         * @param records 归档记录列表。
+         * @return 格式化后的 JSON 数组文本。
+         */
+        fun serializeRecordsJson(records: List<ArchiveRecord>): String {
+            val array = JSONArray()
+            for (record in records) {
+                val obj = JSONObject()
+                obj.put("id", record.id)
+                obj.put("packageName", record.packageName)
+                obj.put("appName", record.appName)
+                obj.put("versionName", record.versionName)
+                obj.put("backupMode", record.backupMode.name)
+                obj.put("archivePath", record.archivePath)
+                obj.put("archiveSizeBytes", record.archiveSizeBytes)
+                obj.put("blake3Hash", record.blake3Hash)
+                obj.put("encrypted", record.encrypted)
+                obj.put("createdAtEpochMs", record.createdAtEpochMs)
+                obj.put("compressionLevel", record.compressionLevel.name)
+                obj.put("verifiedState", record.verifiedState.name)
+                obj.put("userId", record.userId)
+                obj.put("userLabel", record.userLabel)
+                obj.put("isSystemApp", record.isSystemApp)
+                obj.put("includesPrivateData", record.includesPrivateData)
+                obj.put("preservesLoginMeta", record.preservesLoginMeta)
+                array.put(obj)
+            }
+            return array.toString(2)
+        }
+
+        /**
+         * 从 JSON 数组文本反序列化归档记录列表（向下兼容旧版未含多用户字段的索引）。
+         *
+         * @param rawJson 原始 JSON 文本。
+         * @return 成功解析的 [ArchiveRecord] 列表。
+         */
+        fun parseRecordsJson(rawJson: String): List<ArchiveRecord> {
+            val array = JSONArray(rawJson)
+            val result = ArrayList<ArchiveRecord>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                val packageName = obj.optString("packageName", "")
+                val archivePath = obj.optString("archivePath", "")
+                if (id.isBlank() || packageName.isBlank() || archivePath.isBlank()) continue
+
+                val mode = runCatching {
+                    BackupMode.valueOf(obj.optString("backupMode", BackupMode.NON_ROOT.name))
+                }.getOrDefault(BackupMode.NON_ROOT)
+
+                val compression = runCatching {
+                    CompressionLevel.valueOf(
+                        obj.optString("compressionLevel", CompressionLevel.BALANCED.name)
+                    )
+                }.getOrDefault(CompressionLevel.BALANCED)
+
+                val verifyState = runCatching {
+                    VerifyState.valueOf(obj.optString("verifiedState", VerifyState.UNKNOWN.name))
+                }.getOrDefault(VerifyState.UNKNOWN)
+
+                result.add(
+                    ArchiveRecord(
+                        id = id,
+                        packageName = packageName,
+                        appName = obj.optString("appName", packageName),
+                        versionName = obj.optString("versionName", "1.0"),
+                        backupMode = mode,
+                        archivePath = archivePath,
+                        archiveSizeBytes = obj.optLong("archiveSizeBytes", 0L),
+                        blake3Hash = obj.optString("blake3Hash", ""),
+                        encrypted = obj.optBoolean("encrypted", false),
+                        createdAtEpochMs = obj.optLong("createdAtEpochMs", 0L),
+                        compressionLevel = compression,
+                        verifiedState = verifyState,
+                        userId = obj.optInt("userId", 0),
+                        userLabel = obj.optString("userLabel", "主空间").ifBlank { "主空间" },
+                        isSystemApp = obj.optBoolean("isSystemApp", false),
+                        includesPrivateData = obj.optBoolean("includesPrivateData", false),
+                        preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false)
+                    )
+                )
+            }
+            return result
+        }
+    }
+}

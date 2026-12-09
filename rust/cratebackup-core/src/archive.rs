@@ -1,0 +1,1018 @@
+//! 核心备份、校验与恢复流水线模块。
+//!
+//! 将目录遍历、tar 打包/解包、zstd 压缩/解压、CBK1 ChaCha20-Poly1305 流式加解密、
+//! 全文件 BLAKE3 校验、原子临时文件提交与 64 分片进度回调组装为统一管道。
+
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::crypto::{derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter};
+use crate::error::{CoreError, CoreResult};
+use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
+
+/// tar 内部清单文件的固定归档路径。
+const MANIFEST_ENTRY_PATH: &str = "manifest.json";
+
+/// 流式复制缓冲区大小（64 KiB），兼顾吞吐与取消响应及时性。
+const COPY_BUF_SIZE: usize = 64 * 1024;
+
+/// 备份创建接口返回结构体（与 JNI JSON 契约一一对应）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBackupResult {
+    /// 操作是否成功。
+    pub ok: bool,
+    /// 成功时的最终归档文件路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_path: Option<String>,
+    /// 成功时的最终归档文件大小（字节）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_size: Option<u64>,
+    /// 成功时的归档文件完整 BLAKE3 十六进制摘要（小写 64 字符）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+    /// 归档是否启用了加密。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<bool>,
+    /// 打包进归档的用户文件总数（不含 `manifest.json`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_count: Option<u64>,
+    /// 备份总耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// 失败时的错误描述。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 失败是否由用户取消触发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+}
+
+impl CreateBackupResult {
+    /// 构造成功的备份结果对象。
+    pub fn success(
+        archive_path: String,
+        archive_size: u64,
+        blake3: String,
+        encrypted: bool,
+        files_count: u64,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            ok: true,
+            archive_path: Some(archive_path),
+            archive_size: Some(archive_size),
+            blake3: Some(blake3),
+            encrypted: Some(encrypted),
+            files_count: Some(files_count),
+            elapsed_ms: Some(elapsed_ms),
+            error: None,
+            cancelled: None,
+        }
+    }
+
+    /// 根据核心错误构造失败或已取消的备份结果对象。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            archive_path: None,
+            archive_size: None,
+            blake3: None,
+            encrypted: None,
+            files_count: None,
+            elapsed_ms: None,
+            error: Some(err.to_string()),
+            cancelled: Some(err.is_cancelled()),
+        }
+    }
+}
+
+/// 归档校验接口返回结构体（与 JNI JSON 契约一一对应）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyArchiveResult {
+    /// 校验流程是否正常执行并通过。
+    pub ok: bool,
+    /// 归档是否完整有效。
+    pub valid: bool,
+    /// 实际计算得到的归档文件 BLAKE3 摘要。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_blake3: Option<String>,
+    /// 从归档中提取的 UTF-8 `manifest.json` 文本内容。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_json: Option<String>,
+    /// 归档是否处于加密状态。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted: Option<bool>,
+    /// 校验失败时的原因说明。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl VerifyArchiveResult {
+    /// 构造校验通过的结果对象。
+    pub fn valid(actual_blake3: String, manifest_json: String, encrypted: bool) -> Self {
+        Self {
+            ok: true,
+            valid: true,
+            actual_blake3: Some(actual_blake3),
+            manifest_json: Some(manifest_json),
+            encrypted: Some(encrypted),
+            error: None,
+        }
+    }
+
+    /// 根据核心错误构造校验失败的结果对象。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            valid: false,
+            actual_blake3: None,
+            manifest_json: None,
+            encrypted: None,
+            error: Some(err.to_string()),
+        }
+    }
+}
+
+/// 归档恢复接口返回结构体（与 JNI JSON 契约一一对应）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBackupResult {
+    /// 恢复是否成功。
+    pub ok: bool,
+    /// 恢复落盘的用户文件总数（不含 `manifest.json`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_restored: Option<u64>,
+    /// 恢复落盘的用户文件总字节数。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_restored: Option<u64>,
+    /// 归档内置的 UTF-8 `manifest.json` 文本。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_json: Option<String>,
+    /// 恢复总耗时（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// 失败时的错误描述。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// 失败是否由用户取消触发。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+}
+
+impl RestoreBackupResult {
+    /// 构造恢复成功的结果对象。
+    pub fn success(
+        files_restored: u64,
+        bytes_restored: u64,
+        manifest_json: String,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            ok: true,
+            files_restored: Some(files_restored),
+            bytes_restored: Some(bytes_restored),
+            manifest_json: Some(manifest_json),
+            elapsed_ms: Some(elapsed_ms),
+            error: None,
+            cancelled: None,
+        }
+    }
+
+    /// 根据核心错误构造恢复失败或已取消的结果对象。
+    pub fn from_error(err: &CoreError) -> Self {
+        Self {
+            ok: false,
+            files_restored: None,
+            bytes_restored: None,
+            manifest_json: None,
+            elapsed_ms: None,
+            error: Some(err.to_string()),
+            cancelled: Some(err.is_cancelled()),
+        }
+    }
+}
+
+/// 待打包的单个归档条目描述。
+struct PlannedEntry {
+    /// 本地磁盘源路径（文件或空目录）。
+    source_path: PathBuf,
+    /// tar 归档内部的标准化相对路径（使用 `/` 分隔）。
+    archive_path: String,
+    /// 是否为空目录条目。
+    is_dir: bool,
+    /// 文件字节大小（目录为 0）。
+    size: u64,
+}
+
+/// 边写入边计算 BLAKE3 哈希与写入总字节数的流式包装器。
+struct HashingWriter<W: Write> {
+    /// 底层输出流。
+    inner: W,
+    /// 增量 BLAKE3 哈希计算器。
+    hasher: blake3::Hasher,
+    /// 累计写入到底层流的总字节数。
+    bytes_written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    /// 创建带 BLAKE3 实时哈希能力的写入器。
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            bytes_written: 0,
+        }
+    }
+
+    /// 完成写入并返回底层写入器、十六进制 BLAKE3 摘要及总字节数。
+    fn into_inner_and_hash(mut self) -> io::Result<(W, String, u64)> {
+        self.inner.flush()?;
+        let hash_hex = self.hasher.finalize().to_hex().to_string();
+        Ok((self.inner, hash_hex, self.bytes_written))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    /// 将数据写入底层流并同步送入 BLAKE3 哈希器。
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    /// 刷新底层输出流。
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 边读取边计算 BLAKE3 哈希的流式读取包装器（用于归档完整性校验）。
+struct HashingReader<R: Read> {
+    /// 底层输入流。
+    inner: R,
+    /// 增量 BLAKE3 哈希计算器。
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read> HashingReader<R> {
+    /// 创建带 BLAKE3 实时哈希能力的读取器。
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+        }
+    }
+
+    /// 读取并消耗剩余全部字节以完成整文件 BLAKE3 摘要计算。
+    fn finish_hash(mut self) -> io::Result<String> {
+        let mut sink = [0u8; 8192];
+        while self.read(&mut sink)? > 0 {}
+        Ok(self.hasher.finalize().to_hex().to_string())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    /// 从底层流读取字节并同步更新 BLAKE3 哈希状态。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// 结合进度追踪与取消检测的流式读取包装器（用于恢复阶段实时上报读取进度）。
+struct TrackingReader<'a, 'b, R: Read> {
+    /// 底层归档文件读取流。
+    inner: R,
+    /// 进度与取消追踪器。
+    tracker: &'a mut ProgressTracker<'b>,
+}
+
+impl<'a, 'b, R: Read> Read for TrackingReader<'a, 'b, R> {
+    /// 从底层流读取字节，并立即向 `ProgressTracker` 报告增量与检测取消标志。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tracker
+            .check_cancelled()
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.tracker
+                .advance(n as u64)
+                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+        }
+        Ok(n)
+    }
+}
+
+/// 根据加密选项分发底层写入流（明文直通或 ChaCha20-Poly1305 分帧加密）。
+enum PayloadWriter<W: Write> {
+    /// 明文模式：直接写入 zstd 压缩流。
+    Plain(W),
+    /// 加密模式：经由 ChaCha20-Poly1305 分帧加密器写入底层流。
+    Encrypted(EncryptingWriter<W>),
+}
+
+impl<W: Write> PayloadWriter<W> {
+    /// 结束载荷流（加密模式会写出终结认证帧）并交还底层写入器。
+    fn finish(self) -> io::Result<W> {
+        match self {
+            PayloadWriter::Plain(mut w) => {
+                w.flush()?;
+                Ok(w)
+            }
+            PayloadWriter::Encrypted(enc) => enc.finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for PayloadWriter<W> {
+    /// 向当前激活的载荷分支写入字节。
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            PayloadWriter::Plain(w) => w.write(buf),
+            PayloadWriter::Encrypted(enc) => enc.write(buf),
+        }
+    }
+
+    /// 刷新当前激活的载荷分支。
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            PayloadWriter::Plain(w) => w.flush(),
+            PayloadWriter::Encrypted(enc) => enc.flush(),
+        }
+    }
+}
+
+/// 根据归档头标志分发底层读取流（明文直通或 ChaCha20-Poly1305 分帧解密）。
+enum PayloadReader<R: Read> {
+    /// 明文模式：直接读取 zstd 压缩流。
+    Plain(R),
+    /// 加密模式：经由 ChaCha20-Poly1305 分帧解密器读取。
+    Encrypted(DecryptingReader<R>),
+}
+
+impl<R: Read> Read for PayloadReader<R> {
+    /// 从当前激活的载荷分支读取字节。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            PayloadReader::Plain(r) => r.read(buf),
+            PayloadReader::Encrypted(dec) => dec.read(buf),
+        }
+    }
+}
+
+/// 创建 CBK1 备份归档文件（支持递归目录、zstd 压缩、可选加密、BLAKE3 校验与原子落盘）。
+///
+/// # 参数
+/// - `manifest_json`: 显式 UTF-8 编码的备份清单 JSON 字符串，将写入 tar 根路径 `manifest.json`。
+/// - `source_paths`: 待备份的源文件或目录路径列表。
+/// - `archive_entries`: 与 `source_paths` 一一对应的归档内目标路径前缀。
+/// - `output_path`: 最终输出的归档文件路径（过程先写入 `<output_path>.tmp`，成功后原子重命名）。
+/// - `compression_level`: zstd 压缩级别，内部自动钳制在 `1..=19` 范围内。
+/// - `passphrase`: 可选加密口令；为 `None` 或空字符串时生成明文归档，否则启用 ChaCha20-Poly1305 加密。
+/// - `cancel_flag_path`: 协作式取消标志文件路径；检测到文件存在时中止任务并清理 `.tmp`。
+/// - `callback`: 64 分片进度回调实现。
+pub fn create_backup(
+    manifest_json: &str,
+    source_paths: &[String],
+    archive_entries: &[String],
+    output_path: &str,
+    compression_level: i32,
+    passphrase: Option<&str>,
+    cancel_flag_path: &str,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CreateBackupResult> {
+    if output_path.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "output_path must not be empty".to_string(),
+        ));
+    }
+    if source_paths.len() != archive_entries.len() {
+        return Err(CoreError::InvalidArgument(format!(
+            "source_paths len ({}) != archive_entries len ({})",
+            source_paths.len(),
+            archive_entries.len()
+        )));
+    }
+
+    let cancel_checker = CancelChecker::new(cancel_flag_path);
+    cancel_checker.check()?;
+
+    // 预扫描所有源文件与目录，计算精确总字节数以支撑 64 分片平滑进度
+    let planned = plan_backup_entries(source_paths, archive_entries, &cancel_checker)?;
+    let manifest_bytes = manifest_json.as_bytes();
+    let total_bytes: u64 = planned
+        .iter()
+        .map(|e| e.size)
+        .fold(manifest_bytes.len() as u64, |acc, s| acc.saturating_add(s));
+    let files_count: u64 = planned.iter().filter(|e| !e.is_dir).count() as u64;
+
+    let out_path = Path::new(output_path);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = PathBuf::from(format!("{}.tmp", output_path));
+    // 清理可能残留的旧临时文件
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut tracker = ProgressTracker::new(total_bytes, cancel_checker, callback);
+    let active_passphrase = passphrase.filter(|p| !p.is_empty());
+    let encrypted = active_passphrase.is_some();
+    let zstd_level = compression_level.clamp(1, 19);
+
+    let write_res = write_backup_to_temp(
+        &tmp_path,
+        manifest_bytes,
+        &planned,
+        zstd_level,
+        active_passphrase,
+        &mut tracker,
+    );
+
+    match write_res {
+        Ok((blake3_hex, archive_size)) => {
+            // 提交前再次检查取消标志，避免取消后仍原子重命名落盘
+            if let Err(err) = tracker.check_cancelled() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            if let Err(err) = atomic_replace_file(&tmp_path, out_path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            tracker.finish();
+            Ok(CreateBackupResult::success(
+                output_path.to_string(),
+                archive_size,
+                blake3_hex,
+                encrypted,
+                files_count,
+                tracker.elapsed_ms(),
+            ))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// 将清单与所有计划条目流式写入临时归档文件并返回 `(blake3_hex, archive_size)`。
+fn write_backup_to_temp(
+    tmp_path: &Path,
+    manifest_bytes: &[u8],
+    planned: &[PlannedEntry],
+    zstd_level: i32,
+    passphrase: Option<&str>,
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<(String, u64)> {
+    let file = File::create(tmp_path)?;
+    let buf_writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
+    let mut hashing_writer = HashingWriter::new(buf_writer);
+
+    let header = if passphrase.is_some() {
+        ArchiveHeader::encrypted_random()
+    } else {
+        ArchiveHeader::plain()
+    };
+    header.write_to(&mut hashing_writer)?;
+
+    let payload_writer = if let Some(pass) = passphrase {
+        let salt = header
+            .salt
+            .ok_or_else(|| CoreError::Internal("missing salt for encrypted backup".into()))?;
+        let base_nonce = header
+            .base_nonce
+            .ok_or_else(|| CoreError::Internal("missing nonce for encrypted backup".into()))?;
+        let key = derive_key(pass, &salt);
+        PayloadWriter::Encrypted(EncryptingWriter::new(
+            hashing_writer,
+            &key,
+            header.flags,
+            base_nonce,
+        ))
+    } else {
+        PayloadWriter::Plain(hashing_writer)
+    };
+
+    let zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
+        .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
+
+    let mut tar_builder = tar::Builder::new(zstd_encoder);
+
+    // 1. 写入显式 UTF-8 的 manifest.json
+    tracker.check_cancelled()?;
+    let mut manifest_header = tar::Header::new_gnu();
+    manifest_header.set_size(manifest_bytes.len() as u64);
+    manifest_header.set_mode(0o644);
+    manifest_header.set_cksum();
+    tar_builder.append_data(&mut manifest_header, MANIFEST_ENTRY_PATH, manifest_bytes)?;
+    tracker.advance(manifest_bytes.len() as u64)?;
+
+    // 2. 流式打包所有源文件与目录条目
+    let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+    for entry in planned {
+        tracker.check_cancelled()?;
+        if entry.is_dir {
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(tar::EntryType::Directory);
+            dir_header.set_size(0);
+            dir_header.set_mode(0o755);
+            dir_header.set_cksum();
+            tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
+        } else {
+            append_file_with_progress(
+                &mut tar_builder,
+                &entry.source_path,
+                &entry.archive_path,
+                entry.size,
+                &mut copy_buf,
+                tracker,
+            )?;
+        }
+    }
+
+    let zstd_encoder = tar_builder.into_inner()?;
+    let payload_writer = zstd_encoder.finish()?;
+    let hashing_writer = payload_writer.finish()?;
+    let (mut buf_writer, blake3_hex, archive_size) = hashing_writer.into_inner_and_hash()?;
+    buf_writer.flush()?;
+    let raw_file = buf_writer
+        .into_inner()
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    raw_file.sync_all()?;
+
+    Ok((blake3_hex, archive_size))
+}
+
+/// 将单个本地文件以流式方式追加至 tar 归档，并在每个 64 KiB 块读取时上报进度与检查取消。
+fn append_file_with_progress<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    source_path: &Path,
+    archive_path: &str,
+    expected_size: u64,
+    copy_buf: &mut [u8],
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<()> {
+    let src_file = File::open(source_path)?;
+    let actual_size = src_file.metadata()?.len().min(expected_size);
+    let mut reader = FileProgressReader {
+        inner: BufReader::with_capacity(copy_buf.len(), src_file).take(actual_size),
+        tracker,
+    };
+
+    let mut header = tar::Header::new_gnu();
+    header.set_size(actual_size);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder.append_data(&mut header, archive_path, &mut reader)?;
+    Ok(())
+}
+
+/// 打包单文件时用于拦截 `Read` 并同步上报进度与取消检测的内部适配器。
+struct FileProgressReader<'a, 'b, R: Read> {
+    /// 限定长度的底层文件读取器。
+    inner: R,
+    /// 进度与取消追踪器。
+    tracker: &'a mut ProgressTracker<'b>,
+}
+
+impl<'a, 'b, R: Read> Read for FileProgressReader<'a, 'b, R> {
+    /// 读取源文件块，更新进度并在检测到取消标志时立即中断 tar 写入。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tracker
+            .check_cancelled()
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.tracker
+                .advance(n as u64)
+                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+        }
+        Ok(n)
+    }
+}
+
+/// 校验 CBK1 归档完整性、可选比对预期 BLAKE3 摘要并提取 `manifest.json`。
+///
+/// 校验过程会完整遍历整条解密、zstd 解压与 tar 读取链路，确保任何字节篡改、截断或口令错误
+/// 均无法逃逸检测。
+pub fn verify_archive(
+    archive_path: &str,
+    expected_blake3: Option<&str>,
+    passphrase: Option<&str>,
+) -> CoreResult<VerifyArchiveResult> {
+    if archive_path.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "archive_path must not be empty".to_string(),
+        ));
+    }
+
+    let file = File::open(archive_path)?;
+    let mut hashing_reader = HashingReader::new(BufReader::with_capacity(COPY_BUF_SIZE, file));
+    let header = ArchiveHeader::read_from(&mut hashing_reader)?;
+    let encrypted = header.is_encrypted();
+
+    let manifest_json = {
+        let payload_reader = build_payload_reader(&mut hashing_reader, &header, passphrase)?;
+        let zstd_decoder = zstd::stream::read::Decoder::new(payload_reader)
+            .map_err(|e| map_decode_io_error(e, encrypted))?;
+        let mut archive = tar::Archive::new(zstd_decoder);
+
+        let mut extracted_manifest: Option<String> = None;
+        let entries = archive
+            .entries()
+            .map_err(|e| map_decode_io_error(e, encrypted))?;
+
+        let mut sink = [0u8; 8192];
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| map_decode_io_error(e, encrypted))?;
+            let path = entry
+                .path()
+                .map_err(|e| map_decode_io_error(e, encrypted))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path == MANIFEST_ENTRY_PATH {
+                let mut bytes = Vec::new();
+                entry
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| map_decode_io_error(e, encrypted))?;
+                extracted_manifest = Some(String::from_utf8(bytes)?);
+            } else {
+                // 强制读取每个条目全部内容，确保所有压缩帧与 AEAD 帧均经过完整校验
+                while entry
+                    .read(&mut sink)
+                    .map_err(|e| map_decode_io_error(e, encrypted))?
+                    > 0
+                {}
+            }
+        }
+
+        // 排空解码器与底层解密器剩余帧，验证加密终结帧与尾部完整性
+        let mut zstd_decoder = archive.into_inner();
+        while zstd_decoder
+            .read(&mut sink)
+            .map_err(|e| map_decode_io_error(e, encrypted))?
+            > 0
+        {}
+        let mut payload_reader = zstd_decoder.finish().into_inner();
+        if let PayloadReader::Encrypted(ref mut dec) = payload_reader {
+            dec.drain_to_end()
+                .map_err(|e| map_decode_io_error(e, encrypted))?;
+        }
+
+        extracted_manifest
+            .ok_or_else(|| CoreError::InvalidArchive("archive missing manifest.json".to_string()))?
+    };
+
+    let actual_blake3 = hashing_reader.finish_hash()?;
+    if let Some(expected) = expected_blake3.map(str::trim).filter(|s| !s.is_empty()) {
+        if !expected.eq_ignore_ascii_case(&actual_blake3) {
+            return Err(CoreError::ChecksumMismatch {
+                expected: expected.to_lowercase(),
+                actual: actual_blake3,
+            });
+        }
+    }
+
+    Ok(VerifyArchiveResult::valid(
+        actual_blake3,
+        manifest_json,
+        encrypted,
+    ))
+}
+
+/// 从 CBK1 归档恢复所有用户文件至指定目标目录。
+///
+/// 内置路径穿越（Zip-Slip/Tar-Slip）防护：所有归档条目路径均经规范化校验，拒绝 `..`、
+/// 绝对路径及非法前缀。归档中的 `manifest.json` 会解析为显式 UTF-8 文本并在返回 JSON 中提供，
+/// 不污染 `target_dir` 中的用户还原目录。
+pub fn restore_backup(
+    archive_path: &str,
+    target_dir: &str,
+    passphrase: Option<&str>,
+    cancel_flag_path: &str,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<RestoreBackupResult> {
+    if archive_path.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "archive_path must not be empty".to_string(),
+        ));
+    }
+    if target_dir.trim().is_empty() {
+        return Err(CoreError::InvalidArgument(
+            "target_dir must not be empty".to_string(),
+        ));
+    }
+
+    let cancel_checker = CancelChecker::new(cancel_flag_path);
+    cancel_checker.check()?;
+
+    let file = File::open(archive_path)?;
+    let archive_size = file.metadata()?.len();
+    let target_root = Path::new(target_dir);
+    fs::create_dir_all(target_root)?;
+
+    let mut tracker = ProgressTracker::new(archive_size, cancel_checker, callback);
+    let mut files_restored: u64 = 0;
+    let mut bytes_restored: u64 = 0;
+
+    let manifest_json = {
+        let mut tracking_reader = TrackingReader {
+            inner: BufReader::with_capacity(COPY_BUF_SIZE, file),
+            tracker: &mut tracker,
+        };
+
+        let header = ArchiveHeader::read_from(&mut tracking_reader)?;
+        let encrypted = header.is_encrypted();
+        let payload_reader = build_payload_reader(&mut tracking_reader, &header, passphrase)?;
+        let zstd_decoder = zstd::stream::read::Decoder::new(payload_reader)
+            .map_err(|e| map_decode_io_error(e, encrypted))?;
+        let mut archive = tar::Archive::new(zstd_decoder);
+
+        let mut extracted_manifest: Option<String> = None;
+        let entries = archive
+            .entries()
+            .map_err(|e| map_decode_io_error(e, encrypted))?;
+
+        let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+        for entry_res in entries {
+            let mut entry = entry_res.map_err(|e| map_decode_io_error(e, encrypted))?;
+            let raw_path = entry
+                .path()
+                .map_err(|e| map_decode_io_error(e, encrypted))?
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            if raw_path == MANIFEST_ENTRY_PATH {
+                let mut bytes = Vec::new();
+                entry
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| map_decode_io_error(e, encrypted))?;
+                extracted_manifest = Some(String::from_utf8(bytes)?);
+                continue;
+            }
+
+            let safe_rel = sanitize_relative_path(&raw_path)?;
+            if safe_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let dest_path = target_root.join(&safe_rel);
+            let entry_type = entry.header().entry_type();
+
+            if entry_type.is_dir() {
+                fs::create_dir_all(&dest_path)?;
+            } else if entry_type.is_file() {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out_file = BufWriter::with_capacity(COPY_BUF_SIZE, File::create(&dest_path)?);
+                loop {
+                    let n = entry
+                        .read(&mut copy_buf)
+                        .map_err(|e| map_decode_io_error(e, encrypted))?;
+                    if n == 0 {
+                        break;
+                    }
+                    out_file.write_all(&copy_buf[..n])?;
+                    bytes_restored = bytes_restored.saturating_add(n as u64);
+                }
+                out_file.flush()?;
+                files_restored = files_restored.saturating_add(1);
+            }
+        }
+
+        // 排空解码流并验证加密终结帧，防止被截断的加密归档静默返回成功
+        let mut zstd_decoder = archive.into_inner();
+        let mut sink = [0u8; 4096];
+        while zstd_decoder
+            .read(&mut sink)
+            .map_err(|e| map_decode_io_error(e, encrypted))?
+            > 0
+        {}
+        let mut payload_reader = zstd_decoder.finish().into_inner();
+        if let PayloadReader::Encrypted(ref mut dec) = payload_reader {
+            dec.drain_to_end()
+                .map_err(|e| map_decode_io_error(e, encrypted))?;
+        }
+
+        extracted_manifest
+            .ok_or_else(|| CoreError::InvalidArchive("archive missing manifest.json".to_string()))?
+    };
+
+    tracker.finish();
+    Ok(RestoreBackupResult::success(
+        files_restored,
+        bytes_restored,
+        manifest_json,
+        tracker.elapsed_ms(),
+    ))
+}
+
+/// 根据归档头与可选口令构造明文或解密载荷读取流。
+fn build_payload_reader<R: Read>(
+    reader: R,
+    header: &ArchiveHeader,
+    passphrase: Option<&str>,
+) -> CoreResult<PayloadReader<R>> {
+    if header.is_encrypted() {
+        let pass = passphrase
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| CoreError::AuthFailed("passphrase required for encrypted archive".into()))?;
+        let salt = header
+            .salt
+            .ok_or_else(|| CoreError::InvalidArchive("missing salt in encrypted header".into()))?;
+        let base_nonce = header
+            .base_nonce
+            .ok_or_else(|| CoreError::InvalidArchive("missing nonce in encrypted header".into()))?;
+        let key = derive_key(pass, &salt);
+        Ok(PayloadReader::Encrypted(DecryptingReader::new(
+            reader,
+            &key,
+            header.flags,
+            base_nonce,
+        )))
+    } else {
+        Ok(PayloadReader::Plain(reader))
+    }
+}
+
+/// 将解码/解密过程中的 `std::io::Error` 映射为语义精确的 `CoreError`。
+fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
+    if err.kind() == io::ErrorKind::Interrupted && err.to_string() == "cancelled" {
+        return CoreError::Cancelled;
+    }
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return CoreError::AuthFailed(err.to_string());
+    }
+    if encrypted && err.kind() == io::ErrorKind::InvalidData {
+        return CoreError::AuthFailed(err.to_string());
+    }
+    if err.kind() == io::ErrorKind::InvalidData || err.kind() == io::ErrorKind::UnexpectedEof {
+        return CoreError::InvalidArchive(err.to_string());
+    }
+    CoreError::Io(err.to_string())
+}
+
+/// 展开所有输入源路径（支持单文件与递归目录），生成确定性排序的打包计划。
+fn plan_backup_entries(
+    source_paths: &[String],
+    archive_entries: &[String],
+    cancel_checker: &CancelChecker,
+) -> CoreResult<Vec<PlannedEntry>> {
+    let mut planned = Vec::new();
+    for (src_str, entry_str) in source_paths.iter().zip(archive_entries.iter()) {
+        cancel_checker.check()?;
+        let src_path = Path::new(src_str);
+        if !src_path.exists() {
+            return Err(CoreError::Io(format!(
+                "source path does not exist: {}",
+                src_str
+            )));
+        }
+        let normalized_entry = normalize_archive_entry(entry_str)?;
+        let meta = fs::symlink_metadata(src_path)?;
+        if meta.file_type().is_symlink() {
+            // 出于安全考虑跳过符号链接，避免越界打包宿主敏感系统文件
+            continue;
+        }
+        if meta.is_file() {
+            if normalized_entry.is_empty() || normalized_entry == MANIFEST_ENTRY_PATH {
+                return Err(CoreError::InvalidArgument(format!(
+                    "invalid archive entry path: {}",
+                    entry_str
+                )));
+            }
+            planned.push(PlannedEntry {
+                source_path: src_path.to_path_buf(),
+                archive_path: normalized_entry,
+                is_dir: false,
+                size: meta.len(),
+            });
+        } else if meta.is_dir() {
+            collect_directory_recursive(
+                src_path,
+                &normalized_entry,
+                cancel_checker,
+                &mut planned,
+            )?;
+        }
+    }
+    Ok(planned)
+}
+
+/// 递归收集目录内的所有子文件与空子目录，并按名称排序以保证归档确定性。
+fn collect_directory_recursive(
+    dir_path: &Path,
+    archive_prefix: &str,
+    cancel_checker: &CancelChecker,
+    planned: &mut Vec<PlannedEntry>,
+) -> CoreResult<()> {
+    cancel_checker.check()?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for item in fs::read_dir(dir_path)? {
+        children.push(item?.path());
+    }
+    children.sort();
+
+    if children.is_empty() && !archive_prefix.is_empty() {
+        planned.push(PlannedEntry {
+            source_path: dir_path.to_path_buf(),
+            archive_path: archive_prefix.to_string(),
+            is_dir: true,
+            size: 0,
+        });
+        return Ok(());
+    }
+
+    for child in children {
+        cancel_checker.check()?;
+        let meta = fs::symlink_metadata(&child)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let file_name = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| CoreError::Utf8("non-UTF-8 file name encountered".to_string()))?;
+        let next_entry = if archive_prefix.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{}/{}", archive_prefix, file_name)
+        };
+        if meta.is_file() {
+            if next_entry == MANIFEST_ENTRY_PATH {
+                return Err(CoreError::InvalidArgument(
+                    "archive entry collides with reserved manifest.json".to_string(),
+                ));
+            }
+            planned.push(PlannedEntry {
+                source_path: child,
+                archive_path: next_entry,
+                is_dir: false,
+                size: meta.len(),
+            });
+        } else if meta.is_dir() {
+            collect_directory_recursive(&child, &next_entry, cancel_checker, planned)?;
+        }
+    }
+    Ok(())
+}
+
+/// 规范化打包时的归档内路径，统一使用 `/` 并拒绝路径穿越成分。
+fn normalize_archive_entry(raw: &str) -> CoreResult<String> {
+    let cleaned = raw.replace('\\', "/");
+    let trimmed = cleaned.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let rel = sanitize_relative_path(trimmed)?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg
+                .to_str()
+                .ok_or_else(|| CoreError::Utf8("non-UTF-8 archive entry".to_string()))?;
+            parts.push(s);
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// 校验并清理归档相对路径，严禁 `..`、绝对根路径或磁盘前缀（防范 Zip-Slip）。
+fn sanitize_relative_path(raw: &str) -> CoreResult<PathBuf> {
+    let normalized = raw.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CoreError::PathTraversal(raw.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 将临时文件原子替换至目标路径（兼容 Windows 已存在目标文件的覆盖语义）。
+fn atomic_replace_file(tmp_path: &Path, dst_path: &Path) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        if dst_path.exists() {
+            fs::remove_file(dst_path)?;
+        }
+    }
+    fs::rename(tmp_path, dst_path)?;
+    Ok(())
+}

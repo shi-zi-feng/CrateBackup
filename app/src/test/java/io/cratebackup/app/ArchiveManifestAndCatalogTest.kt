@@ -1,0 +1,150 @@
+package io.cratebackup.app
+
+import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.domain.ArchiveManifest
+import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.VerifyState
+import java.io.File
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/**
+ * [ArchiveManifest] 与 [ArchiveCatalogStore] 的 UTF-8 序列化及落盘持久化单元测试。
+ *
+ * 重点覆盖中文应用名、多用户分身标签、系统应用标志、登录态元信息（运行时权限与明文 SSAID）
+ * 序列化往返、原子替换写入、缺失文件自动裁剪与校验状态更新回归风险。
+ */
+class ArchiveManifestAndCatalogTest {
+
+    /**
+     * JUnit 临时目录规则，确保每次测试均在隔离目录内执行并在结束后自动回收。
+     */
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    /**
+     * 验证包含中文应用名、分身空间、登录态元信息（权限与 SSAID）及 Split APK 的清单 JSON 往返完全一致。
+     */
+    @Test
+    fun archiveManifest_utf8RoundTripWithLoginMeta_preservesAllFields() {
+        val original = ArchiveManifest(
+            schemaVersion = 2,
+            packageName = "com.example.shop",
+            appName = "纸箱工坊·分身测试",
+            versionName = "2.4.1-beta",
+            versionCode = 20401L,
+            backupMode = BackupMode.ROOT,
+            compressionLevel = CompressionLevel.ULTRA,
+            encrypted = true,
+            createdAtEpochMs = 1_735_000_000_000L,
+            apkEntryNames = listOf("base.apk", "split_config.arm64_v8a.apk"),
+            includesPrivateData = true,
+            includesDeviceEncryptedData = true,
+            includesExternalData = true,
+            userId = 999,
+            userLabel = "分身 #999",
+            isSystemApp = false,
+            preservesLoginMeta = true,
+            grantedPermissions = listOf(
+                "android.permission.CAMERA",
+                "android.permission.POST_NOTIFICATIONS"
+            ),
+            ssaid = "0123456789abcdef"
+        )
+
+        val json = original.toJsonString()
+        val parsed = ArchiveManifest.fromJsonString(json)
+
+        assertNotNull(parsed)
+        assertEquals(original, parsed)
+    }
+
+    /**
+     * 验证缺少包名或格式损坏的 JSON 文本会安全返回 `null`。
+     */
+    @Test
+    fun archiveManifest_invalidJson_returnsNull() {
+        assertNull(ArchiveManifest.fromJsonString("{}"))
+        assertNull(ArchiveManifest.fromJsonString("not-json"))
+    }
+
+    /**
+     * 验证 [ArchiveCatalogStore] 支持多用户/登录态字段的新增、倒序加载、校验状态更新与删除，且严格使用 UTF-8。
+     */
+    @Test
+    fun catalogStore_upsertUpdateAndDelete_persistsMultiUserAndLoginMetaInUtf8() = runTest {
+        val indexFile = File(tempFolder.root, "catalog.json")
+        val archiveFile1 = tempFolder.newFile("app1.cbak")
+        val archiveFile2 = tempFolder.newFile("app2.cbak")
+        val store = ArchiveCatalogStore(indexFile)
+
+        val rec1 = ArchiveRecord(
+            id = "u0_pkg.a_100",
+            packageName = "pkg.a",
+            appName = "应用甲",
+            versionName = "1.0",
+            backupMode = BackupMode.NON_ROOT,
+            archivePath = archiveFile1.absolutePath,
+            archiveSizeBytes = 1024L,
+            blake3Hash = "aaaa",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.FAST,
+            userId = 0,
+            userLabel = "主空间",
+            isSystemApp = false,
+            includesPrivateData = false,
+            preservesLoginMeta = false
+        )
+        val rec2 = rec1.copy(
+            id = "u999_pkg.b_200",
+            packageName = "pkg.b",
+            appName = "应用乙",
+            backupMode = BackupMode.ROOT,
+            archivePath = archiveFile2.absolutePath,
+            createdAtEpochMs = 2000L,
+            encrypted = true,
+            userId = 999,
+            userLabel = "分身 #999",
+            isSystemApp = true,
+            includesPrivateData = true,
+            preservesLoginMeta = true
+        )
+
+        store.upsertRecord(rec1)
+        store.upsertRecord(rec2)
+
+        val loaded = store.loadRecords(pruneMissing = true)
+        assertEquals(2, loaded.size)
+        assertEquals("u999_pkg.b_200", loaded[0].id)
+        assertEquals(999, loaded[0].userId)
+        assertEquals("分身 #999", loaded[0].userLabel)
+        assertTrue(loaded[0].isSystemApp)
+        assertTrue(loaded[0].includesPrivateData)
+        assertTrue(loaded[0].preservesLoginMeta)
+
+        // 更新校验状态并确认落盘文件包含 UTF-8 中文文本
+        store.updateVerifyState("u0_pkg.a_100", VerifyState.VALID)
+        val afterVerify = store.loadRecords(pruneMissing = true)
+        assertEquals(VerifyState.VALID, afterVerify.first { it.id == "u0_pkg.a_100" }.verifiedState)
+        assertTrue(indexFile.readText(Charsets.UTF_8).contains("分身 #999"))
+
+        // 删除磁盘文件后，pruneMissing = true 应自动过滤该失效条目
+        assertTrue(archiveFile2.delete())
+        val pruned = store.loadRecords(pruneMissing = true)
+        assertEquals(1, pruned.size)
+        assertEquals("u0_pkg.a_100", pruned.first().id)
+
+        // 删除索引条目
+        val remaining = store.removeRecord("u0_pkg.a_100")
+        assertTrue(remaining.isEmpty())
+    }
+}
