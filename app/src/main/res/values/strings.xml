@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneBackup</string>
+    <string name="root_available">Root：可用</string>
+    <string name="root_unavailable">Root：不可用（请先获取 Root 权限）</string>
+    <string name="backup_scope">备份范围</string>
+    <string name="storage_local">存储：本地</string>
+</resources>

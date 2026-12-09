@@ -1,0 +1,15 @@
+[package]
+name = "rust-phone-backup"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "phone_backup"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "phone_backup_worker"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
