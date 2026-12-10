@@ -167,10 +167,12 @@ fun BackupProgressStageScreen(
             )
         }
 
-        // 将勾选的扩展数据展开（兼容历史 PHOTOS_VIDEOS -> PHOTOS / VIDEOS）并去重，key 与 ViewModel 保持一致。
-        val expandedExtended = uiState.selectedExtendedTypes
+        // 将勾选的扩展数据展开（兼容历史 PHOTOS_VIDEOS -> PHOTOS / VIDEOS）并按 selectableEntries 固定顺序排列，
+        // 与 CrateBackupViewModel.startBackup 执行顺序严格一致，防止用户点击顺序不同导致顶部队列与后端进度错位。
+        val expandedExtendedSet = uiState.selectedExtendedTypes
             .flatMap { ExtendedDataType.expandLegacyType(it) }
-            .distinct()
+            .toSet()
+        val expandedExtended = ExtendedDataType.selectableEntries.filter { it in expandedExtendedSet }
         for (extType in expandedExtended) {
             val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
             entries.add(

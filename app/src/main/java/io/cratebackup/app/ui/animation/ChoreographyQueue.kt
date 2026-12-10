@@ -84,7 +84,7 @@ enum class ChoreographyPhase {
     /** 打包：四折耳合拢 -> 琥珀胶带拉合星光 -> BLAKE3 盖章（封箱盖章台）。 */
     BACKUP_SEAL,
 
-    /** 打包：传送带发运旧箱向右出库，同时下一只新空箱自左侧无缝滑入（出库口）。 */
+    /** 打包：已封纸箱向右上方平滑出库，同时下一只新空箱自右侧候场位向左无缝滑入主工位（出库交接）。 */
     BACKUP_DISPATCH,
 
     /** 恢复：封好箱的纸箱滑入 -> 撕开琥珀胶带并弹开四片折耳（撕胶开盖工位）。 */
@@ -96,7 +96,7 @@ enum class ChoreographyPhase {
     /** 恢复：体素从立方体逐块剥离并沿抛物线向上飞入 4×4 图标框重建应用图标（图标拼回工位）。 */
     RESTORE_RECONSTRUCT,
 
-    /** 恢复：空箱滑出回收，下一只待恢复封箱从左侧无缝接续入场（空箱回收口）。 */
+    /** 恢复：空箱向右上方滑出回收，下一只待恢复封箱从右侧候场位向左无缝接续入场（空箱回收交接）。 */
     RESTORE_HANDOFF,
 
     /** 质检：已封纸箱沿传送带滑入 BLAKE3 X 光扫描门架前方（待检入库工位）。 */
@@ -166,7 +166,7 @@ class OutgoingBoxSlot(
  * - 后端 Rust 引擎与双轨并发调度器以 100% 原生满速执行，前端状态机在 `withFrameNanos` 中
  *   以指数平滑动态倍速（`1.0x..2.6x`）消费队列，避免生硬跳帧或卡死。
  * - **多工位同屏流水线**：通过 [outgoingBox] 承接上一只出库纸箱，同时主工位处理当前纸箱、
- *   左侧入口工位提前预显下一只待入场纸箱，实现多箱同屏连续推进。
+ *   右侧候场排队工位静止预显下一只待入场纸箱，彻底让出左侧空间给 4×4×4 亚克力立方体底座。
  * - **大小应用双轨映射**：打包模式下，`isFastLane = true` 的小应用自动分配至最多 3 条并行快车道
  *   [fastLaneSlots]，`isFastLane = false` 的大应用走主线重型工位；纯小应用批次也会流畅走完并收敛。
  * - **三模式统一复用**：同时支持 [ChoreographyDirection.BACKUP]、[ChoreographyDirection.RESTORE]
@@ -236,7 +236,7 @@ class ChoreographyQueueState(
     var hasFastLaneItems: Boolean = false
         private set
 
-    /** 左侧入库工位是否还有下一只等待滑入的主线纸箱。 */
+    /** 右侧候场排队工位是否还有下一只等待滑入主工位的主线纸箱。 */
     var hasNextMainItem: Boolean = false
         private set
 
@@ -629,7 +629,8 @@ class ChoreographyQueueState(
      */
     private fun stepOutgoingBox(dtSec: Float) {
         if (!outgoingBox.active) return
-        outgoingBox.progress += dtSec * speedMultiplier / 0.42f
+        // 从 0f 起以约 0.34s 完成出库尾段滑行，与主工位离场终点精确衔接且无跳变。
+        outgoingBox.progress += dtSec * speedMultiplier / 0.34f
         if (outgoingBox.progress >= 1f) {
             outgoingBox.active = false
             outgoingBox.progress = 1f
@@ -882,9 +883,9 @@ class ChoreographyQueueState(
         mainCompletedCount++
         mainCursor++
         if (mainCursor < mainItemIndices.size) {
-            // 将旧箱交接给右侧出库口槽位继续滑出，实现前后箱体同屏连续流水线感。
+            // 将旧箱交接给右侧出库口槽位从 0f 起点继续平滑滑出，与主纸箱离场终点坐标严格对齐。
             outgoingBox.active = true
-            outgoingBox.progress = 0.25f
+            outgoingBox.progress = 0f
             outgoingBox.sealed = sealed
             outgoingBox.stampIsCorrupted = corrupted
             outgoingBox.divertDown = corrupted
