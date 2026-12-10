@@ -7,6 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::crypto::{derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter};
@@ -16,8 +17,14 @@ use crate::progress::{CancelChecker, NoopProgressCallback, ProgressCallback, Pro
 /// tar 内部清单文件的固定归档路径。
 pub(crate) const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 
-/// 流式复制缓冲区大小（256 KiB），减少系统调用与 JNI 回调边界开销，同时保持及时取消响应。
-pub(crate) const COPY_BUF_SIZE: usize = 256 * 1024;
+/// 流式复制缓冲区大小（1 MiB），减少大文件打包时的系统调用与边界切换开销，同时保持及时取消响应。
+pub(crate) const COPY_BUF_SIZE: usize = 1024 * 1024;
+
+/// 输出归档文件写入缓冲大小（4 MiB），降低底层文件系统写放大与上下文切换。
+const OUTPUT_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+/// 写入端 BLAKE3 Rayon 并行聚合缓冲大小（2 MiB），避免小块写入退化为单线程哈希。
+const WRITE_HASH_BUF_SIZE: usize = 2 * 1024 * 1024;
 
 /// 校验时按 8 MiB 批量送入 BLAKE3 Rayon，限制内存占用并让单个大归档也能使用多核。
 const VERIFY_HASH_BUF_SIZE: usize = 8 * 1024 * 1024;
@@ -220,28 +227,45 @@ pub(crate) struct PlannedEntry {
     pub(crate) size: u64,
 }
 
-/// 边写入边计算 BLAKE3 哈希与写入总字节数的流式包装器。
+/// 边写入边以 2 MiB 聚合缓冲执行多核 BLAKE3 哈希的流式写入包装器。
 pub(crate) struct HashingWriter<W: Write> {
     /// 底层输出流。
     inner: W,
     /// 增量 BLAKE3 哈希计算器。
     hasher: blake3::Hasher,
+    /// 聚合缓冲，满 2 MiB 后批量送入 `update_rayon` 释放多核吞吐。
+    hash_buf: Vec<u8>,
     /// 累计写入到底层流的总字节数。
     bytes_written: u64,
 }
 
 impl<W: Write> HashingWriter<W> {
-    /// 创建带 BLAKE3 实时哈希能力的写入器。
+    /// 创建带多核 BLAKE3 实时哈希能力的写入器。
     pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             hasher: blake3::Hasher::new(),
+            hash_buf: Vec::with_capacity(WRITE_HASH_BUF_SIZE),
             bytes_written: 0,
+        }
+    }
+
+    /// 将当前聚合缓冲中的待哈希字节批量提交给 Rayon 并行哈希。
+    #[inline]
+    fn flush_hash_buf(&mut self) {
+        if !self.hash_buf.is_empty() {
+            if self.hash_buf.len() >= 128 * 1024 {
+                self.hasher.update_rayon(&self.hash_buf);
+            } else {
+                self.hasher.update(&self.hash_buf);
+            }
+            self.hash_buf.clear();
         }
     }
 
     /// 完成写入并返回底层写入器、十六进制 BLAKE3 摘要及总字节数。
     pub(crate) fn into_inner_and_hash(mut self) -> io::Result<(W, String, u64)> {
+        self.flush_hash_buf();
         self.inner.flush()?;
         let hash_hex = self.hasher.finalize().to_hex().to_string();
         Ok((self.inner, hash_hex, self.bytes_written))
@@ -249,10 +273,19 @@ impl<W: Write> HashingWriter<W> {
 }
 
 impl<W: Write> Write for HashingWriter<W> {
-    /// 将数据写入底层流并同步送入 BLAKE3 哈希器。
+    /// 将数据写入底层流并聚合后批量送入多核 BLAKE3 哈希器。
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buf)?;
-        self.hasher.update(&buf[..written]);
+        let slice = &buf[..written];
+        if slice.len() >= WRITE_HASH_BUF_SIZE {
+            self.flush_hash_buf();
+            self.hasher.update_rayon(slice);
+        } else {
+            if self.hash_buf.len() + slice.len() > WRITE_HASH_BUF_SIZE {
+                self.flush_hash_buf();
+            }
+            self.hash_buf.extend_from_slice(slice);
+        }
         self.bytes_written = self.bytes_written.saturating_add(written as u64);
         Ok(written)
     }
@@ -515,7 +548,7 @@ fn write_backup_to_temp(
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<(String, u64)> {
     let file = File::create(tmp_path)?;
-    let buf_writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
+    let buf_writer = BufWriter::with_capacity(OUTPUT_BUF_SIZE, file);
     let mut hashing_writer = HashingWriter::new(buf_writer);
 
     let header = if passphrase.is_some() {
@@ -543,11 +576,13 @@ fn write_backup_to_temp(
         PayloadWriter::Plain(hashing_writer)
     };
 
-    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
+    // 极速模式（level == 1）下启用 zstd 负加速等级 -3，在高熵媒体/加密数据库场景大幅降低 CPU 开销且保持 100% 标准兼容。
+    let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
+    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
-    // 启用多线程 zstd 压缩（2..=6 线程），充分利用旗舰机多核性能；不支持时静默降级单线程
+    // 启用多线程 zstd 压缩（2..=8 线程），充分利用旗舰机多核性能；不支持时静默降级单线程
     let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 6) as u32)
+        .map(|n| n.get().clamp(2, 8) as u32)
         .unwrap_or(2);
     let _ = zstd_encoder.multithread(worker_threads);
 
@@ -932,51 +967,146 @@ pub(crate) fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError 
     CoreError::Io(err.to_string())
 }
 
-/// 展开所有输入源路径（支持单文件与递归目录），生成确定性排序的打包计划。
+/// 展开所有输入源路径（支持单文件与递归目录），利用 Rayon 并行扫描子目录以大幅缩短数十万小文件扫描耗时。
 pub(crate) fn plan_backup_entries(
     source_paths: &[String],
     archive_entries: &[String],
     cancel_checker: &CancelChecker,
 ) -> CoreResult<Vec<PlannedEntry>> {
-    let mut planned = Vec::new();
-    for (src_str, entry_str) in source_paths.iter().zip(archive_entries.iter()) {
-        cancel_checker.check()?;
-        let src_path = Path::new(src_str);
-        if !src_path.exists() {
-            return Err(CoreError::Io(format!(
-                "source path does not exist: {}",
-                src_str
-            )));
-        }
-        let normalized_entry = normalize_archive_entry(entry_str)?;
-        let meta = fs::symlink_metadata(src_path)?;
-        if meta.file_type().is_symlink() {
-            // 出于安全考虑跳过符号链接，避免越界打包宿主敏感系统文件
-            continue;
-        }
-        if meta.is_file() {
-            if normalized_entry.is_empty() || normalized_entry == MANIFEST_ENTRY_PATH {
-                return Err(CoreError::InvalidArgument(format!(
-                    "invalid archive entry path: {}",
-                    entry_str
+    let pairs: Vec<(&String, &String)> = source_paths.iter().zip(archive_entries.iter()).collect();
+    let per_root: CoreResult<Vec<Vec<PlannedEntry>>> = pairs
+        .into_par_iter()
+        .map(|(src_str, entry_str)| {
+            cancel_checker.check()?;
+            let src_path = Path::new(src_str);
+            if !src_path.exists() {
+                return Err(CoreError::Io(format!(
+                    "source path does not exist: {}",
+                    src_str
                 )));
             }
-            planned.push(PlannedEntry {
-                source_path: src_path.to_path_buf(),
-                archive_path: normalized_entry,
-                is_dir: false,
-                size: meta.len(),
-            });
-        } else if meta.is_dir() {
-            collect_directory_recursive(
-                src_path,
-                &normalized_entry,
-                cancel_checker,
-                &mut planned,
-            )?;
-        }
+            let normalized_entry = normalize_archive_entry(entry_str)?;
+            let meta = fs::symlink_metadata(src_path)?;
+            if meta.file_type().is_symlink() {
+                return Ok(Vec::new());
+            }
+            let mut local = Vec::new();
+            if meta.is_file() {
+                if normalized_entry.is_empty() || normalized_entry == MANIFEST_ENTRY_PATH {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "invalid archive entry path: {}",
+                        entry_str
+                    )));
+                }
+                local.push(PlannedEntry {
+                    source_path: src_path.to_path_buf(),
+                    archive_path: normalized_entry,
+                    is_dir: false,
+                    size: meta.len(),
+                });
+            } else if meta.is_dir() {
+                collect_directory_parallel_root(
+                    src_path,
+                    &normalized_entry,
+                    cancel_checker,
+                    &mut local,
+                )?;
+            }
+            Ok(local)
+        })
+        .collect();
+
+    let groups = per_root?;
+    let total_len: usize = groups.iter().map(Vec::len).sum();
+    let mut planned = Vec::with_capacity(total_len);
+    for mut g in groups {
+        planned.append(&mut g);
     }
     Ok(planned)
+}
+
+/// 对顶层大目录的一级子目录按 Rayon 并行展开（如微信 `MicroMsg` 下数十个子目录），显著降低目录遍历延迟。
+fn collect_directory_parallel_root(
+    dir_path: &Path,
+    archive_prefix: &str,
+    cancel_checker: &CancelChecker,
+    planned: &mut Vec<PlannedEntry>,
+) -> CoreResult<()> {
+    cancel_checker.check()?;
+    let read_dir = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut children: Vec<PathBuf> = Vec::new();
+    for item in read_dir {
+        if let Ok(entry) = item {
+            children.push(entry.path());
+        }
+    }
+    children.sort();
+
+    if children.is_empty() && !archive_prefix.is_empty() {
+        planned.push(PlannedEntry {
+            source_path: dir_path.to_path_buf(),
+            archive_path: archive_prefix.to_string(),
+            is_dir: true,
+            size: 0,
+        });
+        return Ok(());
+    }
+
+    let sub_results: CoreResult<Vec<Vec<PlannedEntry>>> = children
+        .into_par_iter()
+        .map(|child| {
+            cancel_checker.check()?;
+            let meta = match fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() {
+                return Ok(Vec::new());
+            }
+            let Some(file_name) = child.file_name().and_then(|n| n.to_str()) else {
+                return Ok(Vec::new());
+            };
+            let next_entry = if archive_prefix.is_empty() {
+                file_name.to_string()
+            } else {
+                format!("{}/{}", archive_prefix, file_name)
+            };
+            if meta.is_dir() && should_skip_archive_dir(&next_entry) {
+                return Ok(Vec::new());
+            }
+            let mut local = Vec::new();
+            if meta.is_file() {
+                if next_entry == MANIFEST_ENTRY_PATH {
+                    return Err(CoreError::InvalidArgument(
+                        "archive entry collides with reserved manifest.json".to_string(),
+                    ));
+                }
+                local.push(PlannedEntry {
+                    source_path: child,
+                    archive_path: next_entry,
+                    is_dir: false,
+                    size: meta.len(),
+                });
+            } else if meta.is_dir() {
+                collect_directory_recursive(&child, &next_entry, cancel_checker, &mut local)?;
+            }
+            Ok(local)
+        })
+        .collect();
+
+    for mut batch in sub_results? {
+        planned.append(&mut batch);
+    }
+    Ok(())
 }
 
 /// 判断归档内路径是否属于无需备份的可重建缓存/动态库目录（同时严格保留 `no_backup`）。
