@@ -717,8 +717,6 @@ private fun ExtendedDataTypeCard(
                         kind = mediaKind,
                         folders = folders,
                         excludedFolders = excludedMediaFolders,
-                        scanEngineLabel = estimate?.scanEngine?.label,
-                        scanElapsedMs = estimate?.scanElapsedMs ?: 0L,
                         onToggleFolder = onToggleMediaFolder,
                         onSelectAll = onSelectAllMediaFolders,
                         onClearAll = onClearAllMediaFolders
@@ -732,13 +730,12 @@ private fun ExtendedDataTypeCard(
 /**
  * 相册照片或视频卡片内部展开的文件夹多选下拉区域。
  *
- * 展示引擎与耗时信息、「全选 / 全不选」快捷操作，以及每个文件夹的名称、相对路径、文件数量与预计大小。
+ * 仅展示用户关心的简洁信息：「全选 / 全不选」快捷操作，以及每个文件夹的名称、相对路径、文件数量与预计大小；
+ * 扫描引擎与耗时仅记录在 Logcat，不向普通用户界面暴露工程术语。
  *
  * @param kind 媒体分类（照片或视频）。
  * @param folders 扫描到的文件夹分桶列表。
  * @param excludedFolders 当前取消勾选的文件夹相对路径集合。
- * @param scanEngineLabel 实际使用的扫描引擎中文名称。
- * @param scanElapsedMs 扫描耗时（毫秒）。
  * @param onToggleFolder 切换单个文件夹勾选状态回调。
  * @param onSelectAll 全选所有文件夹回调。
  * @param onClearAll 取消勾选所有文件夹回调。
@@ -748,8 +745,6 @@ private fun MediaFolderDropdownSection(
     kind: MediaKind,
     folders: List<MediaFolderBucket>,
     excludedFolders: Set<String>,
-    scanEngineLabel: String?,
-    scanElapsedMs: Long,
     onToggleFolder: (MediaFolderBucket) -> Unit,
     onSelectAll: () -> Unit,
     onClearAll: () -> Unit
@@ -771,18 +766,14 @@ private fun MediaFolderDropdownSection(
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // 顶部快捷操作栏 + 扫描引擎指标
+        // 顶部快捷操作栏
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (!scanEngineLabel.isNullOrBlank()) {
-                    "$scanEngineLabel · ${scanElapsedMs}ms"
-                } else {
-                    "勾选需要备份的文件夹"
-                },
+                text = "勾选需要备份的文件夹",
                 style = MaterialTheme.typography.labelSmall,
                 color = scheme.onSurfaceVariant,
                 maxLines = 1,

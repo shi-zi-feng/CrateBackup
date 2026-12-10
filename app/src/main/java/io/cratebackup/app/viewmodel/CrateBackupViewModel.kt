@@ -807,32 +807,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             val appsWeightedFraction =
                                 (progressSnapshot.overallProgressFraction * enrichedApps.size) /
                                     totalItemsCount.coerceAtLeast(1)
-                            val dualTrackActiveHint = when {
-                                progressSnapshot.activeMainTrackKey != null &&
-                                    progressSnapshot.activeFastTrackKeys.isNotEmpty() -> {
-                                    "双轨并行：主线 1 + 快车道 ${progressSnapshot.activeFastTrackKeys.size} 路打包中"
-                                }
-                                progressSnapshot.activeFastTrackKeys.size > 1 -> {
-                                    "快车道 ${progressSnapshot.activeFastTrackKeys.size} 路并行打包中"
-                                }
-                                else -> null
-                            }
+                            val activeCount = progressSnapshot.activeKeys.size
                             val completedSnapshot = completed.toSet() + progressSnapshot.completedKeys
                             val failedSnapshot = failed.toMap() + progressSnapshot.failedKeys
                             val finishedCount = completedSnapshot.size + failedSnapshot.size
                             _uiState.update { state ->
                                 val baseState = latestState ?: state.activeBackup
-                                val mergedStatus = when {
-                                    dualTrackActiveHint != null && baseState.statusMessage.isNotBlank() -> {
-                                        "$dualTrackActiveHint · ${baseState.statusMessage}"
-                                    }
-                                    dualTrackActiveHint != null -> dualTrackActiveHint
-                                    else -> baseState.statusMessage
+                                val mergedStatus = baseState.statusMessage.ifBlank {
+                                    if (activeCount > 1) "正在同时打包 $activeCount 个应用…" else "正在打包…"
                                 }
                                 state.copy(
                                     activeBackup = baseState.copy(
                                         isRunning = true,
-                                        currentIndex = (finishedCount + progressSnapshot.activeKeys.size)
+                                        currentIndex = (finishedCount + activeCount)
                                             .coerceIn(1, totalItemsCount),
                                         totalApps = totalItemsCount,
                                         batchProgressFraction = maxOf(
@@ -1162,7 +1149,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     currentIndex = 1,
                     totalCount = archives.size,
                     progressFraction = 0f,
-                    message = "准备启动 BLAKE3 X 光质检…",
+                    message = "准备校验归档…",
                     passedIds = emptySet(),
                     corruptedIds = emptyMap(),
                     bytesVerified = 0L,
@@ -1194,7 +1181,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 isRunning = true,
                                 currentArchive = archive,
                                 currentIndex = currentIdx,
-                                message = "正在 X 光质检 ${archive.appName} ($currentIdx/${archives.size})…"
+                                message = "正在校验 ${archive.appName} ($currentIdx/${archives.size})…"
                             )
                         )
                     }
@@ -1240,7 +1227,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     val verifiedNow = completedBytes.get().coerceAtMost(totalBytes)
                     val fraction = if (completedCount == archives.size) 1f else
                         (verifiedNow.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
-                    val stepSummary = "已质检 $completedCount / ${archives.size} 个归档"
+                    val stepSummary = "已校验 $completedCount / ${archives.size} 个归档"
                     _uiState.update { state ->
                         state.copy(
                             verification = state.verification.copy(

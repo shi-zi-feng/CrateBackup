@@ -160,11 +160,11 @@ fun BackupProgressStageScreen(
                 }
                 Text(
                     text = when {
-                        !isEngineFinished -> "正在全速打包中"
+                        !isEngineFinished -> "正在打包"
                         active.stage == BackupStage.COMPLETED -> "打包已完成"
                         active.stage == BackupStage.CANCELLED -> "打包已取消"
                         active.stage == BackupStage.FAILED -> "打包失败"
-                        else -> "打包工坊舞台"
+                        else -> "打包进度"
                     },
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
                 )

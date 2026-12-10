@@ -187,8 +187,6 @@ fun BackupStageCanvas(
     val scratch = remember { IsoDrawScratch() }
     val emptyCubeState = remember { AcrylicVoxelCubeState() }
     var frameTick by remember { mutableIntStateOf(0) }
-    var activeStationIdx by remember(direction) { mutableIntStateOf(-1) }
-    var showFastLaneBanner by remember(direction) { mutableStateOf(false) }
 
     // 仅在队列活跃或尚未收敛时运行 withFrameNanos，完成后自动退出实现零空闲唤醒。
     LaunchedEffect(
@@ -210,8 +208,6 @@ fun BackupStageCanvas(
             isEngineFinished = latestEngineDone,
             skipRequested = latestSkip
         )
-        activeStationIdx = resolveActiveStationIndex(direction, queue.phase)
-        showFastLaneBanner = direction == ChoreographyDirection.BACKUP && queue.hasFastLaneItems
         latestCallback(
             queue.currentVisualKey(latestItems),
             queue.visuallyCompletedCount,
@@ -225,7 +221,6 @@ fun BackupStageCanvas(
         var lastReportedKey: String? = null
         var lastReportedCount = -1
         var lastReportedDone = false
-        var lastReportedStation = activeStationIdx
 
         while (true) {
             withFrameNanos { frameNanos ->
@@ -242,16 +237,6 @@ fun BackupStageCanvas(
                         skipRequested = latestSkip
                     )
                     frameTick++
-
-                    val station = resolveActiveStationIndex(direction, queue.phase)
-                    if (station != lastReportedStation) {
-                        lastReportedStation = station
-                        activeStationIdx = station
-                    }
-                    val hasFast = direction == ChoreographyDirection.BACKUP && queue.hasFastLaneItems
-                    if (hasFast != showFastLaneBanner) {
-                        showFastLaneBanner = hasFast
-                    }
 
                     val vKey = queue.currentVisualKey(latestItems)
                     val vCount = queue.visuallyCompletedCount
@@ -328,9 +313,9 @@ fun BackupStageCanvas(
                 )
             }
 
-            // 2. 正向打包且存在 <100MB 小应用时，在顶部右侧绘制 3 路「并行快车道」高架微缩流水线。
+            // 2. 正向打包且存在 <100MB 小应用时，在顶部右侧干净空间无轨平滑飘移展示最多 3 只并发迷你纸箱。
             if (hasFastLane) {
-                drawParallelFastLaneTrack(
+                drawParallelFastLaneBoxes(
                     drawScope = this,
                     queue = queue,
                     scratch = scratch
@@ -357,39 +342,26 @@ fun BackupStageCanvas(
                 )
             }
 
-            // 关键几何定位：贯穿工坊底部的全宽传送带、左下角亚克力立方体底座与中央主纸箱工位。
+            // 关键几何定位：清爽开阔的工坊地面、左下角亚克力立方体底座与中央主纸箱工位。
             val voxelUnit = (minOf(w, h) * 0.054f).coerceIn(9f, 22f)
             val cubeOriginX = w * 0.23f
-            val cubeOriginY = h * 0.72f
+            val cubeOriginY = h * 0.67f
 
             val boxUnit = (minOf(w, h) * 0.132f).coerceIn(20f, 50f)
             val baseBoxX = when (direction) {
                 ChoreographyDirection.VERIFY -> w * 0.50f
                 else -> w * 0.60f
             }
-            val baseBoxY = h * 0.67f
-            val beltY = baseBoxY + boxUnit * 1.88f
+            val baseBoxY = h * 0.62f
+            val floorY = baseBoxY + boxUnit * 1.72f
 
-            // 4. 贯穿工坊底部的全宽工业传送带（5 滚轮 + 支撑脚架 + 进出库门框）。
-            CartoonCardboardBoxRenderer.drawConveyorBelt(
+            // 4. 干净简洁的工坊地面接触阴影（移除机械传送带与左右门柱，彻底消除视野遮挡）。
+            CartoonCardboardBoxRenderer.drawStageFloorShadow(
                 drawScope = this,
-                beltLeft = w * 0.03f,
-                beltRight = w * 0.97f,
-                beltCenterY = beltY,
-                beltHeight = boxUnit * 0.44f,
-                scrollOffsetPx = queue.beltScrollPx,
-                rollerCount = 5,
-                stripeColor = if (direction == ChoreographyDirection.VERIFY) {
-                    CrateColors.LaserCyan
-                } else {
-                    CrateColors.TapeAmber
-                }
-            )
-            drawFactoryPortFrames(
-                drawScope = this,
-                beltY = beltY,
-                boxUnit = boxUnit,
-                isVerifyMode = direction == ChoreographyDirection.VERIFY
+                centerX = baseBoxX,
+                floorY = floorY,
+                width = boxUnit * 4.4f,
+                height = boxUnit * 0.72f
             )
 
             // 5. 质检模式：绘制 BLAKE3 蓝青色 X 光扫描门架后立柱与扫描光幕背层。
@@ -397,7 +369,7 @@ fun BackupStageCanvas(
                 drawXrayPortalBack(
                     drawScope = this,
                     portalCenterX = baseBoxX,
-                    beltY = beltY,
+                    beltY = floorY,
                     boxUnit = boxUnit,
                     isScanning = phase == ChoreographyPhase.VERIFY_XRAY_SCAN,
                     isCorruptedAlert = phase == ChoreographyPhase.VERIFY_STAMP_DISPATCH && queue.currentItemCorrupted
@@ -427,6 +399,14 @@ fun BackupStageCanvas(
                     stampProgress = if (direction == ChoreographyDirection.RESTORE) 1f else 0f,
                     mood = if (previewSealed) BoxMood.SEALED_WINK else BoxMood.IDLE
                 )
+                CartoonCardboardBoxRenderer.drawStageFloorShadow(
+                    drawScope = this,
+                    centerX = incomingX,
+                    floorY = floorY,
+                    width = boxUnit * 3.2f,
+                    height = boxUnit * 0.54f,
+                    alphaScale = 0.72f
+                )
                 CartoonCardboardBoxRenderer.drawBoxBackLayer(this, incomingPose, scratch)
                 CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, incomingPose, scratch)
             }
@@ -447,6 +427,14 @@ fun BackupStageCanvas(
                     stampIsCorrupted = queue.outgoingBox.stampIsCorrupted,
                     mood = if (queue.outgoingBox.stampIsCorrupted) BoxMood.CORRUPTED_ALERT else BoxMood.DISPATCH_ZOOM,
                     dispatchSpeedFactor = (1f - outEase * 0.6f).coerceIn(0f, 1f)
+                )
+                CartoonCardboardBoxRenderer.drawStageFloorShadow(
+                    drawScope = this,
+                    centerX = outX,
+                    floorY = outY + boxUnit * 1.62f,
+                    width = boxUnit * 3.4f,
+                    height = boxUnit * 0.56f,
+                    alphaScale = (1f - outEase * 0.55f).coerceIn(0.2f, 0.85f)
                 )
                 CartoonCardboardBoxRenderer.drawBoxBackLayer(this, outPose, scratch)
                 CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, outPose, scratch)
@@ -573,7 +561,7 @@ fun BackupStageCanvas(
                 drawXrayPortalFront(
                     drawScope = this,
                     portalCenterX = baseBoxX,
-                    beltY = beltY,
+                    beltY = floorY,
                     boxUnit = boxUnit,
                     isScanning = phase == ChoreographyPhase.VERIFY_XRAY_SCAN,
                     scanProgress = queue.xrayScanProgress,
@@ -591,197 +579,53 @@ fun BackupStageCanvas(
                 scratch = scratch
             )
         }
-
-        // 顶部左侧快车道徽章（仅当打包批次含 <100MB 小应用并行轨道时显示）。
-        if (showFastLaneBanner) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 10.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(semantics.cyanContainer.copy(alpha = 0.92f))
-                    .border(1.dp, semantics.borderColor.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    text = "快车道 ×3 · <100MB 并行",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = semantics.onCyanContainer,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 10.sp
-                    )
-                )
-            }
-        }
-
-        // 顶部/底部工位标牌栏：清晰展示 4 座工厂工位并高亮当前激活工位。
-        FactoryStationSignboardRow(
-            direction = direction,
-            activeStationIdx = activeStationIdx,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-        )
     }
 }
 
 /**
- * 工坊流水线 4 座工位标牌栏组件（自动适配四态主题高对比配色）。
+ * 在舞台顶部右侧干净悬浮空间无轨平滑飘移展示 `<100MB` 小应用并行迷你纸箱（最多 3 只并发）。
  *
- * @param direction 舞台方向（决定 4 座工位中文名称）。
- * @param activeStationIdx 当前激活的工位下标（`0..3`，空闲或完成时为 `-1`）。
- * @param modifier 布局修饰符。
- */
-@Composable
-private fun FactoryStationSignboardRow(
-    direction: ChoreographyDirection,
-    activeStationIdx: Int,
-    modifier: Modifier = Modifier
-) {
-    val labels = remember(direction) {
-        when (direction) {
-            ChoreographyDirection.BACKUP -> listOf("切片台", "装箱台", "封箱盖章", "出库口")
-            ChoreographyDirection.RESTORE -> listOf("封箱入库", "撕胶开盖", "图标拼回", "空箱回收")
-            ChoreographyDirection.VERIFY -> listOf("待检入库", "X光扫描", "盖章分流", "质检出库")
-        }
-    }
-    val semantics = LocalCrateSemanticColors.current
-    val colorScheme = MaterialTheme.colorScheme
-    val activeAccent = when (direction) {
-        ChoreographyDirection.BACKUP -> CrateColors.TapeAmber
-        ChoreographyDirection.RESTORE -> CrateColors.AcrylicMint
-        ChoreographyDirection.VERIFY -> CrateColors.LaserCyan
-    }
-
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        labels.forEachIndexed { idx, title ->
-            val isActive = idx == activeStationIdx
-            val bg = if (isActive) {
-                colorScheme.surfaceContainerLow.copy(alpha = 0.96f)
-            } else {
-                colorScheme.surfaceContainer.copy(alpha = 0.78f)
-            }
-            val border = if (isActive) {
-                activeAccent
-            } else {
-                colorScheme.outlineVariant.copy(alpha = 0.55f)
-            }
-
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(bg)
-                    .border(if (isActive) 1.5.dp else 1.dp, border, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isActive) activeAccent else semantics.mutedText.copy(alpha = 0.40f)
-                        )
-                )
-                Text(
-                    text = " $title",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = if (isActive) colorScheme.onSurface else semantics.mutedText,
-                        fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
-                        fontSize = 10.sp
-                    ),
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
-/**
- * 将当前 [ChoreographyPhase] 映射为工位标牌的 0..3 高亮下标。
- *
- * @param direction 舞台编排方向。
- * @param phase 当前视觉阶段。
- * @return 激活工位下标（`0..3`），空闲或全部完成时返回 `-1`。
- */
-private fun resolveActiveStationIndex(
-    direction: ChoreographyDirection,
-    phase: ChoreographyPhase
-): Int = when (direction) {
-    ChoreographyDirection.BACKUP -> when (phase) {
-        ChoreographyPhase.BACKUP_SLICE -> 0
-        ChoreographyPhase.BACKUP_PACK_LEAP -> 1
-        ChoreographyPhase.BACKUP_SEAL -> 2
-        ChoreographyPhase.BACKUP_DISPATCH -> 3
-        else -> -1
-    }
-
-    ChoreographyDirection.RESTORE -> when (phase) {
-        ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> 1
-        ChoreographyPhase.RESTORE_UNBOX_LEAP -> 1
-        ChoreographyPhase.RESTORE_RECONSTRUCT -> 2
-        ChoreographyPhase.RESTORE_HANDOFF -> 3
-        else -> -1
-    }
-
-    ChoreographyDirection.VERIFY -> when (phase) {
-        ChoreographyPhase.VERIFY_ARRIVE -> 0
-        ChoreographyPhase.VERIFY_XRAY_SCAN -> 1
-        ChoreographyPhase.VERIFY_STAMP_DISPATCH -> 2
-        else -> -1
-    }
-}
-
-/**
- * 在舞台顶部右侧绘制 `<100MB` 小应用 3 路「并行快车道」高架微缩传送带与最多 3 只同步封箱滑出的迷你纸箱。
+ * 不绘制任何高架轨道条或传送带，仅在每只活跃迷你纸箱下方附带柔和悬浮影，避免遮挡顶部图标网格与主工位视野。
  *
  * @param drawScope Canvas 绘制作用域。
  * @param queue 编排状态机（读取预分配 [ChoreographyQueueState.fastLaneSlots]）。
  * @param scratch 零分配绘制缓冲区。
  */
-private fun drawParallelFastLaneTrack(
+private fun drawParallelFastLaneBoxes(
     drawScope: DrawScope,
     queue: ChoreographyQueueState,
     scratch: IsoDrawScratch
 ) {
     val w = drawScope.size.width
     val h = drawScope.size.height
-    val trackLeft = w * 0.44f
-    val trackRight = w * 0.96f
-    val trackTop = h * 0.14f
-    val laneSpacing = (h * 0.088f).coerceIn(20f, 34f)
-    val miniUnit = (minOf(w, h) * 0.048f).coerceIn(8f, 16f)
+    val laneLeft = w * 0.48f
+    val laneRight = w * 0.95f
+    val laneTop = h * 0.16f
+    val laneSpacing = (h * 0.084f).coerceIn(18f, 30f)
+    val miniUnit = (minOf(w, h) * 0.044f).coerceIn(8f, 15f)
 
     for (lane in 0 until ChoreographyQueueState.FAST_LANE_CAPACITY) {
-        val beltY = trackTop + lane * laneSpacing + miniUnit * 1.45f
-        CartoonCardboardBoxRenderer.drawConveyorBelt(
-            drawScope = drawScope,
-            beltLeft = trackLeft,
-            beltRight = trackRight,
-            beltCenterY = beltY,
-            beltHeight = (miniUnit * 0.48f).coerceIn(6f, 10f),
-            scrollOffsetPx = queue.fastBeltScrollPx + lane * 18f,
-            rollerCount = 3,
-            stripeColor = CrateColors.AcrylicCyan
-        )
-
         val slot = queue.fastLaneSlots[lane]
         if (!slot.active) continue
 
         val p = slot.progress.coerceIn(0f, 1f)
-        val boxX = trackLeft + miniUnit * 1.6f + p * (trackRight - trackLeft - miniUnit * 2.4f)
-        val boxY = beltY - miniUnit * 1.72f
+        val bobY = sin(queue.elapsedSec * 5.2f + lane * 1.9f) * 2.5f
+        val boxX = laneLeft + miniUnit * 1.4f + p * (laneRight - laneLeft - miniUnit * 2.2f)
+        val boxY = laneTop + lane * laneSpacing + bobY
         val flapClose = ((p - 0.18f) / 0.28f).coerceIn(0f, 1f)
         val tapeProg = ((p - 0.42f) / 0.22f).coerceIn(0f, 1f)
         val stampProg = ((p - 0.62f) / 0.20f).coerceIn(0f, 1f)
         val zoomFactor = ((p - 0.72f) / 0.28f).coerceIn(0f, 1f)
+
+        // 活跃迷你纸箱下方的轻量悬浮接触影（无轨道条）。
+        CartoonCardboardBoxRenderer.drawStageFloorShadow(
+            drawScope = drawScope,
+            centerX = boxX,
+            floorY = boxY + miniUnit * 1.65f,
+            width = miniUnit * 3.0f,
+            height = miniUnit * 0.55f,
+            alphaScale = 0.65f
+        )
 
         val miniPose = CardboardBoxPose(
             originX = boxX,
@@ -813,53 +657,6 @@ private fun drawParallelFastLaneTrack(
         }
         CartoonCardboardBoxRenderer.drawBoxFrontLayer(drawScope, miniPose, scratch)
     }
-}
-
-/**
- * 绘制流水线左右两端的工厂进/出库门框轮廓，增强工业厂房边界感。
- *
- * @param drawScope Canvas 绘制作用域。
- * @param beltY 主传送带中心 Y。
- * @param boxUnit 主纸箱单位尺寸。
- * @param isVerifyMode 是否处于质检模式（调整门框警示灯颜色）。
- */
-private fun drawFactoryPortFrames(
-    drawScope: DrawScope,
-    beltY: Float,
-    boxUnit: Float,
-    isVerifyMode: Boolean
-) {
-    val w = drawScope.size.width
-    val frameH = boxUnit * 2.8f
-    val frameTop = beltY - frameH
-    val pillarW = 10f
-    val beaconColor = if (isVerifyMode) CrateColors.LaserCyan else CrateColors.TapeAmber
-
-    // 左侧入库门柱。
-    drawScope.drawRoundRect(
-        color = CrateColors.ConveyorMetal.copy(alpha = 0.75f),
-        topLeft = Offset(w * 0.025f, frameTop),
-        size = Size(pillarW, frameH),
-        cornerRadius = CornerRadius(4f, 4f)
-    )
-    drawScope.drawCircle(
-        color = beaconColor.copy(alpha = 0.85f),
-        radius = 4f,
-        center = Offset(w * 0.025f + pillarW * 0.5f, frameTop + 8f)
-    )
-
-    // 右侧出库门柱。
-    drawScope.drawRoundRect(
-        color = CrateColors.ConveyorMetal.copy(alpha = 0.75f),
-        topLeft = Offset(w * 0.975f - pillarW, frameTop),
-        size = Size(pillarW, frameH),
-        cornerRadius = CornerRadius(4f, 4f)
-    )
-    drawScope.drawCircle(
-        color = CrateColors.StampGreen.copy(alpha = 0.88f),
-        radius = 4f,
-        center = Offset(w * 0.975f - pillarW * 0.5f, frameTop + 8f)
-    )
 }
 
 /**
