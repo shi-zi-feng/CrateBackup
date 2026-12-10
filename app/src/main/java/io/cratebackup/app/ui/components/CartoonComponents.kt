@@ -6,9 +6,6 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.util.LruCache
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -96,6 +93,45 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+/** Material Design 3 卡片复用圆角形状，避免列表滑动重组时重复分配对象。 */
+private val Md3CardShape = RoundedCornerShape(20.dp)
+
+/** Material Design 3 标签胶囊复用圆角形状。 */
+private val ChipShapeMd3 = RoundedCornerShape(12.dp)
+
+/** 卡通纸箱工坊标签胶囊复用圆角形状。 */
+private val ChipShapeCartoon = RoundedCornerShape(10.dp)
+
+/** 应用图标容器复用圆角形状。 */
+private val AppIconShape = RoundedCornerShape(12.dp)
+
+/**
+ * 线程局部本地日期时间格式化器缓存（按当前 [Locale] 自动失效重建），
+ * 消除列表项重组期间反复构造 [SimpleDateFormat] 的 GC 抖动。
+ */
+private object TimestampFormatterCache {
+    private val localFormatter = ThreadLocal<Pair<Locale, SimpleDateFormat>>()
+
+    /**
+     * 使用线程局部缓存的 `yyyy-MM-dd HH:mm` 格式化器格式化毫秒时间戳。
+     *
+     * @param epochMs 毫秒级时间戳。
+     * @return 本地日期时间字符串。
+     */
+    fun format(epochMs: Long): String {
+        val currentLocale = Locale.getDefault()
+        val cached = localFormatter.get()
+        val formatter = if (cached != null && cached.first == currentLocale) {
+            cached.second
+        } else {
+            SimpleDateFormat("yyyy-MM-dd HH:mm", currentLocale).also {
+                localFormatter.set(currentLocale to it)
+            }
+        }
+        return formatter.format(Date(epochMs))
+    }
+}
+
 /**
  * 将卡通浅色语义容器色自动映射到当前四态（卡通浅/深、MD3浅/深）的高对比表面色。
  */
@@ -151,12 +187,11 @@ fun CartoonCard(
     val resolvedBg = resolveAdaptiveSurfaceColor(containerColor)
 
     if (isMd3) {
-        val md3Shape = RoundedCornerShape(20.dp)
         if (onClick != null) {
             Card(
                 onClick = onClick,
                 modifier = modifier,
-                shape = md3Shape,
+                shape = Md3CardShape,
                 colors = CardDefaults.cardColors(
                     containerColor = resolvedBg,
                     contentColor = MaterialTheme.colorScheme.onSurface
@@ -168,7 +203,7 @@ fun CartoonCard(
         } else {
             Card(
                 modifier = modifier,
-                shape = md3Shape,
+                shape = Md3CardShape,
                 colors = CardDefaults.cardColors(
                     containerColor = resolvedBg,
                     contentColor = MaterialTheme.colorScheme.onSurface
@@ -192,7 +227,7 @@ fun CartoonCard(
         shadowColor
     }
 
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = remember(cornerRadius) { RoundedCornerShape(cornerRadius) }
 
     // 仅可点击卡片才订阅按压状态与位移动画，静态卡片走零动画轻量路径以提升长页面滑动帧率。
     val interactionModifier = if (onClick != null) {
@@ -220,8 +255,9 @@ fun CartoonCard(
             .border(BorderStroke(borderWidth, effectiveBorder), shape)
     }
 
-    Box(
-        modifier = modifier
+    // 当阴影偏移为 0 时直接跳过硬投影绘制，进一步降低长列表静态行卡片的绘制开销。
+    val shadowModifier = if (shadowOffset > 0.dp) {
+        Modifier
             .padding(end = shadowOffset, bottom = shadowOffset)
             .drawBehind {
                 val offsetPx = shadowOffset.toPx()
@@ -233,6 +269,13 @@ fun CartoonCard(
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
                 )
             }
+    } else {
+        Modifier
+    }
+
+    Box(
+        modifier = modifier
+            .then(shadowModifier)
             .then(interactionModifier)
             .padding(contentPadding)
     ) {
@@ -434,7 +477,7 @@ fun CartoonChip(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
-    val shape = RoundedCornerShape(if (isMd3) 12.dp else 10.dp)
+    val shape = if (isMd3) ChipShapeMd3 else ChipShapeCartoon
 
     val (bg, fg) = when (containerColor) {
         CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
@@ -453,9 +496,13 @@ fun CartoonChip(
     }
 
     Surface(
-        modifier = modifier
-            .clip(shape)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        modifier = if (onClick != null) {
+            modifier
+                .clip(shape)
+                .clickable(onClick = onClick)
+        } else {
+            modifier
+        },
         shape = shape,
         color = bg,
         border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
@@ -504,7 +551,7 @@ fun CartoonIconChip(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
-    val shape = RoundedCornerShape(if (isMd3) 12.dp else 10.dp)
+    val shape = if (isMd3) ChipShapeMd3 else ChipShapeCartoon
 
     val (bg, fg) = when (containerColor) {
         CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
@@ -620,26 +667,43 @@ fun StickyFilterToolbar(
 }
 
 /**
- * 面向千级应用列表的受限并发图标解码器与 180 项 LRU 内存缓存。
+ * 面向千级应用与历史归档预览列表的受限并发图标解码器与 256 项 LRU 内存缓存。
  *
  * 通过 `Semaphore(permits = 4)` 限制并发 `PackageManager.getApplicationIcon` 解码数，
- * 并严格下采样至 `96×96 px`，防止快速滑动 1,000 个应用时出现线程风暴或显存抖动。
+ * 严格下采样至 `96×96 px`，并对已卸载/无图标包名提供 128 项负向 LRU 缓存，
+ * 避免快速滑动历史备份仓库时反复触发无效 Binder IPC 与显存抖动。
  */
 private object AppIconMemoryCache {
     /** 目标图标统一像素边长（96×96 px，兼顾 3x 屏幕清晰度与低显存占用）。 */
     private const val TARGET_ICON_PX = 96
 
-    /** 最多缓存 180 个已解码应用图标位图。 */
-    private val cache = LruCache<String, ImageBitmap>(180)
+    /** 最多缓存 256 个已解码应用图标位图（峰值显存约 9 MB）。 */
+    private val cache = LruCache<String, ImageBitmap>(256)
+
+    /** 负向缓存：记录最近未查到图标的已卸载或虚拟包名，避免滑动时重复 IPC 查询。 */
+    private val missingPackages = LruCache<String, Boolean>(128)
 
     /** 并发图标解码信号量（最多 4 个后台解码协程同时运行）。 */
     private val decodeSemaphore = Semaphore(permits = 4)
 
     /**
      * 读取缓存中的应用图标。
+     *
+     * @param packageName 目标应用包名。
+     * @return 命中时返回已下采样的 [ImageBitmap]，未命中返回 `null`。
      */
     fun get(packageName: String): ImageBitmap? = synchronized(cache) {
         cache.get(packageName)
+    }
+
+    /**
+     * 判断指定包名是否已被负向缓存标记为无可用本地图标。
+     *
+     * @param packageName 目标应用包名。
+     * @return 若近期已确认无法从系统加载图标则返回 `true`。
+     */
+    fun isKnownMissing(packageName: String): Boolean = synchronized(cache) {
+        missingPackages.get(packageName) == true
     }
 
     /**
@@ -647,27 +711,38 @@ private object AppIconMemoryCache {
      *
      * @param context Android 上下文。
      * @param packageName 目标应用包名。
-     * @return 成功返回 [ImageBitmap]，失败返回 null。
+     * @return 成功返回 [ImageBitmap]，失败时写入负向缓存并返回 `null`。
      */
     suspend fun loadOrDecode(context: Context, packageName: String): ImageBitmap? {
         get(packageName)?.let { return it }
+        if (isKnownMissing(packageName)) return null
         return withContext(Dispatchers.IO) {
             decodeSemaphore.withPermit {
                 get(packageName)?.let { return@withPermit it }
-                runCatching {
+                if (isKnownMissing(packageName)) return@withPermit null
+                val decoded = runCatching {
                     val drawable = context.packageManager.getApplicationIcon(packageName)
-                    drawableToDownscaledImageBitmap(drawable, TARGET_ICON_PX).also { bitmap ->
-                        synchronized(cache) {
-                            cache.put(packageName, bitmap)
-                        }
-                    }
+                    drawableToDownscaledImageBitmap(drawable, TARGET_ICON_PX)
                 }.getOrNull()
+                synchronized(cache) {
+                    if (decoded != null) {
+                        missingPackages.remove(packageName)
+                        cache.put(packageName, decoded)
+                    } else {
+                        missingPackages.put(packageName, true)
+                    }
+                }
+                decoded
             }
         }
     }
 
     /**
      * 将任意尺寸 [Drawable] 严格缩放为 `sizePx × sizePx` 的 [ImageBitmap]。
+     *
+     * @param drawable 系统返回的应用图标 [Drawable]。
+     * @param sizePx 目标像素边长。
+     * @return 下采样后的 [ImageBitmap]。
      */
     private fun drawableToDownscaledImageBitmap(drawable: Drawable, sizePx: Int): ImageBitmap {
         if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
@@ -687,7 +762,7 @@ private object AppIconMemoryCache {
 }
 
 /**
- * 异步加载并带 180 项 LRU 缓存与 4 路并发限流的应用图标组件。
+ * 异步加载并带 256 项 LRU 缓存、负向缓存与 4 路并发限流的应用图标组件。
  *
  * @param packageName 目标应用包名。
  * @param contentDescription 无障碍描述文本。
@@ -711,16 +786,15 @@ fun AppIconImage(
     }
 
     LaunchedEffect(packageName) {
-        if (iconBitmap == null) {
+        if (iconBitmap == null && !AppIconMemoryCache.isKnownMissing(packageName)) {
             iconBitmap = AppIconMemoryCache.loadOrDecode(context, packageName)
         }
     }
 
-    val shape = RoundedCornerShape(12.dp)
     Box(
         modifier = modifier
             .size(size)
-            .clip(shape)
+            .clip(AppIconShape)
             .background(
                 if (iconBitmap == null) {
                     if (isMd3) MaterialTheme.colorScheme.surfaceContainerHigh else fallbackColor.copy(alpha = 0.55f)
@@ -729,7 +803,7 @@ fun AppIconImage(
                 }
             )
             .then(
-                if (isMd3) Modifier else Modifier.border(1.5.dp, semantics.borderColor, shape)
+                if (isMd3) Modifier else Modifier.border(1.5.dp, semantics.borderColor, AppIconShape)
             ),
         contentAlignment = Alignment.Center
     ) {
@@ -738,9 +812,7 @@ fun AppIconImage(
             Image(
                 bitmap = loaded,
                 contentDescription = contentDescription,
-                modifier = Modifier
-                    .size(size)
-                    .clip(shape)
+                modifier = Modifier.size(size)
             )
         } else {
             Icon(
@@ -887,10 +959,12 @@ fun formatSpeed(bytesPerSec: Long): String {
 }
 
 /**
- * 将毫秒级时间戳格式化为易读的本地日期时间字符串。
+ * 将毫秒级时间戳格式化为易读的本地日期时间字符串（复用线程局部格式化器，无重组分配开销）。
+ *
+ * @param epochMs 毫秒级时间戳。
+ * @return 例如 `"2026-12-10 12:30"`；非正时间戳返回 `"--"`。
  */
 fun formatTimestamp(epochMs: Long): String {
     if (epochMs <= 0L) return "--"
-    val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-    return formatter.format(Date(epochMs))
+    return TimestampFormatterCache.format(epochMs)
 }
