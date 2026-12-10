@@ -3,9 +3,11 @@
 //! 将目录遍历、tar 打包/解包、zstd 压缩/解压、CBK1 ChaCha20-Poly1305 流式加解密、
 //! 全文件 BLAKE3 校验、原子临时文件提交与 64 分片进度回调组装为统一管道。
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
 use serde::Serialize;
@@ -21,7 +23,10 @@ pub(crate) const MANIFEST_ENTRY_PATH: &str = "manifest.json";
 pub(crate) const COPY_BUF_SIZE: usize = 1024 * 1024;
 
 /// 输出归档文件写入缓冲大小（4 MiB），降低底层文件系统写放大与上下文切换。
-const OUTPUT_BUF_SIZE: usize = 4 * 1024 * 1024;
+pub(crate) const OUTPUT_BUF_SIZE: usize = 4 * 1024 * 1024;
+
+/// 并行目录遍历最大深度（0、1、2 层均使用 Rayon 并行，覆盖如微信 `data_ce/MicroMsg/<hash>/...` 深层目录树）。
+const PARALLEL_WALK_MAX_DEPTH: usize = 3;
 
 /// 写入端 BLAKE3 Rayon 并行聚合缓冲大小（2 MiB），避免小块写入退化为单线程哈希。
 const WRITE_HASH_BUF_SIZE: usize = 2 * 1024 * 1024;
@@ -215,6 +220,140 @@ impl RestoreBackupResult {
     }
 }
 
+/// 备份目录遍历与归档路径过滤选项（供 Root 直读相册/视频零暂存打包使用）。
+#[derive(Clone, Debug, Default)]
+pub struct BackupFilterOptions {
+    /// 允许打包的文件扩展名集合（小写、无前导点；为空表示不按扩展名过滤）。
+    ///
+    /// 仅作用于目录递归扫描发现的文件；显式传入 `source_paths` 的单文件（如 `gallery_manifest.json`）始终保留。
+    pub include_extensions: HashSet<String>,
+    /// 需要跳过的子目录相对路径列表（统一使用 `/` 分隔、无首尾 `/`）。
+    pub exclude_dirs: Vec<String>,
+    /// 可选的归档内统一路径前缀（如 `extended/gallery/photos`）。
+    pub archive_prefix: Option<String>,
+}
+
+impl BackupFilterOptions {
+    /// 从原始字符串列表构造并规范化过滤选项。
+    ///
+    /// # 参数
+    /// - `include_extensions`: 允许的扩展名（支持逗号分隔或单项、有无前导 `.`、大小写不敏感）。
+    /// - `exclude_dirs`: 排除目录相对路径列表（统一转为 `/` 并剔除首尾 `/`）。
+    /// - `archive_prefix`: 可选的归档路径前缀（会执行路径穿越校验）。
+    pub fn from_raw(
+        include_extensions: &[String],
+        exclude_dirs: &[String],
+        archive_prefix: Option<&str>,
+    ) -> CoreResult<Self> {
+        let mut exts = HashSet::new();
+        for raw in include_extensions {
+            for part in raw.split(',') {
+                let normalized = part.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    exts.insert(normalized);
+                }
+            }
+        }
+
+        let mut dirs = Vec::new();
+        for raw in exclude_dirs {
+            for part in raw.split(',') {
+                let normalized = part.trim().replace('\\', "/");
+                let trimmed = normalized.trim_matches('/');
+                if !trimmed.is_empty() && !dirs.iter().any(|existing| existing == trimmed) {
+                    dirs.push(trimmed.to_string());
+                }
+            }
+        }
+
+        let prefix = match archive_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => {
+                let norm = normalize_archive_entry(p)?;
+                if norm.is_empty() { None } else { Some(norm) }
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            include_extensions: exts,
+            exclude_dirs: dirs,
+            archive_prefix: prefix,
+        })
+    }
+
+    /// 判断是否启用了扩展名白名单过滤。
+    pub(crate) fn has_extension_filter(&self) -> bool {
+        !self.include_extensions.is_empty()
+    }
+
+    /// 按可选 `archive_prefix` 为规范化后的归档条目路径追加统一前缀。
+    pub(crate) fn apply_prefix(&self, normalized_entry: &str) -> String {
+        let Some(ref prefix) = self.archive_prefix else {
+            return normalized_entry.to_string();
+        };
+        if normalized_entry.is_empty() {
+            return prefix.clone();
+        }
+        if normalized_entry == prefix
+            || normalized_entry.starts_with(&format!("{}/", prefix))
+        {
+            return normalized_entry.to_string();
+        }
+        format!("{}/{}", prefix, normalized_entry)
+    }
+
+    /// 判断目录是否命中用户指定的排除目录规则。
+    ///
+    /// 同时比对「相对源根目录路径」、「完整归档路径」以及剥离 `archive_prefix` 或
+    /// `extended/gallery/{photos,videos}/` 后的逻辑相册相对路径（支持精确匹配与前缀匹配）。
+    pub(crate) fn should_exclude_dir(&self, rel_from_source: &str, archive_path: &str) -> bool {
+        if self.exclude_dirs.is_empty() {
+            return false;
+        }
+        let stripped_prefix = self
+            .archive_prefix
+            .as_deref()
+            .and_then(|p| archive_path.strip_prefix(&format!("{}/", p)));
+        let stripped_gallery = archive_path
+            .strip_prefix("extended/gallery/photos/")
+            .or_else(|| archive_path.strip_prefix("extended/gallery/videos/"));
+
+        for ex in &self.exclude_dirs {
+            if path_matches_exclude(rel_from_source, ex)
+                || path_matches_exclude(archive_path, ex)
+                || stripped_prefix.is_some_and(|s| path_matches_exclude(s, ex))
+                || stripped_gallery.is_some_and(|s| path_matches_exclude(s, ex))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 判断文件名扩展名是否满足白名单要求（未配置白名单时始终返回 `true`）。
+    pub(crate) fn matches_extension(&self, file_name: &str) -> bool {
+        if self.include_extensions.is_empty() {
+            return true;
+        }
+        Path::new(file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| self.include_extensions.contains(&e.to_ascii_lowercase()))
+            .unwrap_or(false)
+    }
+}
+
+/// 判断规范化路径是否与排除规则精确匹配或为其子路径。
+fn path_matches_exclude(candidate: &str, exclude: &str) -> bool {
+    if candidate.is_empty() || exclude.is_empty() {
+        return false;
+    }
+    candidate == exclude
+        || candidate
+            .strip_prefix(exclude)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// 待打包的单个归档条目描述。
 pub(crate) struct PlannedEntry {
     /// 本地磁盘源路径（文件或空目录）。
@@ -225,6 +364,8 @@ pub(crate) struct PlannedEntry {
     pub(crate) is_dir: bool,
     /// 文件字节大小（目录为 0）。
     pub(crate) size: u64,
+    /// 扫描阶段缓存的文件最后修改时间（Unix 秒级时间戳），避免增量比对重复 `stat`。
+    pub(crate) mtime_secs: u64,
 }
 
 /// 边写入边以 2 MiB 聚合缓冲执行多核 BLAKE3 哈希的流式写入包装器。
@@ -464,6 +605,43 @@ pub fn create_backup(
     cancel_flag_path: &str,
     callback: &mut dyn ProgressCallback,
 ) -> CoreResult<CreateBackupResult> {
+    create_backup_with_options(
+        manifest_json,
+        source_paths,
+        archive_entries,
+        output_path,
+        compression_level,
+        passphrase,
+        cancel_flag_path,
+        &BackupFilterOptions::default(),
+        callback,
+    )
+}
+
+/// 创建 CBK1 备份归档文件（支持扩展名白名单、排除目录与统一归档前缀过滤）。
+///
+/// # 参数
+/// - `manifest_json`: 显式 UTF-8 编码的备份清单 JSON 字符串，将写入 tar 根路径 `manifest.json`。
+/// - `source_paths`: 待备份的源文件或目录路径列表。
+/// - `archive_entries`: 与 `source_paths` 一一对应的归档内目标路径前缀。
+/// - `output_path`: 最终输出的归档文件路径（过程先写入 `<output_path>.tmp`，成功后原子重命名）。
+/// - `compression_level`: zstd 压缩级别，内部自动钳制在 `1..=19` 范围内。
+/// - `passphrase`: 可选加密口令；为 `None` 或空字符串时生成明文归档，否则启用 ChaCha20-Poly1305 加密。
+/// - `cancel_flag_path`: 协作式取消标志文件路径；检测到文件存在时中止任务并清理 `.tmp`。
+/// - `filter`: 扩展名、排除目录与归档路径前缀过滤选项。
+/// - `callback`: 64 分片进度回调实现。
+#[allow(clippy::too_many_arguments)]
+pub fn create_backup_with_options(
+    manifest_json: &str,
+    source_paths: &[String],
+    archive_entries: &[String],
+    output_path: &str,
+    compression_level: i32,
+    passphrase: Option<&str>,
+    cancel_flag_path: &str,
+    filter: &BackupFilterOptions,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CreateBackupResult> {
     if output_path.trim().is_empty() {
         return Err(CoreError::InvalidArgument(
             "output_path must not be empty".to_string(),
@@ -481,7 +659,8 @@ pub fn create_backup(
     cancel_checker.check()?;
 
     // 预扫描所有源文件与目录，计算精确总字节数以支撑 64 分片平滑进度
-    let planned = plan_backup_entries(source_paths, archive_entries, &cancel_checker)?;
+    let planned =
+        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
     let manifest_bytes = manifest_json.as_bytes();
     let total_bytes: u64 = planned
         .iter()
@@ -636,7 +815,10 @@ fn write_backup_to_temp(
     Ok((blake3_hex, archive_size))
 }
 
-/// 将单个本地文件以流式方式追加至 tar 归档，并在每个 256 KiB 块读取时上报进度与检查取消。
+/// 将单个本地文件以流式方式追加至 tar 归档，并在读取块时上报进度与检查取消。
+///
+/// 若文件在扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`），则静默跳过以保证宿主安全；
+/// 其他 I/O 错误将携带脱敏后的归档相对路径向上返回。
 pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
@@ -650,9 +832,15 @@ pub(crate) fn append_file_with_progress<W: Write>(
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
-    let actual_size = src_file.metadata()?.len().min(expected_size);
+    let actual_size = match src_file.metadata() {
+        Ok(m) => m.len().min(expected_size),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+    };
     let mut reader = FileProgressReader {
         inner: BufReader::with_capacity(copy_buf.len(), src_file).take(actual_size),
         tracker,
@@ -662,8 +850,84 @@ pub(crate) fn append_file_with_progress<W: Write>(
     header.set_size(actual_size);
     header.set_mode(0o644);
     header.set_cksum();
-    tar_builder.append_data(&mut header, archive_path, &mut reader)?;
+    tar_builder
+        .append_data(&mut header, archive_path, &mut reader)
+        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
     Ok(())
+}
+
+/// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次增量备份零重复读盘）。
+///
+/// 返回 `Ok(Some((blake3_hex, actual_size)))` 表示成功写入；
+/// 返回 `Ok(None)` 表示文件瞬时消失（`NotFound`）或无权限（`PermissionDenied`），已安全跳过且不写入索引。
+pub(crate) fn append_file_with_progress_and_hash<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    source_path: &Path,
+    archive_path: &str,
+    expected_size: u64,
+    copy_buf_len: usize,
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<Option<(String, u64)>> {
+    let src_file = match File::open(source_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+    };
+    let actual_size = match src_file.metadata() {
+        Ok(m) => m.len().min(expected_size),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(None);
+        }
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+    };
+    let mut reader = FileProgressHashingReader {
+        inner: BufReader::with_capacity(copy_buf_len, src_file).take(actual_size),
+        hasher: blake3::Hasher::new(),
+        bytes_read: 0,
+        tracker,
+    };
+
+    let mut header = tar::Header::new_gnu();
+    header.set_size(actual_size);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder
+        .append_data(&mut header, archive_path, &mut reader)
+        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+    let blake3_hex = reader.hasher.finalize().to_hex().to_string();
+    Ok(Some((blake3_hex, reader.bytes_read)))
+}
+
+/// 打包单文件时用于拦截 `Read`、同步计算单文件 BLAKE3 摘要并上报进度与取消检测的内部适配器。
+struct FileProgressHashingReader<'a, 'b, R: Read> {
+    /// 限定长度的底层文件读取器。
+    inner: R,
+    /// 单文件内容 BLAKE3 哈希器。
+    hasher: blake3::Hasher,
+    /// 实际读取并送入 tar 的字节数。
+    bytes_read: u64,
+    /// 进度与取消追踪器。
+    tracker: &'a mut ProgressTracker<'b>,
+}
+
+impl<'a, 'b, R: Read> Read for FileProgressHashingReader<'a, 'b, R> {
+    /// 读取源文件块，同步更新单文件 BLAKE3 摘要与总进度，并在取消时返回 `io_cancelled_error()`。
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tracker
+            .check_cancelled()
+            .map_err(|_| io_cancelled_error())?;
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+            self.tracker
+                .advance(n as u64)
+                .map_err(|_| io_cancelled_error())?;
+        }
+        Ok(n)
+    }
 }
 
 /// 打包单文件时用于拦截 `Read` 并同步上报进度与取消检测的内部适配器。
@@ -973,10 +1237,14 @@ pub(crate) fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError 
     CoreError::Io(err.to_string())
 }
 
-/// 展开所有输入源路径（支持单文件与递归目录），利用 Rayon 并行扫描子目录以大幅缩短数十万小文件扫描耗时。
-pub(crate) fn plan_backup_entries(
+/// 按可选过滤选项展开所有输入源路径，利用多级 Rayon 并行遍历目录树并缓存每个文件的 `mtime_secs`。
+///
+/// 显式传入 `source_paths` 的单文件不受 `include_extensions` 限制（保证 `gallery_manifest.json` 等元数据文件始终保留），
+/// 目录递归发现的子文件与子目录则严格遵循 `include_extensions` 与 `exclude_dirs`。
+pub(crate) fn plan_backup_entries_with_options(
     source_paths: &[String],
     archive_entries: &[String],
+    filter: &BackupFilterOptions,
     cancel_checker: &CancelChecker,
 ) -> CoreResult<Vec<PlannedEntry>> {
     let pairs: Vec<(&String, &String)> = source_paths.iter().zip(archive_entries.iter()).collect();
@@ -992,13 +1260,15 @@ pub(crate) fn plan_backup_entries(
                 )));
             }
             let normalized_entry = normalize_archive_entry(entry_str)?;
-            let meta = fs::symlink_metadata(src_path)?;
+            let effective_entry = filter.apply_prefix(&normalized_entry);
+            let meta = fs::symlink_metadata(src_path)
+                .map_err(|e| CoreError::io_with_path(&effective_entry, e))?;
             if meta.file_type().is_symlink() {
                 return Ok(Vec::new());
             }
             let mut local = Vec::new();
             if meta.is_file() {
-                if normalized_entry.is_empty() || normalized_entry == MANIFEST_ENTRY_PATH {
+                if effective_entry.is_empty() || effective_entry == MANIFEST_ENTRY_PATH {
                     return Err(CoreError::InvalidArgument(format!(
                         "invalid archive entry path: {}",
                         entry_str
@@ -1006,14 +1276,21 @@ pub(crate) fn plan_backup_entries(
                 }
                 local.push(PlannedEntry {
                     source_path: src_path.to_path_buf(),
-                    archive_path: normalized_entry,
+                    archive_path: effective_entry,
                     is_dir: false,
                     size: meta.len(),
+                    mtime_secs: metadata_mtime_secs(&meta),
                 });
             } else if meta.is_dir() {
-                collect_directory_parallel_root(
+                if filter.should_exclude_dir("", &effective_entry) {
+                    return Ok(Vec::new());
+                }
+                collect_directory_walk(
                     src_path,
-                    &normalized_entry,
+                    "",
+                    &effective_entry,
+                    0,
+                    filter,
                     cancel_checker,
                     &mut local,
                 )?;
@@ -1031,88 +1308,14 @@ pub(crate) fn plan_backup_entries(
     Ok(planned)
 }
 
-/// 对顶层大目录的一级子目录按 Rayon 并行展开（如微信 `MicroMsg` 下数十个子目录），显著降低目录遍历延迟。
-fn collect_directory_parallel_root(
-    dir_path: &Path,
-    archive_prefix: &str,
-    cancel_checker: &CancelChecker,
-    planned: &mut Vec<PlannedEntry>,
-) -> CoreResult<()> {
-    cancel_checker.check()?;
-    let read_dir = match fs::read_dir(dir_path) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut children: Vec<PathBuf> = Vec::new();
-    for item in read_dir {
-        if let Ok(entry) = item {
-            children.push(entry.path());
-        }
-    }
-    children.sort();
-
-    if children.is_empty() && !archive_prefix.is_empty() {
-        planned.push(PlannedEntry {
-            source_path: dir_path.to_path_buf(),
-            archive_path: archive_prefix.to_string(),
-            is_dir: true,
-            size: 0,
-        });
-        return Ok(());
-    }
-
-    let sub_results: CoreResult<Vec<Vec<PlannedEntry>>> = children
-        .into_par_iter()
-        .map(|child| {
-            cancel_checker.check()?;
-            let meta = match fs::symlink_metadata(&child) {
-                Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-                    return Ok(Vec::new());
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if meta.file_type().is_symlink() {
-                return Ok(Vec::new());
-            }
-            let Some(file_name) = child.file_name().and_then(|n| n.to_str()) else {
-                return Ok(Vec::new());
-            };
-            let next_entry = if archive_prefix.is_empty() {
-                file_name.to_string()
-            } else {
-                format!("{}/{}", archive_prefix, file_name)
-            };
-            if meta.is_dir() && should_skip_archive_dir(&next_entry) {
-                return Ok(Vec::new());
-            }
-            let mut local = Vec::new();
-            if meta.is_file() {
-                if next_entry == MANIFEST_ENTRY_PATH {
-                    return Err(CoreError::InvalidArgument(
-                        "archive entry collides with reserved manifest.json".to_string(),
-                    ));
-                }
-                local.push(PlannedEntry {
-                    source_path: child,
-                    archive_path: next_entry,
-                    is_dir: false,
-                    size: meta.len(),
-                });
-            } else if meta.is_dir() {
-                collect_directory_recursive(&child, &next_entry, cancel_checker, &mut local)?;
-            }
-            Ok(local)
-        })
-        .collect();
-
-    for mut batch in sub_results? {
-        planned.append(&mut batch);
-    }
-    Ok(())
+/// 从已读取的 `fs::Metadata` 中提取 Unix 秒级修改时间戳（失败时安全降级为 0）。
+#[inline]
+pub(crate) fn metadata_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 判断归档内路径是否属于无需备份的可重建缓存/动态库目录（同时严格保留 `no_backup`）。
@@ -1129,14 +1332,19 @@ fn should_skip_archive_dir(archive_path: &str) -> bool {
     )
 }
 
-/// 递归收集目录内的所有子文件与空子目录，并按名称排序以保证归档确定性。
+/// 多级并行/递归目录收集器（`depth < PARALLEL_WALK_MAX_DEPTH` 时启用 Rayon 并行展开）。
 ///
-/// 针对 Android 应用真实运行目录做了安全容错：
-/// - 自动跳过 `data_ce/{cache,code_cache,lib}`、`data_de/{cache,code_cache}` 与 `external_data/{cache,Cache}`；
-/// - 自动忽略符号链接、Unix Socket/FIFO、瞬时消失文件以及非 UTF-8 文件名，避免单个异常项中断整包备份。
-fn collect_directory_recursive(
+/// 针对 Android 应用真实运行目录与相册媒体直读场景做了安全容错与确定性排序：
+/// - 在 0..3 层（如 `data_ce/MicroMsg/<hash>/...`）并行展开子目录，显著缩短数十万小文件扫描延迟；
+/// - 自动跳过 `data_ce/{cache,code_cache,lib}`、`data_de/{cache,code_cache}`、`external_data/{cache,Cache}` 与用户 `exclude_dirs`；
+/// - 启用扩展名白名单时，仅保留匹配扩展名的常规文件并省略空目录条目；
+/// - 自动忽略符号链接、Unix Socket/FIFO、瞬时消失/无权限项以及非 UTF-8 文件名。
+fn collect_directory_walk(
     dir_path: &Path,
+    rel_from_source: &str,
     archive_prefix: &str,
+    depth: usize,
+    filter: &BackupFilterOptions,
     cancel_checker: &CancelChecker,
     planned: &mut Vec<PlannedEntry>,
 ) -> CoreResult<()> {
@@ -1146,7 +1354,7 @@ fn collect_directory_recursive(
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(());
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(CoreError::io_with_path(archive_prefix, e)),
     };
     let mut children: Vec<PathBuf> = Vec::new();
     for item in read_dir {
@@ -1156,53 +1364,92 @@ fn collect_directory_recursive(
     }
     children.sort();
 
-    if children.is_empty() && !archive_prefix.is_empty() {
-        planned.push(PlannedEntry {
-            source_path: dir_path.to_path_buf(),
-            archive_path: archive_prefix.to_string(),
-            is_dir: true,
-            size: 0,
-        });
+    if children.is_empty() {
+        if !archive_prefix.is_empty() && !filter.has_extension_filter() {
+            planned.push(PlannedEntry {
+                source_path: dir_path.to_path_buf(),
+                archive_path: archive_prefix.to_string(),
+                is_dir: true,
+                size: 0,
+                mtime_secs: 0,
+            });
+        }
         return Ok(());
     }
 
-    for child in children {
+    let process_child = |child: PathBuf| -> CoreResult<Vec<PlannedEntry>> {
         cancel_checker.check()?;
-        let meta = match fs::symlink_metadata(&child) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-                continue;
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         let Some(file_name) = child.file_name().and_then(|n| n.to_str()) else {
-            continue;
+            return Ok(Vec::new());
+        };
+        let next_rel = if rel_from_source.is_empty() {
+            file_name.to_string()
+        } else {
+            format!("{}/{}", rel_from_source, file_name)
         };
         let next_entry = if archive_prefix.is_empty() {
             file_name.to_string()
         } else {
             format!("{}/{}", archive_prefix, file_name)
         };
-        if meta.is_dir() && should_skip_archive_dir(&next_entry) {
-            continue;
+        let meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(CoreError::io_with_path(&next_entry, e)),
+        };
+        if meta.file_type().is_symlink() {
+            return Ok(Vec::new());
         }
+        if meta.is_dir()
+            && (should_skip_archive_dir(&next_entry)
+                || filter.should_exclude_dir(&next_rel, &next_entry))
+        {
+            return Ok(Vec::new());
+        }
+
+        let mut local = Vec::new();
         if meta.is_file() {
+            if !filter.matches_extension(file_name) {
+                return Ok(Vec::new());
+            }
             if next_entry == MANIFEST_ENTRY_PATH {
                 return Err(CoreError::InvalidArgument(
                     "archive entry collides with reserved manifest.json".to_string(),
                 ));
             }
-            planned.push(PlannedEntry {
+            local.push(PlannedEntry {
                 source_path: child,
                 archive_path: next_entry,
                 is_dir: false,
                 size: meta.len(),
+                mtime_secs: metadata_mtime_secs(&meta),
             });
         } else if meta.is_dir() {
-            collect_directory_recursive(&child, &next_entry, cancel_checker, planned)?;
+            collect_directory_walk(
+                &child,
+                &next_rel,
+                &next_entry,
+                depth + 1,
+                filter,
+                cancel_checker,
+                &mut local,
+            )?;
+        }
+        Ok(local)
+    };
+
+    if depth < PARALLEL_WALK_MAX_DEPTH && children.len() > 1 {
+        let sub_results: CoreResult<Vec<Vec<PlannedEntry>>> =
+            children.into_par_iter().map(process_child).collect();
+        for mut batch in sub_results? {
+            planned.append(&mut batch);
+        }
+    } else {
+        for child in children {
+            let mut batch = process_child(child)?;
+            planned.append(&mut batch);
         }
     }
     Ok(())
@@ -1311,6 +1558,7 @@ impl PlannedEntry {
             archive_path: archive_path.to_string(),
             is_dir: false,
             size,
+            mtime_secs: 0,
         }
     }
 }

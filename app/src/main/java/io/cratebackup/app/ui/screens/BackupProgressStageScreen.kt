@@ -143,12 +143,13 @@ fun BackupProgressStageScreen(
     val active = uiState.activeBackup
     val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
 
-    // 合并本次选中的应用与展开后的扩展数据队列，修复纯扩展数据或混合备份时舞台缺失的问题。
-    val batchEntries = remember(
+    // 合并本次选中的应用与展开后的扩展数据队列；严禁将 active.currentApp 放入 remember 键，
+    // 防止并发工作线程切换活跃项时高频重建列表并打断顶部 LazyRow 的平滑滚动。
+    val selectedBatchEntries = remember(
         uiState.apps,
         uiState.selectedPackages,
         uiState.selectedExtendedTypes,
-        active.currentApp
+        uiState.extendedEstimatedSizes
     ) {
         val entries = mutableListOf<StageBackupQueueEntry>()
         val selectedApps = uiState.apps.filter { it.appKey in uiState.selectedPackages }
@@ -175,22 +176,28 @@ fun BackupProgressStageScreen(
         val expandedExtended = ExtendedDataType.selectableEntries.filter { it in expandedExtendedSet }
         for (extType in expandedExtended) {
             val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
+            val estBytes = uiState.extendedEstimatedSizes[extType] ?: 0L
             entries.add(
                 StageBackupQueueEntry(
                     key = ExtendedAnimationVisualProvider.extendedStageKey(extType),
                     label = extType.label,
-                    subLabel = spec.badgeLabel,
+                    subLabel = if (estBytes > 0L) formatBytes(estBytes) else spec.badgeLabel,
                     extendedDataType = extType,
                     iconPixelGrid = spec.defaultPixelGrid,
                     accentColors = spec.accentColors,
-                    estimatedSizeBytes = 0L,
+                    estimatedSizeBytes = estBytes,
                     isFastLane = false
                 )
             )
         }
+        entries
+    }
 
-        // 若外部快捷入口未经过勾选列表直接启动，则兜底展示当前活跃任务项。
-        if (entries.isEmpty()) {
+    // 若外部快捷入口未经过勾选列表直接启动，则仅在 selectedBatchEntries 为空时兜底展示当前活跃任务项。
+    val fallbackEntry = remember(selectedBatchEntries.isEmpty(), active.currentApp?.appKey) {
+        if (selectedBatchEntries.isNotEmpty()) {
+            emptyList()
+        } else {
             val fallbackApp = active.currentApp
             if (fallbackApp != null) {
                 val detectedExtType = if (fallbackApp.packageName.startsWith("ext.")) {
@@ -200,7 +207,7 @@ fun BackupProgressStageScreen(
                 }
                 if (detectedExtType != null) {
                     val spec = ExtendedAnimationVisualProvider.visualSpec(detectedExtType)
-                    entries.add(
+                    listOf(
                         StageBackupQueueEntry(
                             key = fallbackApp.appKey,
                             label = detectedExtType.label,
@@ -213,7 +220,7 @@ fun BackupProgressStageScreen(
                         )
                     )
                 } else {
-                    entries.add(
+                    listOf(
                         StageBackupQueueEntry(
                             key = fallbackApp.appKey,
                             label = fallbackApp.appName,
@@ -226,10 +233,12 @@ fun BackupProgressStageScreen(
                         )
                     )
                 }
+            } else {
+                emptyList()
             }
         }
-        entries
     }
+    val batchEntries = if (selectedBatchEntries.isNotEmpty()) selectedBatchEntries else fallbackEntry
 
     // 提前在 Compose 层将后台采样的模糊 Bitmap 安全转换为 ImageBitmap，供顶部轮播卡片与 2.5D 舞台共享。
     val visualFrameCache = remember(active.extendedVisualFrames, showMediaThumbnails) {
@@ -268,10 +277,13 @@ fun BackupProgressStageScreen(
     var isVisuallyFinished by remember { mutableStateOf(false) }
 
     val carouselState = rememberLazyListState()
-    val highlightKey = visualActiveKey ?: active.currentApp?.appKey
+    val highlightKey = visualActiveKey ?: uiState.activeBackupMainKey ?: active.currentApp?.appKey
+    val totalCount = batchEntries.size.coerceAtLeast(active.totalApps)
+    val failedCount = active.failedPackages.size
+    val backendSucceededCount = active.completedPackages.size
 
-    // 自动平滑滚动至当前视觉演示的应用或扩展数据卡片。
-    LaunchedEffect(highlightKey, batchEntries) {
+    // 仅在视觉聚焦键或队列数量变化时平滑滚动至对应卡片，避免高频取消滚动动画。
+    LaunchedEffect(highlightKey, batchEntries.size) {
         val targetKey = highlightKey ?: return@LaunchedEffect
         val idx = batchEntries.indexOfFirst { it.key == targetKey }
         if (idx >= 0) {
@@ -313,13 +325,19 @@ fun BackupProgressStageScreen(
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
                 )
             }
+            // 统一计数口径：「已封箱」仅统计成功项，存在失败时明确标注「失败 N」，与底部后台进度保持一致。
+            val sealedText = if (failedCount > 0) {
+                "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount · 失败 $failedCount"
+            } else {
+                "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount"
+            }
             CartoonChip(
-                text = "已封箱 ${visualCompletedCount.coerceAtMost(batchEntries.size)}/${batchEntries.size}",
+                text = sealedText,
                 containerColor = CrateColors.KraftPaperSurface
             )
         }
 
-        // 1. 顶部本次打包队列的横向卡片轮播（含普通应用与扩展数据，支持激光扫描光束与模糊缩略图轮换）。
+        // 1. 顶部本次打包队列的横向卡片轮播（含普通应用与扩展数据，同时高亮主线与快车道活跃卡片）。
         if (batchEntries.isNotEmpty()) {
             LazyRow(
                 state = carouselState,
@@ -333,16 +351,19 @@ fun BackupProgressStageScreen(
                     items = batchEntries,
                     key = { it.key }
                 ) { entry ->
-                    val isCurrent = !isVisuallyFinished && highlightKey == entry.key
                     val isDone = entry.key in active.completedPackages
                     val isFailed = entry.key in active.failedPackages
+                    val isPrimaryCurrent = !isVisuallyFinished && highlightKey == entry.key
+                    val isFastTrackActive = !isVisuallyFinished && !isDone && !isFailed &&
+                        entry.key in uiState.activeBackupFastTrackKeys
+                    val isCurrent = isPrimaryCurrent || isFastTrackActive
 
                     StageQueueAppCard(
                         entry = entry,
                         visualFrames = visualFrameCache[entry.key].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
-                        isLaserScanning = isCurrent,
+                        isLaserScanning = isPrimaryCurrent,
                         isCompleted = isDone,
                         isFailed = isFailed
                     )
@@ -362,7 +383,8 @@ fun BackupProgressStageScreen(
                 completedKeys = active.completedPackages,
                 failedKeys = active.failedPackages.keys,
                 liveChunkIndex = active.chunkIndex,
-                liveActiveKey = active.currentApp?.appKey,
+                liveActiveKey = uiState.activeBackupMainKey ?: active.currentApp?.appKey,
+                liveActiveFastKeys = uiState.activeBackupFastTrackKeys,
                 isEngineFinished = isEngineFinished,
                 skipAnimation = skipAnimation,
                 statusMessage = active.statusMessage,
@@ -427,7 +449,11 @@ fun BackupProgressStageScreen(
                     )
                     StageMetricColumn(
                         label = "后台进度",
-                        value = "${active.completedPackages.size}/${batchEntries.size.coerceAtLeast(active.totalApps)}"
+                        value = if (failedCount > 0) {
+                            "$backendSucceededCount/$totalCount (失败$failedCount)"
+                        } else {
+                            "$backendSucceededCount/$totalCount"
+                        }
                     )
                     StageMetricColumn(
                         label = "已处理 / 总计",

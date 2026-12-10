@@ -45,6 +45,41 @@ impl CoreError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, CoreError::Cancelled)
     }
+
+    /// 构造携带脱敏相对路径的 I/O 错误；若底层错误为取消信号则保留 `CoreError::Cancelled`。
+    ///
+    /// # 参数
+    /// - `relative_path`: 归档内或脱敏后的相对路径（不包含宿主机敏感绝对前缀或口令）。
+    /// - `err`: 原始标准库 I/O 错误。
+    pub(crate) fn io_with_path(relative_path: &str, err: std::io::Error) -> Self {
+        if is_io_cancelled_error(&err) {
+            return CoreError::Cancelled;
+        }
+        let clean_path = sanitize_error_path(relative_path);
+        if clean_path.is_empty() {
+            CoreError::Io(err.to_string())
+        } else {
+            CoreError::Io(format!("{}: {}", clean_path, err))
+        }
+    }
+}
+
+/// 对写入错误消息的相对路径进行脱敏与规范化处理。
+///
+/// 统一将反斜杠转换为 `/`，剔除前导 `/` 与非法控制字符，并截断超长路径以防日志膨胀。
+fn sanitize_error_path(raw: &str) -> String {
+    let cleaned: String = raw
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.len() > 240 {
+        let truncated: String = cleaned.chars().take(240).collect();
+        format!("{}...", truncated)
+    } else {
+        cleaned
+    }
 }
 
 impl fmt::Display for CoreError {

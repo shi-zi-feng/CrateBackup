@@ -18,6 +18,28 @@ import java.util.Locale
 import java.util.concurrent.CancellationException
 
 /**
+ * 扩展数据导出阶段的流式进度回调，供非 Root 相册导出链路实时上报字节数、速率与文件进度。
+ */
+fun interface ExtendedExportProgressCallback {
+    /**
+     * 当导出进度推进时触发（已做节流，避免高频回调阻塞主线程）。
+     *
+     * @param bytesProcessed 当前累计已导出的字节数。
+     * @param totalBytes 本次导出预计总字节数（至少为 `1L`）。
+     * @param speedBytesPerSec 当前估算的导出吞吐速率（字节/秒）。
+     * @param processedFiles 当前已完成导出的文件数量。
+     * @param totalFiles 本次预计导出的文件总数。
+     */
+    fun onProgress(
+        bytesProcessed: Long,
+        totalBytes: Long,
+        speedBytesPerSec: Long,
+        processedFiles: Int,
+        totalFiles: Int
+    )
+}
+
+/**
  * 扩展目录或相册媒体备份/恢复的内部结果模型。
  *
  * @property success 本次操作是否成功。
@@ -57,6 +79,7 @@ internal data class SelectedFolderEstimate(
 internal object ExtendedArchiveContent {
     private const val GALLERY_MANIFEST_FILE_NAME = "gallery_manifest.json"
     private const val MAX_SAF_ESTIMATE_FILES = 10_000
+    private const val PROGRESS_EMIT_INTERVAL_NANOS = 100_000_000L
 
     /**
      * 备份用户通过 SAF 选择的笔记或录音来源文件夹到 `<extendedDir>/<notes|recordings>/`。
@@ -201,19 +224,22 @@ internal object ExtendedArchiveContent {
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选显式白名单文件夹相对路径集合；为 `null` 时自动按 [ExtendedDataSourceStore] 排除集过滤。
      * @param shouldCancel 取消状态检测回调。
+     * @param onProgress 可选流式导出进度回调（节流上报字节数与速率）。
      * @return 照片备份结果。
      */
     fun backupPhotos(
         context: Context,
         extendedDir: File,
         selectedFolders: Set<String>? = null,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        onProgress: ExtendedExportProgressCallback? = null
     ): ExtendedContentResult = backupMediaKind(
         context = context,
         kind = MediaKind.PHOTOS,
         extendedDir = extendedDir,
         selectedFolders = selectedFolders,
-        shouldCancel = shouldCancel
+        shouldCancel = shouldCancel,
+        onProgress = onProgress
     )
 
     /**
@@ -223,19 +249,22 @@ internal object ExtendedArchiveContent {
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选显式白名单文件夹相对路径集合；为 `null` 时自动按 [ExtendedDataSourceStore] 排除集过滤。
      * @param shouldCancel 取消状态检测回调。
+     * @param onProgress 可选流式导出进度回调（节流上报字节数与速率）。
      * @return 视频备份结果。
      */
     fun backupVideos(
         context: Context,
         extendedDir: File,
         selectedFolders: Set<String>? = null,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        onProgress: ExtendedExportProgressCallback? = null
     ): ExtendedContentResult = backupMediaKind(
         context = context,
         kind = MediaKind.VIDEOS,
         extendedDir = extendedDir,
         selectedFolders = selectedFolders,
-        shouldCancel = shouldCancel
+        shouldCancel = shouldCancel,
+        onProgress = onProgress
     )
 
     /**
@@ -246,12 +275,14 @@ internal object ExtendedArchiveContent {
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param shouldCancel 取消状态检测回调。
+     * @param onProgress 可选流式导出进度回调（节流上报字节数与速率）。
      * @return 合并后的相册备份结果。
      */
     fun backupGallery(
         context: Context,
         extendedDir: File,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        onProgress: ExtendedExportProgressCallback? = null
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
         val canReadImages = canReadVisualMedia(context, images = true)
@@ -261,12 +292,12 @@ internal object ExtendedArchiveContent {
         }
 
         val photoRes = if (canReadImages) {
-            backupPhotos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel)
+            backupPhotos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel, onProgress = onProgress)
         } else {
             ExtendedContentResult(false, 0, "")
         }
         val videoRes = if (canReadVideos) {
-            backupVideos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel)
+            backupVideos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel, onProgress = onProgress)
         } else {
             ExtendedContentResult(false, 0, "")
         }
@@ -425,7 +456,7 @@ internal object ExtendedArchiveContent {
         canReadVisualMedia(context, images = true) || canReadVisualMedia(context, images = false)
 
     /**
-     * 检查当前进程是否具备读取指定媒体分类（照片或视频）的权限。
+     * 检查当前进程是否具备读取指定媒体分类（照片或视频）的权限（含 Android 14+ 部分授权）。
      *
      * @param context 应用上下文。
      * @param kind 目标媒体分类。
@@ -437,6 +468,26 @@ internal object ExtendedArchiveContent {
     }
 
     /**
+     * 检查当前进程是否已具备指定媒体分类的**完整**读取权限（不含仅部分选定照片授权），
+     * 用于 Root 模式下判断是否需要通过 `pm grant` + `appops` 将权限静默补齐为完整读取权限。
+     *
+     * @param context 应用上下文。
+     * @param kind 目标媒体分类。
+     * @return 已具备完整分类读取权限返回 `true`。
+     */
+    fun hasFullMediaReadPermission(context: Context, kind: MediaKind): Boolean {
+        return if (android.os.Build.VERSION.SDK_INT >= 33) {
+            val permission = when (kind) {
+                MediaKind.PHOTOS -> android.Manifest.permission.READ_MEDIA_IMAGES
+                MediaKind.VIDEOS -> android.Manifest.permission.READ_MEDIA_VIDEO
+            }
+            hasPermission(context, permission)
+        } else {
+            hasPermission(context, android.Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+    }
+
+    /**
      * 按单个媒体分类（照片或视频）执行文件夹过滤备份，并将分文件夹统计合并写入 `gallery_manifest.json`。
      *
      * @param context 应用上下文。
@@ -444,6 +495,7 @@ internal object ExtendedArchiveContent {
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选的显式勾选文件夹白名单；为 `null` 时使用 [ExtendedDataSourceStore.excludedMediaFolders]。
      * @param shouldCancel 取消状态检测回调。
+     * @param onProgress 可选流式导出进度回调（节流上报字节数与速率）。
      * @return 单分类备份结果。
      */
     private fun backupMediaKind(
@@ -451,7 +503,8 @@ internal object ExtendedArchiveContent {
         kind: MediaKind,
         extendedDir: File,
         selectedFolders: Set<String>?,
-        shouldCancel: () -> Boolean
+        shouldCancel: () -> Boolean,
+        onProgress: ExtendedExportProgressCallback? = null
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
         if (!canReadMediaKind(context, kind)) {
@@ -481,7 +534,8 @@ internal object ExtendedArchiveContent {
             destination = targetSubDir,
             selectedFolders = selectedFolders,
             excludedFolders = excludedFolders,
-            shouldCancel = shouldCancel
+            shouldCancel = shouldCancel,
+            onProgress = onProgress
         )
         checkCancelled(shouldCancel)
 
@@ -528,7 +582,10 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 按文件夹过滤条件从 MediaStore 流式复制照片或视频至目标目录，并汇总分文件夹明细。
+     * 按文件夹过滤条件从 MediaStore 流式复制照片或视频至目标目录，汇总分文件夹明细并节流上报实时导出进度。
+     *
+     * 先在毫秒级预扫描游标收集符合过滤条件的条目与总字节数，再逐文件流式复制并在每 100ms 间隔
+     * 通过 [onProgress] 汇报已导出字节数、总字节数与实时速率，彻底消除导出阶段界面停留在 `0 B / 1 B` 的问题。
      *
      * @param context 应用上下文。
      * @param collection MediaStore 集合 URI。
@@ -537,6 +594,7 @@ internal object ExtendedArchiveContent {
      * @param selectedFolders 可选显式文件夹白名单。
      * @param excludedFolders 排除文件夹集合。
      * @param shouldCancel 取消状态检测回调。
+     * @param onProgress 可选流式导出进度回调。
      * @return 复制完成后的统计报告。
      */
     private fun copyMediaCollectionFiltered(
@@ -546,18 +604,19 @@ internal object ExtendedArchiveContent {
         destination: File,
         selectedFolders: Set<String>?,
         excludedFolders: Set<String>,
-        shouldCancel: () -> Boolean
+        shouldCancel: () -> Boolean,
+        onProgress: ExtendedExportProgressCallback? = null
     ): MediaCopyReport {
         destination.mkdirs()
         val projection = arrayOf(
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.RELATIVE_PATH,
-            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE
         )
-        var totalFiles = 0
-        var totalBytes = 0L
-        val folderStats = LinkedHashMap<String, MutableManifestFolderStats>()
+        val pendingTasks = ArrayList<MediaCopyTask>(128)
+        var plannedTotalBytes = 0L
 
         context.contentResolver.query(
             collection,
@@ -570,6 +629,7 @@ internal object ExtendedArchiveContent {
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val pathColumn = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
             val bucketColumn = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val sizeColumn = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
 
             while (cursor.moveToNext()) {
                 checkCancelled(shouldCancel)
@@ -590,30 +650,92 @@ internal object ExtendedArchiveContent {
 
                 val id = cursor.getLong(idColumn)
                 val name = ExtendedFileOperations.safeSegment(cursor.getString(nameColumn))
-                val parent = ExtendedFileOperations.safeSegments(normalizedFolder).fold(destination) { current, segment ->
-                    File(current, segment)
+                val sizeBytes = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
+                    cursor.getLong(sizeColumn).coerceAtLeast(0L)
+                } else {
+                    0L
                 }
-                val target = ExtendedFileOperations.uniqueDestination(File(parent, name))
-                val mediaUri = Uri.withAppendedPath(collection, id.toString())
-                val copiedBytes = ExtendedFileOperations.copyToFile(
-                    sourceName = name,
-                    target = target,
-                    shouldCancel = shouldCancel,
-                    openInput = { context.contentResolver.openInputStream(mediaUri) }
-                )
-
-                totalFiles++
-                totalBytes += copiedBytes
-                val stat = folderStats.getOrPut(normalizedFolder) {
-                    MutableManifestFolderStats(
-                        relativePath = normalizedFolder,
-                        displayName = ExtendedFileOperations.extractFolderDisplayName(normalizedFolder, bucketName)
+                plannedTotalBytes += sizeBytes
+                pendingTasks.add(
+                    MediaCopyTask(
+                        id = id,
+                        name = name,
+                        normalizedFolder = normalizedFolder,
+                        bucketName = bucketName
                     )
-                }
-                stat.fileCount++
-                stat.totalSizeBytes += copiedBytes
+                )
             }
         } ?: throw IOException("无法读取媒体库")
+
+        val totalFilesPlanned = pendingTasks.size
+        val effectiveTotalBytes = plannedTotalBytes.coerceAtLeast(1L)
+        var totalFiles = 0
+        var totalBytes = 0L
+        val folderStats = LinkedHashMap<String, MutableManifestFolderStats>()
+
+        val startedNanos = System.nanoTime()
+        var lastEmitNanos = 0L
+
+        fun emitProgress(force: Boolean) {
+            val callback = onProgress ?: return
+            val nowNanos = System.nanoTime()
+            if (!force && lastEmitNanos != 0L && (nowNanos - lastEmitNanos) < PROGRESS_EMIT_INTERVAL_NANOS) {
+                return
+            }
+            lastEmitNanos = nowNanos
+            val elapsedNanos = (nowNanos - startedNanos).coerceAtLeast(1_000_000L)
+            val speed = if (totalBytes > 0L) {
+                (totalBytes * 1_000_000_000L) / elapsedNanos
+            } else {
+                0L
+            }
+            val dynamicTotal = effectiveTotalBytes.coerceAtLeast(totalBytes).coerceAtLeast(1L)
+            callback.onProgress(
+                bytesProcessed = totalBytes,
+                totalBytes = dynamicTotal,
+                speedBytesPerSec = speed,
+                processedFiles = totalFiles,
+                totalFiles = totalFilesPlanned
+            )
+        }
+
+        if (totalFilesPlanned > 0) {
+            emitProgress(force = true)
+        }
+
+        for (task in pendingTasks) {
+            checkCancelled(shouldCancel)
+            val parent = ExtendedFileOperations.safeSegments(task.normalizedFolder).fold(destination) { current, segment ->
+                File(current, segment)
+            }
+            val target = ExtendedFileOperations.uniqueDestination(File(parent, task.name))
+            val mediaUri = Uri.withAppendedPath(collection, task.id.toString())
+            val copiedBytes = ExtendedFileOperations.copyToFile(
+                sourceName = task.name,
+                target = target,
+                shouldCancel = shouldCancel,
+                onBytesCopied = { delta ->
+                    totalBytes += delta
+                    emitProgress(force = false)
+                },
+                openInput = { context.contentResolver.openInputStream(mediaUri) }
+            )
+
+            totalFiles++
+            val stat = folderStats.getOrPut(task.normalizedFolder) {
+                MutableManifestFolderStats(
+                    relativePath = task.normalizedFolder,
+                    displayName = ExtendedFileOperations.extractFolderDisplayName(task.normalizedFolder, task.bucketName)
+                )
+            }
+            stat.fileCount++
+            stat.totalSizeBytes += copiedBytes
+            emitProgress(force = false)
+        }
+
+        if (totalFilesPlanned > 0) {
+            emitProgress(force = true)
+        }
 
         val entries = folderStats.values
             .map {
@@ -910,6 +1032,21 @@ internal object ExtendedArchiveContent {
         val totalFiles: Int,
         val totalBytes: Long,
         val folders: List<GalleryManifestFolderEntry>
+    )
+
+    /**
+     * 预扫描阶段收集的单个待复制媒体条目描述。
+     *
+     * @property id MediaStore 条目 ID。
+     * @property name 已安全清理的目标文件名。
+     * @property normalizedFolder 规范化后的相对文件夹路径。
+     * @property bucketName MediaStore 原始桶名称（用于文件夹名兜底）。
+     */
+    private data class MediaCopyTask(
+        val id: Long,
+        val name: String,
+        val normalizedFolder: String,
+        val bucketName: String?
     )
 
     /**

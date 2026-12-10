@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.MediaFolderBucket
@@ -147,6 +148,7 @@ fun ExtendedBackupScreen(
     var videosExpanded by rememberSaveable { mutableStateOf(false) }
 
     val selectableTypes = remember { ExtendedDataType.selectableEntries }
+    val useRootMediaBypass = uiState.rootAvailable || uiState.settings.mode == BackupMode.ROOT
 
     /**
      * 刷新单项扩展数据的异步预计大小与媒体文件夹列表。
@@ -157,17 +159,52 @@ fun ExtendedBackupScreen(
         coroutineScope.launch {
             val updated = extendedService.estimateSingleExtendedData(
                 type = type,
-                rootAvailable = uiState.rootAvailable
+                rootAvailable = useRootMediaBypass
             )
             estimates = estimates + (type to updated)
         }
     }
 
-    // 进入页面或 Root 状态变化时并行异步估算全部扩展数据类型
-    LaunchedEffect(uiState.rootAvailable) {
+    /**
+     * 在 Root 模式下静默授予媒体读取权限并在成功后更新勾选状态与文件夹列表，
+     * 全程不调用 `permissionLauncher`，避免触发系统「媒体选择工具」。
+     *
+     * @param type 目标相册媒体类型。
+     * @param toggleCardIfUnchecked 授权成功后是否自动勾选卡片。
+     * @param expandDropdown 授权成功后是否自动展开文件夹下拉列表。
+     */
+    fun handleRootSilentMediaGrant(
+        type: ExtendedDataType,
+        toggleCardIfUnchecked: Boolean,
+        expandDropdown: Boolean
+    ) {
+        coroutineScope.launch {
+            val granted = extendedService.ensureMediaPermissionsIfRoot(rootAvailable = true)
+            val readable = granted || extendedService.hasPermissionFor(type, forWrite = false)
+            if (readable) {
+                if (toggleCardIfUnchecked && type !in uiState.selectedExtendedTypes) {
+                    onToggleExtendedType(type)
+                }
+                refreshEstimateFor(type)
+                if (expandDropdown) {
+                    if (type == ExtendedDataType.PHOTOS) photosExpanded = true
+                    if (type == ExtendedDataType.VIDEOS) videosExpanded = true
+                }
+            } else {
+                Toast.makeText(
+                    context,
+                    "Root 静默授予${type.label}权限失败，请检查 Root 授权状态",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    // 进入页面或 Root 状态变化时并行异步估算全部扩展数据类型（Root 模式自动静默授权媒体读取）
+    LaunchedEffect(useRootMediaBypass) {
         isEstimating = true
         estimates = extendedService.estimateAllExtendedData(
-            rootAvailable = uiState.rootAvailable,
+            rootAvailable = useRootMediaBypass,
             types = selectableTypes
         )
         isEstimating = false
@@ -372,6 +409,16 @@ fun ExtendedBackupScreen(
                             } else {
                                 onToggleExtendedType(type)
                             }
+                        } else if (type.isMediaType && useRootMediaBypass) {
+                            if (!extendedService.hasPermissionFor(type, forWrite = false)) {
+                                handleRootSilentMediaGrant(
+                                    type = type,
+                                    toggleCardIfUnchecked = true,
+                                    expandDropdown = true
+                                )
+                            } else {
+                                onToggleExtendedType(type)
+                            }
                         } else {
                             val perms = permissionsFor(type)
                             if (perms.isNotEmpty() && !extendedService.hasPermissionFor(type, forWrite = false)) {
@@ -387,8 +434,16 @@ fun ExtendedBackupScreen(
                         when (mediaKind) {
                             MediaKind.PHOTOS -> {
                                 if (estimate?.permissionRequired == true) {
-                                    pendingToggleAfterPerm = type
-                                    permissionLauncher.launch(permissionsFor(type))
+                                    if (useRootMediaBypass) {
+                                        handleRootSilentMediaGrant(
+                                            type = type,
+                                            toggleCardIfUnchecked = false,
+                                            expandDropdown = true
+                                        )
+                                    } else {
+                                        pendingToggleAfterPerm = type
+                                        permissionLauncher.launch(permissionsFor(type))
+                                    }
                                 } else {
                                     photosExpanded = !photosExpanded
                                 }
@@ -396,8 +451,16 @@ fun ExtendedBackupScreen(
 
                             MediaKind.VIDEOS -> {
                                 if (estimate?.permissionRequired == true) {
-                                    pendingToggleAfterPerm = type
-                                    permissionLauncher.launch(permissionsFor(type))
+                                    if (useRootMediaBypass) {
+                                        handleRootSilentMediaGrant(
+                                            type = type,
+                                            toggleCardIfUnchecked = false,
+                                            expandDropdown = true
+                                        )
+                                    } else {
+                                        pendingToggleAfterPerm = type
+                                        permissionLauncher.launch(permissionsFor(type))
+                                    }
                                 } else {
                                     videosExpanded = !videosExpanded
                                 }

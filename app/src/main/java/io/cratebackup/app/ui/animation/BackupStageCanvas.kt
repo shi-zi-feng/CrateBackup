@@ -148,26 +148,28 @@ private fun Modifier.workshopStaticBackdrop(
  * 三模式合一（正向打包 / 反向拆箱恢复 / BLAKE3 X 光质检）2.5D 多工位流水线工厂舞台。
  *
  * 核心视觉与工程特性：
- * - **多工位同屏流水线**：左侧专属区域保留 4×4×4 亚克力立方体底座，右侧统一承载纸箱队列顺序——
- *   主工位纸箱位于中右、下一只待命纸箱静止排队于右侧候场位，交接时旧箱向右上方平滑出库、候场箱自右侧平滑向左滑入主工位。
+ * - **单主箱聚焦布局**：左侧保留 4×4×4 亚克力立方体底座，右侧居中呈现唯一一只活跃主纸箱（移除冗余静置候场箱）；
+ *   交接时旧箱向右上方平滑出库，恢复与质检模式的新箱自画布右缘平滑滑入主工位。
  * - **大小应用双轨并行**：打包模式下，`>=100MB` 大应用走主线重型工位（4×4 图标切片 -> 4×4×4 亚克力立方体 -> 跃入封箱），
- *   `<100MB` 小应用走上方「并行快车道」（最多 3 只迷你纸箱同步封箱滑出）。
+ *   `<100MB` 小应用走「并行快车道」（最多 3 只迷你纸箱同步封箱滑出）；纯 `<100MB` 小应用批次自动隐藏闲置主纸箱与空体素底座，
+ *   并居中放大快车道展示区域。
  * - **BLAKE3 X 光质检模式**：纸箱穿过蓝青色 X 光扫描门架，壳体半透明透视内部体素逐层校验，
  *   通过盖绿色 `✓` 章沿主线滑出，损坏盖红色 `✕` 警示章并沿分流坡道标记出库。
- * - **零逐帧分配与零空闲功耗**：复用 `drawWithCache`、`IsoDrawScratch` 与预分配空立方体状态，
- *   在 [ChoreographyQueueState.isSettled] 收敛后自动退出 `withFrameNanos` 帧循环。
+ * - **零帧循环打断与零空闲功耗**：`LaunchedEffect` 仅绑定生命周期级键并通过 `rememberUpdatedState` 读取实时进度，
+ *   杜绝进度回调取消重建 `withFrameNanos` 导致的掉帧卡顿；在 [ChoreographyQueueState.isSettled] 收敛后自动退出帧循环。
  *
  * @param direction 舞台运行方向（[ChoreographyDirection.BACKUP]、[ChoreographyDirection.RESTORE] 或 [ChoreographyDirection.VERIFY]）。
  * @param items 本批次待编排的全部视觉任务项。
  * @param completedKeys 后端已完成的任务键集合（质检模式下表示校验通过集合）。
  * @param failedKeys 后端已失败的任务键集合（质检模式下表示损坏归档集合）。
  * @param liveChunkIndex 后端实时切片进度（`0..64`）。
- * @param liveActiveKey 后端当前正在处理的任务键。
+ * @param liveActiveKey 后端当前正在处理的主线任务键。
  * @param isEngineFinished 后端是否已全部完成。
  * @param skipAnimation 是否触发「跳过动画」直接进入终态。
  * @param statusMessage 外部状态补充文案。
- * @param onVisualStateChanged 视觉活跃项键、已完成数量与视觉是否全部结束的回调。
+ * @param onVisualStateChanged 视觉活跃项键、已完成数量（打包模式仅统计成功封箱数）与视觉是否全部结束的回调。
  * @param modifier 外部布局修饰符。
+ * @param liveActiveFastKeys 后端快车道线程池当前正在并发打包的小应用键集合（可选）。
  */
 @Composable
 fun BackupStageCanvas(
@@ -181,13 +183,15 @@ fun BackupStageCanvas(
     skipAnimation: Boolean,
     statusMessage: String,
     onVisualStateChanged: (activeKey: String?, visuallyCompleted: Int, isVisuallyFinished: Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveActiveFastKeys: Set<String> = emptySet()
 ) {
     val latestItems by rememberUpdatedState(items)
     val latestCompleted by rememberUpdatedState(completedKeys)
     val latestFailed by rememberUpdatedState(failedKeys)
     val latestChunk by rememberUpdatedState(liveChunkIndex)
     val latestLiveKey by rememberUpdatedState(liveActiveKey)
+    val latestLiveFastKeys by rememberUpdatedState(liveActiveFastKeys)
     val latestEngineDone by rememberUpdatedState(isEngineFinished)
     val latestSkip by rememberUpdatedState(skipAnimation)
     val latestCallback by rememberUpdatedState(onVisualStateChanged)
@@ -200,23 +204,11 @@ fun BackupStageCanvas(
     var frameTick by remember { mutableIntStateOf(0) }
     var activeExtendedBadge by remember { mutableStateOf<String?>(null) }
 
-    // 统计所有视觉项当前可用的模糊帧总数，确保后台异步采样或解压出媒体后立刻唤醒舞台同步刷新。
-    val totalVisualFrameCount = remember(items) {
-        var count = 0
-        for (i in items.indices) {
-            count += items[i].visualFrames.size
-        }
-        count
-    }
-
-    // 仅在队列活跃或尚未收敛时运行 withFrameNanos，完成后自动退出实现零空闲唤醒。
+    // 仅在方向、批次规模、引擎终态或跳过动画切换时启动/唤醒帧循环；
+    // 严禁把 liveChunkIndex / completedKeys.size / failedKeys.size 放入键中，避免进度回调反复取消 withFrameNanos 造成卡顿。
     LaunchedEffect(
         direction,
         items.size,
-        totalVisualFrameCount,
-        completedKeys.size,
-        failedKeys.size,
-        liveChunkIndex,
         isEngineFinished,
         skipAnimation
     ) {
@@ -228,11 +220,17 @@ fun BackupStageCanvas(
             liveChunkIndex = latestChunk,
             liveActiveKey = latestLiveKey,
             isEngineFinished = latestEngineDone,
-            skipRequested = latestSkip
+            skipRequested = latestSkip,
+            liveActiveFastKeys = latestLiveFastKeys
         )
+        val initialCount = if (direction == ChoreographyDirection.BACKUP) {
+            queue.visuallySucceededCount
+        } else {
+            queue.visuallyCompletedCount
+        }
         latestCallback(
             queue.currentVisualKey(latestItems),
-            queue.visuallyCompletedCount,
+            initialCount,
             queue.phase == ChoreographyPhase.ALL_DONE
         )
         activeExtendedBadge = buildExtendedStageBadge(queue)
@@ -258,12 +256,17 @@ fun BackupStageCanvas(
                         liveChunkIndex = latestChunk,
                         liveActiveKey = latestLiveKey,
                         isEngineFinished = latestEngineDone,
-                        skipRequested = latestSkip
+                        skipRequested = latestSkip,
+                        liveActiveFastKeys = latestLiveFastKeys
                     )
                     frameTick++
 
                     val vKey = queue.currentVisualKey(latestItems)
-                    val vCount = queue.visuallyCompletedCount
+                    val vCount = if (direction == ChoreographyDirection.BACKUP) {
+                        queue.visuallySucceededCount
+                    } else {
+                        queue.visuallyCompletedCount
+                    }
                     val vDone = queue.phase == ChoreographyPhase.ALL_DONE
                     if (vKey != lastReportedKey || vCount != lastReportedCount || vDone != lastReportedDone) {
                         lastReportedKey = vKey
@@ -330,9 +333,11 @@ fun BackupStageCanvas(
             val phase = queue.phase
             val phaseT = queue.phaseT
             val hasFastLane = direction == ChoreographyDirection.BACKUP && queue.hasFastLaneItems
+            val isPureFastLaneBatch = direction == ChoreographyDirection.BACKUP && !queue.hasMainItems()
+            val showMainStageBox = !isPureFastLaneBatch || phase == ChoreographyPhase.ALL_DONE
 
             // 1. 活跃阶段漂浮暖光星尘或质检青光粒子。
-            if (phase != ChoreographyPhase.IDLE && phase != ChoreographyPhase.ALL_DONE) {
+            if (phase != ChoreographyPhase.ALL_DONE && (phase != ChoreographyPhase.IDLE || queue.activeFastLaneCount() > 0)) {
                 drawFloatingSparkles(
                     drawScope = this,
                     elapsedSec = queue.elapsedSec,
@@ -344,12 +349,13 @@ fun BackupStageCanvas(
                 )
             }
 
-            // 2. 正向打包且存在 <100MB 小应用时，在顶部右侧干净空间无轨平滑飘移展示最多 3 只并发迷你纸箱。
+            // 2. 正向打包且存在 <100MB 小应用时，展示最多 3 只并发迷你纸箱；纯小应用批次居中放大展示。
             if (hasFastLane) {
                 drawParallelFastLaneBoxes(
                     drawScope = this,
                     queue = queue,
-                    scratch = scratch
+                    scratch = scratch,
+                    isPureFastLane = isPureFastLaneBatch
                 )
             }
 
@@ -378,21 +384,22 @@ fun BackupStageCanvas(
                 )
             }
 
-            // 关键几何定位：左侧专属 4×4×4 亚克力立方体底座，右侧统一承载主工位与候场排队纸箱。
+            // 关键几何定位：左侧专属 4×4×4 亚克力立方体底座，右侧均衡居中承载唯一一只活跃主纸箱（移除冗余候场箱）。
             val voxelUnit = (minOf(w, h) * 0.054f).coerceIn(9f, 22f)
-            val cubeOriginX = w * 0.22f
+            val cubeOriginX = w * 0.26f
             val cubeOriginY = h * 0.67f
 
-            val boxUnit = (minOf(w, h) * 0.132f).coerceIn(20f, 50f)
-            val baseBoxX = when (direction) {
-                ChoreographyDirection.VERIFY -> w * 0.50f
-                else -> w * 0.56f
+            val boxUnit = (minOf(w, h) * 0.136f).coerceIn(20f, 52f)
+            val baseBoxX = when {
+                direction == ChoreographyDirection.VERIFY -> w * 0.50f
+                isPureFastLaneBatch -> w * 0.50f
+                else -> w * 0.65f
             }
             val baseBoxY = h * 0.62f
             val floorY = baseBoxY + boxUnit * 1.72f
-            val waitingX = w * 0.84f
-            val waitingBoxUnit = boxUnit * 0.78f
-            val waitingY = baseBoxY - boxUnit * 0.06f
+            val enterStartX = w * 0.96f
+            val enterStartY = baseBoxY - boxUnit * 0.04f
+            val enterStartUnit = boxUnit * 0.86f
 
             // 4. 质检模式：绘制 BLAKE3 蓝青色 X 光扫描门架后立柱与扫描光幕背层。
             if (direction == ChoreographyDirection.VERIFY) {
@@ -406,47 +413,7 @@ fun BackupStageCanvas(
                 )
             }
 
-            // 5. 右侧候场排队工位：静止预显下一只待入场纸箱（零飘动），交接阶段自右侧平滑向左滑入主工位。
-            if (queue.hasNextMainItem && phase != ChoreographyPhase.IDLE && phase != ChoreographyPhase.ALL_DONE) {
-                val previewSealed = direction != ChoreographyDirection.BACKUP
-                // 非交接阶段保持 0f 完全静止；质检模式等前 42% 盖章结束后再随出库阶段同步左移补位。
-                val slideInProgress = when (phase) {
-                    ChoreographyPhase.BACKUP_DISPATCH,
-                    ChoreographyPhase.RESTORE_HANDOFF -> IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
-
-                    ChoreographyPhase.VERIFY_STAMP_DISPATCH -> {
-                        val dispatchT = ((phaseT - 0.42f) / 0.58f).coerceIn(0f, 1f)
-                        IsometricMath.easeInOutCubic(dispatchT)
-                    }
-
-                    else -> 0f
-                }
-                val incomingX = waitingX + (baseBoxX - waitingX) * slideInProgress
-                val incomingY = waitingY + (baseBoxY - waitingY) * slideInProgress
-                val incomingUnit = waitingBoxUnit + (boxUnit - waitingBoxUnit) * slideInProgress
-                val incomingPose = CardboardBoxPose(
-                    originX = incomingX,
-                    originY = incomingY,
-                    boxUnit = incomingUnit,
-                    backFlapsClose = if (previewSealed) 1f else 0f,
-                    frontFlapsClose = if (previewSealed) 1f else 0f,
-                    tapeProgress = if (previewSealed) 1f else 0f,
-                    stampProgress = if (direction == ChoreographyDirection.RESTORE) 1f else 0f,
-                    mood = if (previewSealed) BoxMood.SEALED_WINK else BoxMood.IDLE
-                )
-                CartoonCardboardBoxRenderer.drawStageFloorShadow(
-                    drawScope = this,
-                    centerX = incomingX,
-                    floorY = incomingY + incomingUnit * 1.72f,
-                    width = incomingUnit * 4.0f,
-                    height = incomingUnit * 0.66f,
-                    alphaScale = 0.68f + 0.32f * slideInProgress
-                )
-                CartoonCardboardBoxRenderer.drawBoxBackLayer(this, incomingPose, scratch)
-                CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, incomingPose, scratch)
-            }
-
-            // 6. 计算主线纸箱姿态（覆盖打包、恢复、质检全阶段；若为纯快车道小应用批次则仅展示轻态底座）。
+            // 5. 计算唯一活跃主纸箱姿态（纯 <100MB 小应用批次运行期间隐藏闲置主箱与空体素底座，仅终态居中展示封箱）。
             val impactWave = if (queue.boxImpactT in 0.001f..0.999f) {
                 IsometricMath.dampedBounceWave(queue.boxImpactT)
             } else {
@@ -461,34 +428,35 @@ fun BackupStageCanvas(
                 phaseT = phaseT,
                 baseBoxX = baseBoxX,
                 baseBoxY = baseBoxY,
-                waitingX = waitingX,
-                waitingY = waitingY,
-                waitingBoxUnit = waitingBoxUnit,
+                enterStartX = enterStartX,
+                enterStartY = enterStartY,
+                enterStartUnit = enterStartUnit,
                 stageWidth = w,
                 boxUnit = boxUnit,
                 scaleX = scaleX,
                 scaleY = scaleY,
                 elapsedSec = queue.elapsedSec,
                 isCorrupted = queue.currentItemCorrupted,
-                xrayScanProgress = queue.xrayScanProgress,
-                isFirstMainItem = queue.visuallyCompletedCount == 0
+                xrayScanProgress = queue.xrayScanProgress
             )
 
-            // 7. 主工位纸箱地面接触阴影（随出库抬升自动柔和衰减，避免离场后地面残留孤立阴影）。
-            val liftRatio = ((baseBoxY - mainBoxPose.originY) / (boxUnit * 1.15f)).coerceIn(0f, 1f)
-            CartoonCardboardBoxRenderer.drawStageFloorShadow(
-                drawScope = this,
-                centerX = mainBoxPose.originX,
-                floorY = floorY,
-                width = mainBoxPose.boxUnit * 4.4f * (1f - liftRatio * 0.18f),
-                height = mainBoxPose.boxUnit * 0.72f * (1f - liftRatio * 0.18f),
-                alphaScale = (1f - liftRatio * 0.55f).coerceIn(0.25f, 1f)
-            )
+            if (showMainStageBox) {
+                // 6. 主工位纸箱地面接触阴影（随出库抬升自动柔和衰减，避免离场后地面残留孤立阴影）。
+                val liftRatio = ((baseBoxY - mainBoxPose.originY) / (boxUnit * 1.15f)).coerceIn(0f, 1f)
+                CartoonCardboardBoxRenderer.drawStageFloorShadow(
+                    drawScope = this,
+                    centerX = mainBoxPose.originX,
+                    floorY = floorY,
+                    width = mainBoxPose.boxUnit * 4.4f * (1f - liftRatio * 0.18f),
+                    height = mainBoxPose.boxUnit * 0.72f * (1f - liftRatio * 0.18f),
+                    alphaScale = (1f - liftRatio * 0.55f).coerceIn(0.25f, 1f)
+                )
 
-            // 8. 绘制主纸箱后层（内腔 + 后折耳）。
-            CartoonCardboardBoxRenderer.drawBoxBackLayer(this, mainBoxPose, scratch)
+                // 7. 绘制主纸箱后层（内腔 + 后折耳）。
+                CartoonCardboardBoxRenderer.drawBoxBackLayer(this, mainBoxPose, scratch)
+            }
 
-            // 10. 绘制 4×4×4 厚实卡通亚克力立方体（打包跃入 / 恢复弹跃 / 质检 X 光箱内透视）。
+            // 8. 绘制 4×4×4 厚实卡通亚克力立方体（打包跃入 / 恢复弹跃 / 质检 X 光箱内透视）。
             when (phase) {
                 ChoreographyPhase.BACKUP_PACK_LEAP -> {
                     val t = IsometricMath.easeInOutCubic((phaseT / 0.78f).coerceIn(0f, 1f))
@@ -559,8 +527,8 @@ fun BackupStageCanvas(
                 }
 
                 else -> {
-                    // 打包/恢复非组装阶段保留左下角空底座参考框（复用预分配 emptyCubeState，零堆分配）。
-                    if (direction != ChoreographyDirection.VERIFY) {
+                    // 仅在存在主线任务且非纯快车道小应用批次、非质检模式时，保留左下角空底座参考框。
+                    if (direction != ChoreographyDirection.VERIFY && !isPureFastLaneBatch && phase != ChoreographyPhase.IDLE) {
                         AcrylicVoxelCubeRenderer.drawCube(
                             drawScope = this,
                             state = emptyCubeState,
@@ -574,8 +542,10 @@ fun BackupStageCanvas(
                 }
             }
 
-            // 11. 绘制主纸箱前层（前壁 + 表情 + 标签 + 前折耳 + 封箱胶带 + 绿色/红色印章）。
-            CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, mainBoxPose, scratch)
+            if (showMainStageBox) {
+                // 9. 绘制主纸箱前层（前壁 + 表情 + 标签 + 前折耳 + 封箱胶带 + 绿色/红色印章）。
+                CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, mainBoxPose, scratch)
+            }
 
             // 11. 质检模式：绘制 X 光扫描门架前景立柱、蓝青色水平激光扫描线与顶部状态警示灯。
             if (direction == ChoreographyDirection.VERIFY) {
@@ -708,26 +678,37 @@ private fun buildExtendedStageBadge(queue: ChoreographyQueueState): String? {
 }
 
 /**
- * 在舞台顶部右侧干净悬浮空间无轨平滑飘移展示 `<100MB` 小应用并行迷你纸箱（最多 3 只并发）。
+ * 在舞台无轨平滑飘移展示 `<100MB` 小应用并行迷你纸箱（最多 3 只并发）。
  *
- * 不绘制任何高架轨道条或传送带，仅在每只活跃迷你纸箱下方附带柔和悬浮影，避免遮挡顶部图标网格与主工位视野。
+ * 当 [isPureFastLane] 为 `true`（本批次无 `>=100MB` 主线项）时，自动利用中央干净舞台放大并居中排布 3 条快车道；
+ * 混合批次时则收敛于舞台顶部右侧，避免遮挡顶部图标网格与主工位视野。
  *
  * @param drawScope Canvas 绘制作用域。
  * @param queue 编排状态机（读取预分配 [ChoreographyQueueState.fastLaneSlots]）。
  * @param scratch 零分配绘制缓冲区。
+ * @param isPureFastLane 当前批次是否仅为 `<100MB` 快车道小应用（无主线大应用或扩展数据）。
  */
 private fun drawParallelFastLaneBoxes(
     drawScope: DrawScope,
     queue: ChoreographyQueueState,
-    scratch: IsoDrawScratch
+    scratch: IsoDrawScratch,
+    isPureFastLane: Boolean = false
 ) {
     val w = drawScope.size.width
     val h = drawScope.size.height
-    val laneLeft = w * 0.48f
-    val laneRight = w * 0.95f
-    val laneTop = h * 0.16f
-    val laneSpacing = (h * 0.084f).coerceIn(18f, 30f)
-    val miniUnit = (minOf(w, h) * 0.044f).coerceIn(8f, 15f)
+    val laneLeft = if (isPureFastLane) w * 0.08f else w * 0.48f
+    val laneRight = if (isPureFastLane) w * 0.92f else w * 0.95f
+    val laneTop = if (isPureFastLane) h * 0.28f else h * 0.16f
+    val laneSpacing = if (isPureFastLane) {
+        (h * 0.20f).coerceIn(36f, 64f)
+    } else {
+        (h * 0.084f).coerceIn(18f, 30f)
+    }
+    val miniUnit = if (isPureFastLane) {
+        (minOf(w, h) * 0.072f).coerceIn(13f, 24f)
+    } else {
+        (minOf(w, h) * 0.044f).coerceIn(8f, 15f)
+    }
 
     for (lane in 0 until ChoreographyQueueState.FAST_LANE_CAPACITY) {
         val slot = queue.fastLaneSlots[lane]
@@ -1152,13 +1133,11 @@ private fun drawLiveIconPixelGrid(
 }
 
 /**
- * 根据当前编排方向与阶段计算主纸箱的精确 2.5D 姿态。
+ * 根据当前编排方向与阶段计算唯一活跃主纸箱的精确 2.5D 姿态。
  *
  * 坐标衔接约定：
- * - 所有纸箱统一在舞台右侧活动，彻底让出左侧给 4×4×4 亚克力立方体底座。
- * - `RESTORE_ARRIVE_UNSEAL` 与 `VERIFY_ARRIVE` 仅在首件任务（[isFirstMainItem] 为 `true`）时从右侧候场位
- *   ([waitingX], [waitingY]) 平滑向左滑入主工位；后续任务因前一件交接阶段已由候场纸箱平滑补位至主工位，
- *   直接停驻于 ([baseBoxX], [baseBoxY]) 衔接，避免交接瞬间跳变。
+ * - 舞台仅渲染一只活跃主纸箱，左侧留给 4×4×4 亚克力立方体底座，彻底消除冗余静置候场箱。
+ * - `RESTORE_ARRIVE_UNSEAL` 与 `VERIFY_ARRIVE` 统一从画布右缘 ([enterStartX], [enterStartY]) 平滑向左滑入主工位。
  * - `BACKUP_DISPATCH`、`RESTORE_HANDOFF` 与 `VERIFY_STAMP_DISPATCH` 的离场终点与 `outgoingBox`
  *   在 `progress = 0f` 时的起点严格一致，确保离场连续无闪跳。
  *
@@ -1167,17 +1146,16 @@ private fun drawLiveIconPixelGrid(
  * @param phaseT 当前阶段归一化进度（`0f..1f`）。
  * @param baseBoxX 主工位基准 X。
  * @param baseBoxY 主工位基准 Y。
- * @param waitingX 右侧候场排队位 X。
- * @param waitingY 右侧候场排队位 Y。
- * @param waitingBoxUnit 右侧候场纸箱基准单位尺寸。
+ * @param enterStartX 恢复/质检新箱自右缘入场起点 X。
+ * @param enterStartY 恢复/质检新箱自右缘入场起点 Y。
+ * @param enterStartUnit 新箱入场初始基准单位尺寸。
  * @param stageWidth 舞台画布宽度。
  * @param boxUnit 主工位纸箱基准单位尺寸。
  * @param scaleX 果冻冲击水平缩放系数。
  * @param scaleY 果冻冲击垂直缩放系数。
  * @param elapsedSec 舞台累计活跃秒数（用于周期性眨眼）。
- * @param isCorrupted 当前项是否为质检损坏归档。
+ * @param isCorrupted 当前项是否为失败/损坏归档。
  * @param xrayScanProgress 质检 X 光扫描进度（`0f..1f`）。
- * @param isFirstMainItem 当前是否为本批次首件主线任务。
  * @return 主工位纸箱的 2.5D 渲染姿态快照。
  */
 private fun computeMainBoxPose(
@@ -1186,17 +1164,16 @@ private fun computeMainBoxPose(
     phaseT: Float,
     baseBoxX: Float,
     baseBoxY: Float,
-    waitingX: Float,
-    waitingY: Float,
-    waitingBoxUnit: Float,
+    enterStartX: Float,
+    enterStartY: Float,
+    enterStartUnit: Float,
     stageWidth: Float,
     boxUnit: Float,
     scaleX: Float,
     scaleY: Float,
     elapsedSec: Float,
     isCorrupted: Boolean,
-    xrayScanProgress: Float,
-    isFirstMainItem: Boolean
+    xrayScanProgress: Float
 ): CardboardBoxPose {
     val blink = if (phase != ChoreographyPhase.ALL_DONE && elapsedSec % 3.8f > 3.65f) 1f else 0f
 
@@ -1239,12 +1216,13 @@ private fun computeMainBoxPose(
                 tapeProgress = tape,
                 tapeSparkle = sparkle,
                 stampProgress = stamp,
-                mood = BoxMood.SEALED_WINK
+                stampIsCorrupted = isCorrupted,
+                mood = if (isCorrupted) BoxMood.CORRUPTED_ALERT else BoxMood.SEALED_WINK
             )
         }
 
         ChoreographyPhase.BACKUP_DISPATCH -> {
-            // 已封纸箱向右上方平滑离场，为下方自右侧候场位向左滑入的新空箱让出清晰通道。
+            // 已封纸箱向右上方平滑离场，完成后无缝切换下一只纸箱。
             val ease = IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
             CardboardBoxPose(
                 originX = baseBoxX + ease * stageWidth * 0.28f,
@@ -1254,25 +1232,22 @@ private fun computeMainBoxPose(
                 frontFlapsClose = 1f,
                 tapeProgress = 1f,
                 stampProgress = 1f,
-                mood = BoxMood.DISPATCH_ZOOM,
+                stampIsCorrupted = isCorrupted,
+                mood = if (isCorrupted) BoxMood.CORRUPTED_ALERT else BoxMood.DISPATCH_ZOOM,
                 dispatchSpeedFactor = (1f - ease * 0.35f).coerceIn(0f, 1f)
             )
         }
 
         ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> {
-            // 首件从右侧候场位平滑向左滑入主工位；后续件已由上一轮交接补位至主工位，直接原地撕胶开盖无跳变。
-            val arriveEase = if (isFirstMainItem) {
-                IsometricMath.easeInOutCubic((phaseT / 0.40f).coerceIn(0f, 1f))
-            } else {
-                1f
-            }
+            // 单箱舞台：每只待恢复封箱自画布右缘平滑滑入主工位，随即撕胶弹开四片折耳。
+            val arriveEase = IsometricMath.easeInOutCubic((phaseT / 0.40f).coerceIn(0f, 1f))
             val unsealT = ((phaseT - 0.40f) / 0.60f).coerceIn(0f, 1f)
             val tapeRemain = (1f - unsealT * 2.1f).coerceIn(0f, 1f)
             val flapsClose = (1f - ((unsealT - 0.25f) / 0.75f).coerceIn(0f, 1f))
             CardboardBoxPose(
-                originX = waitingX + (baseBoxX - waitingX) * arriveEase,
-                originY = waitingY + (baseBoxY - waitingY) * arriveEase,
-                boxUnit = waitingBoxUnit + (boxUnit - waitingBoxUnit) * arriveEase,
+                originX = enterStartX + (baseBoxX - enterStartX) * arriveEase,
+                originY = enterStartY + (baseBoxY - enterStartY) * arriveEase,
+                boxUnit = enterStartUnit + (boxUnit - enterStartUnit) * arriveEase,
                 backFlapsClose = flapsClose,
                 frontFlapsClose = flapsClose,
                 tapeProgress = tapeRemain,
@@ -1299,7 +1274,7 @@ private fun computeMainBoxPose(
         )
 
         ChoreographyPhase.RESTORE_HANDOFF -> {
-            // 空箱向右上方平滑回收离场，同时右侧候场封箱自下方平滑向左补入主工位。
+            // 空箱向右上方平滑回收离场。
             val ease = IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
             CardboardBoxPose(
                 originX = baseBoxX + ease * stageWidth * 0.28f,
@@ -1311,16 +1286,12 @@ private fun computeMainBoxPose(
         }
 
         ChoreographyPhase.VERIFY_ARRIVE -> {
-            // 首件从右侧候场位向左滑入 X 光门架；后续件已于上一轮出库阶段补位至主工位。
-            val ease = if (isFirstMainItem) {
-                IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
-            } else {
-                1f
-            }
+            // 单箱舞台：每只待质检封箱自画布右缘平滑向左滑入 X 光门架。
+            val ease = IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
             CardboardBoxPose(
-                originX = waitingX + (baseBoxX - waitingX) * ease,
-                originY = waitingY + (baseBoxY - waitingY) * ease,
-                boxUnit = waitingBoxUnit + (boxUnit - waitingBoxUnit) * ease,
+                originX = enterStartX + (baseBoxX - enterStartX) * ease,
+                originY = enterStartY + (baseBoxY - enterStartY) * ease,
+                boxUnit = enterStartUnit + (boxUnit - enterStartUnit) * ease,
                 backFlapsClose = 1f,
                 frontFlapsClose = 1f,
                 tapeProgress = 1f,

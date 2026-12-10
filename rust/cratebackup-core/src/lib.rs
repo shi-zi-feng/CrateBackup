@@ -39,8 +39,8 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::archive::{
-        create_backup, restore_backup, select_effective_zstd_level, verify_archive,
-        verify_archive_with_progress, PlannedEntry,
+        create_backup, create_backup_with_options, restore_backup, select_effective_zstd_level,
+        verify_archive, verify_archive_with_progress, BackupFilterOptions, PlannedEntry,
     };
     use crate::archive_browser::{archive_extract_file, archive_list_entries};
     use crate::benchmark::run_benchmark_suite;
@@ -54,9 +54,13 @@ mod tests {
     };
     use crate::error::CoreError;
     use crate::ftp_client::{ftp_download, ftp_test_connection, ftp_upload, LoopbackFtpServer};
-    use crate::incremental::{create_incremental_backup, restore_incremental_chain};
+    use crate::incremental::{
+        compute_file_blake3_tolerant, create_incremental_backup, restore_incremental_chain,
+    };
     use crate::lan_transfer::{lan_receive_on_listener, lan_send_file};
-    use crate::progress::{NoopProgressCallback, ProgressCallback, TOTAL_PROGRESS_CHUNKS};
+    use crate::progress::{
+        CancelChecker, NoopProgressCallback, ProgressCallback, TOTAL_PROGRESS_CHUNKS,
+    };
 
     /// 记录测试期间收到的所有进度事件。
     struct RecordingProgress {
@@ -1329,6 +1333,414 @@ mod tests {
         assert_eq!(sent.blake3, received.blake3);
         assert!(!resume_file.exists(), "CBL2 resume file must be cleared on completion");
         assert_eq!(fs::read(recv_dir.join("resumed.cbak")).unwrap(), payload);
+    }
+
+    /// 记录测试期间收到的所有进度事件（含可选阶段标签）。
+    struct StageRecordingProgress {
+        /// 依次收到的 `(stage, chunk_index, total_chunks, bytes_processed, total_bytes)` 元组。
+        events: Vec<(Option<String>, i32, i32, u64, u64)>,
+    }
+
+    impl StageRecordingProgress {
+        /// 创建空的阶段进度记录器。
+        fn new() -> Self {
+            Self { events: Vec::new() }
+        }
+    }
+
+    impl ProgressCallback for StageRecordingProgress {
+        /// 记录无阶段标签的进度事件。
+        fn on_progress(
+            &mut self,
+            chunk_index: i32,
+            total_chunks: i32,
+            bytes_processed: u64,
+            total_bytes: u64,
+            _speed_bytes_per_sec: u64,
+        ) {
+            self.events
+                .push((None, chunk_index, total_chunks, bytes_processed, total_bytes));
+        }
+
+        /// 记录带阶段标签（如 `"comparing"` / `"packing"`）的进度事件。
+        fn on_stage_progress(
+            &mut self,
+            stage: &str,
+            chunk_index: i32,
+            total_chunks: i32,
+            bytes_processed: u64,
+            total_bytes: u64,
+            _speed_bytes_per_sec: u64,
+        ) {
+            self.events.push((
+                Some(stage.to_string()),
+                chunk_index,
+                total_chunks,
+                bytes_processed,
+                total_bytes,
+            ));
+        }
+    }
+
+    /// 验证瞬时消失文件（ENOENT）在 `compute_file_blake3` 中被安全跳过，
+    /// 且不可忽略的 I/O 错误会携带脱敏相对路径。
+    ///
+    /// 回归风险：扫描后微信临时 WAL/SHM/锁文件被宿主删除时触发 `os error 2` 中断整包增量备份。
+    #[test]
+    fn test_compute_file_blake3_enoent_tolerance_and_error_path() {
+        let temp = TempDir::new().expect("tempdir");
+        let missing = temp.path().join("ephemeral_wal.tmp");
+        let cancel = CancelChecker::new("");
+        let mut buf = vec![0u8; 64 * 1024];
+
+        let res = compute_file_blake3_tolerant(&missing, "data_ce/MicroMsg/ephemeral_wal.tmp", &mut buf, &cancel)
+            .expect("ENOENT must return Ok(None) instead of failing");
+        assert!(res.is_none(), "vanished file should return None");
+
+        let err = CoreError::io_with_path(
+            "/data_ce/MicroMsg\\broken.db",
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "disk read failure"),
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("data_ce/MicroMsg/broken.db"),
+            "error message should include sanitized relative path, got: {msg}"
+        );
+        assert!(msg.contains("disk read failure"));
+    }
+
+    /// 验证首次增量单遍流式打包（`incremental_delta.json` 位于 tar 末尾）与二次增量 Rayon 并行比对的
+    /// 完整往返、深层目录并行遍历及实时阶段进度回调。
+    ///
+    /// 回归风险：首次增量末尾 delta 不兼容链式还原、二次增量漏发 comparing 进度或分片倒退。
+    #[test]
+    fn test_incremental_single_pass_first_and_rayon_second_roundtrip_with_progress() {
+        let temp = TempDir::new().expect("tempdir");
+        let src_dir = temp.path().join("wechat_data");
+        let deep_a = src_dir.join("MicroMsg").join("hash_a").join("image2").join("01");
+        let deep_b = src_dir.join("MicroMsg").join("hash_b").join("voice2").join("02");
+        fs::create_dir_all(&deep_a).expect("mkdir deep_a");
+        fs::create_dir_all(&deep_b).expect("mkdir deep_b");
+
+        for i in 0..24 {
+            fs::write(
+                deep_a.join(format!("img_{i:02}.dat")),
+                vec![(i as u8).wrapping_mul(17); 32 * 1024],
+            )
+            .expect("write img");
+        }
+        fs::write(deep_b.join("keep.bin"), vec![0xAAu8; 64 * 1024]).expect("write keep");
+        fs::write(deep_b.join("modify.bin"), vec![0xBBu8; 48 * 1024]).expect("write modify");
+        fs::write(deep_b.join("ephemeral.wal"), b"will be deleted before inc1")
+            .expect("write ephemeral");
+
+        let base_cbak = temp.path().join("base.cbak");
+        let base_idx = temp.path().join("base.index.json");
+        let inc_cbak = temp.path().join("inc1.cbak");
+        let inc_idx = temp.path().join("inc1.index.json");
+        let restore_base_dir = temp.path().join("restored_base_only");
+        let restore_chain_dir = temp.path().join("restored_chain");
+
+        // 1. 首次增量（base_index = None）：单遍流式打包 + 末尾 incremental_delta.json
+        let mut first_progress = StageRecordingProgress::new();
+        let base_res = create_incremental_backup(
+            r#"{"step":"first_single_pass"}"#,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data_ce".to_string()],
+            None,
+            &base_cbak.to_string_lossy(),
+            &base_idx.to_string_lossy(),
+            1,
+            Some("inc-secret-pass"),
+            "",
+            &mut first_progress,
+        )
+        .expect("single-pass first incremental should succeed");
+        assert!(base_res.ok);
+        assert_eq!(base_res.is_incremental, Some(false));
+        assert_eq!(base_res.files_count, Some(27));
+        assert_eq!(base_res.skipped_files, Some(0));
+        assert!(base_idx.exists());
+        assert_eq!(
+            first_progress.events.last().map(|e| e.1),
+            Some(TOTAL_PROGRESS_CHUNKS)
+        );
+        assert!(first_progress
+            .events
+            .iter()
+            .any(|e| e.0.as_deref() == Some("packing")));
+
+        // 验证首次单遍归档可独立通过 verify_archive 与 restore_incremental_chain
+        let verified = verify_archive(
+            &base_cbak.to_string_lossy(),
+            base_res.blake3.as_deref(),
+            Some("inc-secret-pass"),
+        )
+        .expect("verify single-pass base archive");
+        assert!(verified.ok && verified.valid);
+
+        let mut noop = NoopProgressCallback;
+        let restored_base = restore_incremental_chain(
+            &[base_cbak.to_string_lossy().to_string()],
+            &restore_base_dir.to_string_lossy(),
+            Some("inc-secret-pass"),
+            "",
+            &mut noop,
+        )
+        .expect("restore single-pass base");
+        assert!(restored_base.ok);
+        assert_eq!(restored_base.files_restored, Some(27));
+
+        // 2. 二次增量（base_index = Some）：修改 1 个、新增 2 个、删除 1 个
+        fs::write(deep_b.join("modify.bin"), vec![0xCCu8; 52 * 1024]).expect("modify file");
+        fs::write(deep_b.join("added_1.txt"), "新增文件一".as_bytes()).expect("add 1");
+        fs::write(deep_a.join("added_2.txt"), "新增文件二".as_bytes()).expect("add 2");
+        fs::remove_file(deep_b.join("ephemeral.wal")).expect("remove ephemeral");
+
+        let mut second_progress = StageRecordingProgress::new();
+        let inc_res = create_incremental_backup(
+            r#"{"step":"second_rayon"}"#,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data_ce".to_string()],
+            Some(&base_idx.to_string_lossy()),
+            &inc_cbak.to_string_lossy(),
+            &inc_idx.to_string_lossy(),
+            1,
+            Some("inc-secret-pass"),
+            "",
+            &mut second_progress,
+        )
+        .expect("second rayon incremental should succeed");
+        assert!(inc_res.ok);
+        assert_eq!(inc_res.is_incremental, Some(true));
+        assert_eq!(inc_res.skipped_files, Some(25));
+        assert_eq!(inc_res.files_count, Some(3));
+        assert!(
+            second_progress
+                .events
+                .iter()
+                .any(|e| e.0.as_deref() == Some("comparing")),
+            "second incremental must emit comparing stage progress"
+        );
+        assert_eq!(
+            second_progress.events.last().map(|e| e.1),
+            Some(TOTAL_PROGRESS_CHUNKS)
+        );
+        // 断言 chunk_index 在 comparing -> packing -> finish 全程单调非递减
+        for pair in second_progress.events.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].1,
+                "chunk_index must be monotonic: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+
+        // 3. 链式还原并校验最终目录完全一致
+        let restored_chain = restore_incremental_chain(
+            &[
+                base_cbak.to_string_lossy().to_string(),
+                inc_cbak.to_string_lossy().to_string(),
+            ],
+            &restore_chain_dir.to_string_lossy(),
+            Some("inc-secret-pass"),
+            "",
+            &mut noop,
+        )
+        .expect("chain restore should succeed");
+        assert!(restored_chain.ok);
+        assert_eq!(restored_chain.deleted_applied, Some(1));
+        assert!(!restore_chain_dir
+            .join("data_ce")
+            .join("MicroMsg")
+            .join("hash_b")
+            .join("voice2")
+            .join("02")
+            .join("ephemeral.wal")
+            .exists());
+        assert_eq!(
+            fs::read(
+                restore_chain_dir
+                    .join("data_ce")
+                    .join("MicroMsg")
+                    .join("hash_b")
+                    .join("voice2")
+                    .join("02")
+                    .join("modify.bin")
+            )
+            .unwrap(),
+            vec![0xCCu8; 52 * 1024]
+        );
+        assert_eq!(
+            fs::read_to_string(
+                restore_chain_dir
+                    .join("data_ce")
+                    .join("MicroMsg")
+                    .join("hash_b")
+                    .join("voice2")
+                    .join("02")
+                    .join("added_1.txt")
+            )
+            .unwrap(),
+            "新增文件一"
+        );
+    }
+
+    /// 验证 Root 直读媒体过滤选项（扩展名白名单、排除目录、归档前缀与显式单文件清单保留）
+    /// 与 `ExtendedArchiveContent` 相册目录布局的 100% 兼容性。
+    ///
+    /// 回归风险：扩展名过滤误删显式传入的 `gallery_manifest.json`、未排除 `.thumbnails`/用户勾选排除目录，
+    /// 或为无匹配媒体的目录生成空文件夹污染归档。
+    #[test]
+    fn test_media_filter_options_ext_exclude_dir_prefix_and_manifest_preservation() {
+        let temp = TempDir::new().expect("tempdir");
+        let sdcard = temp.path().join("emulated_0");
+        fs::create_dir_all(sdcard.join("DCIM").join("Camera")).unwrap();
+        fs::create_dir_all(sdcard.join("DCIM").join(".thumbnails")).unwrap();
+        fs::create_dir_all(sdcard.join("Pictures").join("Screenshots")).unwrap();
+        fs::create_dir_all(sdcard.join("Pictures").join("WeChat")).unwrap();
+        fs::create_dir_all(sdcard.join("Documents").join("OnlyText")).unwrap();
+
+        fs::write(sdcard.join("DCIM").join("Camera").join("IMG_001.JPG"), b"jpeg-bytes").unwrap();
+        fs::write(sdcard.join("DCIM").join("Camera").join("VID_001.mp4"), b"mp4-bytes").unwrap();
+        fs::write(sdcard.join("DCIM").join("Camera").join(".nomedia"), b"").unwrap();
+        fs::write(sdcard.join("DCIM").join(".thumbnails").join("thumb.jpg"), b"thumb").unwrap();
+        fs::write(sdcard.join("Pictures").join("Screenshots").join("shot.png"), b"shot").unwrap();
+        fs::write(sdcard.join("Pictures").join("WeChat").join("chat.webp"), b"webp-bytes").unwrap();
+        fs::write(sdcard.join("Documents").join("OnlyText").join("note.txt"), b"txt").unwrap();
+
+        let gallery_manifest = temp.path().join("gallery_manifest.json");
+        fs::write(&gallery_manifest, r#"{"imageCount":2,"authorizedImages":true}"#).unwrap();
+
+        // 场景 A：省略 archive_prefix，在 archive_entries 中分别指定媒体根目录与显式清单文件
+        let filter = BackupFilterOptions::from_raw(
+            &[".jpg,png".to_string(), "WEBP".to_string()],
+            &["DCIM/.thumbnails".to_string(), "Pictures/Screenshots".to_string()],
+            None,
+        )
+        .expect("valid filter");
+
+        let archive_path = temp.path().join("photos_direct.cbak");
+        let restore_dir = temp.path().join("restored_photos");
+        let mut noop = NoopProgressCallback;
+        let created = create_backup_with_options(
+            r#"{"package":"__extended_photos__"}"#,
+            &[
+                sdcard.to_string_lossy().to_string(),
+                gallery_manifest.to_string_lossy().to_string(),
+            ],
+            &[
+                "extended/gallery/photos".to_string(),
+                "extended/gallery/gallery_manifest.json".to_string(),
+            ],
+            &archive_path.to_string_lossy(),
+            1,
+            None,
+            "",
+            &filter,
+            &mut noop,
+        )
+        .expect("filtered media backup should succeed");
+
+        assert!(created.ok);
+        assert_eq!(created.files_count, Some(3), "2 photos + 1 explicit gallery_manifest.json");
+
+        let restored = restore_backup(
+            &archive_path.to_string_lossy(),
+            &restore_dir.to_string_lossy(),
+            None,
+            "",
+            &mut noop,
+        )
+        .expect("restore filtered media archive");
+        assert!(restored.ok);
+        assert_eq!(restored.files_restored, Some(3));
+        assert_eq!(
+            fs::read(
+                restore_dir
+                    .join("extended")
+                    .join("gallery")
+                    .join("photos")
+                    .join("DCIM")
+                    .join("Camera")
+                    .join("IMG_001.JPG")
+            )
+            .unwrap(),
+            b"jpeg-bytes"
+        );
+        assert_eq!(
+            fs::read(
+                restore_dir
+                    .join("extended")
+                    .join("gallery")
+                    .join("photos")
+                    .join("Pictures")
+                    .join("WeChat")
+                    .join("chat.webp")
+            )
+            .unwrap(),
+            b"webp-bytes"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                restore_dir
+                    .join("extended")
+                    .join("gallery")
+                    .join("gallery_manifest.json")
+            )
+            .unwrap(),
+            r#"{"imageCount":2,"authorizedImages":true}"#
+        );
+        // 确认视频、排除目录与无匹配文件的空目录均未进入归档
+        assert!(!restore_dir
+            .join("extended/gallery/photos/DCIM/Camera/VID_001.mp4")
+            .exists());
+        assert!(!restore_dir
+            .join("extended/gallery/photos/DCIM/.thumbnails")
+            .exists());
+        assert!(!restore_dir
+            .join("extended/gallery/photos/Pictures/Screenshots")
+            .exists());
+        assert!(!restore_dir
+            .join("extended/gallery/photos/Documents/OnlyText")
+            .exists());
+
+        // 场景 B：使用 archive_prefix 自动拼接前缀，仅打包视频
+        let video_filter = BackupFilterOptions::from_raw(
+            &["mp4,mkv".to_string()],
+            &["DCIM/.thumbnails".to_string()],
+            Some("extended/gallery/videos"),
+        )
+        .expect("valid video filter");
+        let video_archive = temp.path().join("videos_direct.cbak");
+        let video_restore = temp.path().join("restored_videos");
+        let vid_created = create_backup_with_options(
+            r#"{"package":"__extended_videos__"}"#,
+            &[sdcard.to_string_lossy().to_string()],
+            &["".to_string()],
+            &video_archive.to_string_lossy(),
+            1,
+            None,
+            "",
+            &video_filter,
+            &mut noop,
+        )
+        .expect("video archive should succeed");
+        assert!(vid_created.ok);
+        assert_eq!(vid_created.files_count, Some(1));
+        restore_backup(
+            &video_archive.to_string_lossy(),
+            &video_restore.to_string_lossy(),
+            None,
+            "",
+            &mut noop,
+        )
+        .expect("restore video archive");
+        assert_eq!(
+            fs::read(video_restore.join("extended/gallery/videos/DCIM/Camera/VID_001.mp4"))
+                .unwrap(),
+            b"mp4-bytes"
+        );
     }
 
     /// 翻转指定文件倒数第 8 字节的一个比特位，用于模拟磁盘静默损坏或恶意篡改。

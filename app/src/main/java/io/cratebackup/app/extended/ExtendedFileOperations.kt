@@ -125,6 +125,18 @@ internal object ExtendedFileOperations {
     }
 
     /**
+     * 返回指定 [MediaKind] 对应的受支持文件扩展名列表（小写、不含前导点号、稳定排序），
+     * 供 Root 直读原生打包 CLI 作为目录递归过滤条件（`includeExtensions`）复用。
+     *
+     * @param kind 目标媒体分类（照片或视频）。
+     * @return 排序后的小写扩展名列表。
+     */
+    fun extensionsFor(kind: MediaKind): List<String> = when (kind) {
+        MediaKind.PHOTOS -> PHOTO_EXTENSIONS.sorted()
+        MediaKind.VIDEOS -> VIDEO_EXTENSIONS.sorted()
+    }
+
+    /**
      * 判断文件名是否匹配指定的 [MediaKind] 媒体分类。
      *
      * @param fileName 文件名。
@@ -200,13 +212,14 @@ internal object ExtendedFileOperations {
         }
 
     /**
-     * 将单个内容提供方输入流复制到全新目标文件。
+     * 将单个内容提供方输入流复制到全新目标文件，支持流式字节进度回调。
      *
      * 来源未提供数据流时视为异常；发生 I/O 失败或取消时会清理残留的部分目标文件。
      *
      * @param sourceName 来源文件名（用于可读错误提示）。
      * @param target 目标落盘文件（必须尚不存在）。
      * @param shouldCancel 取消状态检测回调。
+     * @param onBytesCopied 可选字节增量回调，每次写入一个缓冲区后传入本次写入的字节数。
      * @param openInput 延迟打开输入流的工厂函数。
      * @return 实际复制的字节数。
      * @throws IOException 当目标已存在、输入流为空或读写失败时抛出。
@@ -216,6 +229,7 @@ internal object ExtendedFileOperations {
         sourceName: String,
         target: File,
         shouldCancel: () -> Boolean = { false },
+        onBytesCopied: ((Long) -> Unit)? = null,
         openInput: () -> InputStream?
     ): Long {
         checkCancelled(shouldCancel)
@@ -225,7 +239,7 @@ internal object ExtendedFileOperations {
             target.parentFile?.mkdirs()
             input.use { source ->
                 FileOutputStream(target).use { output ->
-                    return copyWithCancellation(source, output, shouldCancel)
+                    return copyWithCancellation(source, output, shouldCancel, onBytesCopied)
                 }
             }
         } catch (error: Throwable) {
@@ -235,18 +249,20 @@ internal object ExtendedFileOperations {
     }
 
     /**
-     * 按固定块大小分片复制数据流，并在每次读取前及最终读取后检查取消状态。
+     * 按固定块大小分片复制数据流，并在每次读取前及最终读取后检查取消状态，同时可选回报每次写入的字节增量。
      *
      * @param input 源输入流。
      * @param output 目标输出流。
      * @param shouldCancel 取消状态检测回调。
+     * @param onBytesCopied 可选字节增量回调，每次写出有效字节块后触发。
      * @return 实际复制的字节数。
      * @throws CancellationException 当复制过程被取消时抛出。
      */
     fun copyWithCancellation(
         input: InputStream,
         output: OutputStream,
-        shouldCancel: () -> Boolean = { false }
+        shouldCancel: () -> Boolean = { false },
+        onBytesCopied: ((Long) -> Unit)? = null
     ): Long {
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         var copied = 0L
@@ -257,6 +273,7 @@ internal object ExtendedFileOperations {
             if (count == 0) continue
             output.write(buffer, 0, count)
             copied += count
+            onBytesCopied?.invoke(count.toLong())
         }
         checkCancelled(shouldCancel)
         return copied

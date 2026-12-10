@@ -10,9 +10,13 @@ use std::fs;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use cratebackup_core::archive::{create_backup, CreateBackupResult};
-use cratebackup_core::cdc_vault::{cdc_create_snapshot, CdcCreateResult};
-use cratebackup_core::incremental::{create_incremental_backup, IncrementalBackupResult};
+use cratebackup_core::archive::{
+    create_backup_with_options, BackupFilterOptions, CreateBackupResult,
+};
+use cratebackup_core::cdc_vault::{cdc_create_snapshot_with_options, CdcCreateResult};
+use cratebackup_core::incremental::{
+    create_incremental_backup_with_options, IncrementalBackupResult,
+};
 use cratebackup_core::progress::ProgressCallback;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +58,15 @@ struct CliBackupRequest {
     /// 协作式取消标志文件路径。
     #[serde(default)]
     cancel_flag_path: String,
+    /// 可选允许打包的媒体文件扩展名白名单（小写、有无前导 `.` 均可，仅作用于目录遍历）。
+    #[serde(default)]
+    include_extensions: Vec<String>,
+    /// 可选排除的相对子目录路径列表（使用 `/` 分隔）。
+    #[serde(default)]
+    exclude_dirs: Vec<String>,
+    /// 可选统一归档路径前缀（如 `extended/gallery/photos`）。
+    #[serde(default)]
+    archive_prefix: Option<String>,
 }
 
 /// 实时输出到 `stdout` 的轻量进度载荷。
@@ -73,8 +86,51 @@ struct ProgressEvent<'a> {
 struct StdoutProgressCallback;
 
 impl ProgressCallback for StdoutProgressCallback {
+    /// 上报普通进度事件（不含阶段标识）。
     fn on_progress(
         &mut self,
+        chunk_index: i32,
+        total_chunks: i32,
+        bytes_processed: u64,
+        total_bytes: u64,
+        speed_bytes_per_sec: u64,
+    ) {
+        self.emit(
+            None,
+            chunk_index,
+            total_chunks,
+            bytes_processed,
+            total_bytes,
+            speed_bytes_per_sec,
+        );
+    }
+
+    /// 上报携带阶段标签（如 `"comparing"` / `"packing"`）的实时进度事件。
+    fn on_stage_progress(
+        &mut self,
+        stage: &str,
+        chunk_index: i32,
+        total_chunks: i32,
+        bytes_processed: u64,
+        total_bytes: u64,
+        speed_bytes_per_sec: u64,
+    ) {
+        self.emit(
+            Some(stage),
+            chunk_index,
+            total_chunks,
+            bytes_processed,
+            total_bytes,
+            speed_bytes_per_sec,
+        );
+    }
+}
+
+impl StdoutProgressCallback {
+    /// 将进度事件序列化为单行 UTF-8 JSON 并立即刷新到标准输出。
+    fn emit(
+        &self,
+        stage: Option<&str>,
         chunk_index: i32,
         total_chunks: i32,
         bytes_processed: u64,
@@ -87,7 +143,7 @@ impl ProgressCallback for StdoutProgressCallback {
             bytes_processed,
             total_bytes,
             speed_bytes_per_sec,
-            stage: None,
+            stage,
         };
         if let Ok(json) = serde_json::to_string(&evt) {
             let mut out = io::stdout().lock();
@@ -110,13 +166,44 @@ fn resolve_direct_storage_path(path: &str) -> String {
     path.to_string()
 }
 
-/// CLI 主入口：解析 `--request <json_path>` 并执行对应的零暂存原生备份流水线。
+/// 在 Root 环境下将源输入路径中的 `/storage/emulated/<uid>/...` 映射为 `/data/media/<uid>/...`
+/// （仅当直通目标实际存在时切换，防止非标准挂载点导致路径丢失）。
+fn resolve_direct_storage_source_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/storage/emulated/") {
+        let candidate = format!("/data/media/{rest}");
+        if std::path::Path::new("/data/media").is_dir() && std::path::Path::new(&candidate).exists()
+        {
+            return candidate;
+        }
+    }
+    path.to_string()
+}
+
+/// 从命令行参数中提取所有指定开关的值（支持重复传入同一参数与 `--flag=value` 形式）。
+fn collect_cli_flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    let eq_prefix = format!("{flag}=");
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == flag {
+            if let Some(next) = args.get(i + 1) {
+                values.push(next.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = args[i].strip_prefix(&eq_prefix) {
+            values.push(val.to_string());
+        }
+        i += 1;
+    }
+    values
+}
+
+/// CLI 主入口：解析 `--request <json_path>` 及可选 `--include-ext`/`--exclude-dir`/`--archive-prefix`
+/// 并执行对应的零暂存原生备份流水线。
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    let req_path = args
-        .windows(2)
-        .find(|w| w[0] == "--request")
-        .map(|w| w[1].clone());
+    let req_path = collect_cli_flag_values(&args, "--request").into_iter().last();
 
     let Some(req_path) = req_path else {
         eprintln!("missing --request <path>");
@@ -139,8 +226,45 @@ fn main() -> ExitCode {
         }
     };
 
+    // 合并 JSON 请求与命令行可选过滤参数（CLI 显式参数优先覆盖 archivePrefix）
+    let mut merged_include_exts = req.include_extensions.clone();
+    merged_include_exts.extend(collect_cli_flag_values(&args, "--include-ext"));
+    let mut merged_exclude_dirs = req.exclude_dirs.clone();
+    merged_exclude_dirs.extend(collect_cli_flag_values(&args, "--exclude-dir"));
+    let cli_archive_prefix = collect_cli_flag_values(&args, "--archive-prefix")
+        .into_iter()
+        .last();
+    let effective_archive_prefix = cli_archive_prefix
+        .as_deref()
+        .or(req.archive_prefix.as_deref());
+
+    let filter = match BackupFilterOptions::from_raw(
+        &merged_include_exts,
+        &merged_exclude_dirs,
+        effective_archive_prefix,
+    ) {
+        Ok(f) => f,
+        Err(err) => {
+            let err_json = match req.mode.as_str() {
+                "cdc" => serde_json::to_string(&CdcCreateResult::from_error(&err)),
+                "incremental" => serde_json::to_string(&IncrementalBackupResult::from_error(&err)),
+                _ => serde_json::to_string(&CreateBackupResult::from_error(&err)),
+            }
+            .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"invalid filter options\"}".to_string());
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out, "{RESULT_PREFIX}{err_json}");
+            let _ = out.flush();
+            return ExitCode::SUCCESS;
+        }
+    };
+
     let mut callback = StdoutProgressCallback;
     let pass_ref = req.passphrase.as_deref().filter(|p| !p.is_empty());
+    let direct_source_paths: Vec<String> = req
+        .source_paths
+        .iter()
+        .map(|p| resolve_direct_storage_source_path(p))
+        .collect();
     let direct_output_path = resolve_direct_storage_path(&req.output_path);
     let direct_vault_dir = resolve_direct_storage_path(&req.vault_dir);
     let direct_new_index_path = resolve_direct_storage_path(&req.new_index_path);
@@ -148,13 +272,14 @@ fn main() -> ExitCode {
 
     let result_json = match req.mode.as_str() {
         "cdc" => {
-            let res = match cdc_create_snapshot(
+            let res = match cdc_create_snapshot_with_options(
                 &direct_vault_dir,
                 &req.manifest_json,
-                &req.source_paths,
+                &direct_source_paths,
                 &req.archive_entries,
                 req.compression_level,
                 &req.cancel_flag_path,
+                &filter,
                 &mut callback,
             ) {
                 Ok(ok) => ok,
@@ -163,9 +288,9 @@ fn main() -> ExitCode {
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
         "incremental" => {
-            let mut res = match create_incremental_backup(
+            let mut res = match create_incremental_backup_with_options(
                 &req.manifest_json,
-                &req.source_paths,
+                &direct_source_paths,
                 &req.archive_entries,
                 direct_base_index_path.as_deref(),
                 &direct_output_path,
@@ -173,6 +298,7 @@ fn main() -> ExitCode {
                 req.compression_level,
                 pass_ref,
                 &req.cancel_flag_path,
+                &filter,
                 &mut callback,
             ) {
                 Ok(ok) => ok,
@@ -184,14 +310,15 @@ fn main() -> ExitCode {
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
         _ => {
-            let mut res = match create_backup(
+            let mut res = match create_backup_with_options(
                 &req.manifest_json,
-                &req.source_paths,
+                &direct_source_paths,
                 &req.archive_entries,
                 &direct_output_path,
                 req.compression_level,
                 pass_ref,
                 &req.cancel_flag_path,
+                &filter,
                 &mut callback,
             ) {
                 Ok(ok) => ok,

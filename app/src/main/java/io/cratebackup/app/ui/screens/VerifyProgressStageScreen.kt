@@ -91,12 +91,10 @@ fun VerifyProgressStageScreen(
     onFinishGoHome: () -> Unit,
     onFinishBackToVault: () -> Unit
 ) {
-    val batchArchives = remember(verifyState.targetArchives, verifyState.currentArchive) {
-        if (verifyState.targetArchives.isNotEmpty()) {
-            verifyState.targetArchives
-        } else {
-            listOfNotNull(verifyState.currentArchive)
-        }
+    val batchArchives = if (verifyState.targetArchives.isNotEmpty()) {
+        verifyState.targetArchives
+    } else {
+        remember(verifyState.currentArchive?.id) { listOfNotNull(verifyState.currentArchive) }
     }
     val choreographyItems = remember(batchArchives) {
         batchArchives.map { archive ->
@@ -126,7 +124,7 @@ fun VerifyProgressStageScreen(
     val semantics = LocalCrateSemanticColors.current
 
     // 自动平滑滚动至当前视觉 X 光质检中的归档卡片。
-    LaunchedEffect(highlightId, batchArchives) {
+    LaunchedEffect(highlightId, batchArchives.size) {
         val targetId = highlightId ?: return@LaunchedEffect
         val idx = batchArchives.indexOfFirst { it.id == targetId }
         if (idx >= 0) {

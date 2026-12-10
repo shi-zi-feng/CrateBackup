@@ -96,13 +96,13 @@ fun RestoreProgressStageScreen(
 ) {
     val restore = uiState.restoreState
     val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
-    val batchArchives = remember(uiState.archives, uiState.selectedRestoreIds, restore.currentArchive) {
-        val selected = uiState.archives.filter { it.id in uiState.selectedRestoreIds }
-        if (selected.isNotEmpty()) {
-            selected
-        } else {
-            listOfNotNull(restore.currentArchive)
-        }
+    val selectedArchives = remember(uiState.archives, uiState.selectedRestoreIds) {
+        uiState.archives.filter { it.id in uiState.selectedRestoreIds }
+    }
+    val batchArchives = if (selectedArchives.isNotEmpty()) {
+        selectedArchives
+    } else {
+        remember(restore.currentArchive?.id) { listOfNotNull(restore.currentArchive) }
     }
 
     // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与反向拆箱舞台同步刷新。
@@ -151,7 +151,7 @@ fun RestoreProgressStageScreen(
     val carouselState = rememberLazyListState()
     val highlightId = visualActiveId ?: restore.currentArchive?.id
 
-    LaunchedEffect(highlightId, batchArchives) {
+    LaunchedEffect(highlightId, batchArchives.size) {
         val targetId = highlightId ?: return@LaunchedEffect
         val idx = batchArchives.indexOfFirst { it.id == targetId }
         if (idx >= 0) {

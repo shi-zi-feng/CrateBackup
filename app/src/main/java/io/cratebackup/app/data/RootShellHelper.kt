@@ -1,5 +1,6 @@
 package io.cratebackup.app.data
 
+import android.os.Build
 import android.util.Log
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -683,6 +684,34 @@ open class RootShellHelper {
             "mkdir -p $qDst && cp -a $qSrc/. $qDst/"
         }
         return execSu(script, timeoutMs = 120_000L)
+    }
+
+    /**
+     * 在 Root 模式下静默为当前应用授予系统相册媒体读取权限（含 `pm grant` 与 `appops set`），
+     * 避免 Android 13–15+ 弹出运行时权限弹窗或系统照片选择器（「媒体选择工具」）。
+     *
+     * - API 33+（Android 13 及以上）：授予 `READ_MEDIA_IMAGES` 与 `READ_MEDIA_VIDEO`，并同步放行对应 `appops`；
+     * - API 32 及以下（Android 12 及以下）：授予 `READ_EXTERNAL_STORAGE` 并同步放行 `appops`。
+     *
+     * @param packageName 需要授予媒体读取权限的应用包名（通常为本应用自身包名）。
+     * @param userId 目标 Android 用户 ID，默认主空间 `0`。
+     * @param sdkInt 当前系统 API 级别（默认读取 [Build.VERSION.SDK_INT]，便于单元测试覆盖不同版本分支）。
+     * @return 当 `su` 命令正常执行结束时返回 `true`，包名/用户非法或特权执行失败时返回 `false`。
+     */
+    open suspend fun ensureMediaPermissionsViaRoot(
+        packageName: String,
+        userId: Int = 0,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ): Boolean {
+        if (userId < 0 || !isValidPackageName(packageName)) return false
+        val script = buildEnsureMediaPermissionsScript(
+            packageName = packageName,
+            userId = userId,
+            sdkInt = sdkInt
+        )
+        if (script.isEmpty()) return false
+        val result = execSu(script, timeoutMs = 15_000L)
+        return result.isSuccess
     }
 
     /**
@@ -1383,6 +1412,46 @@ open class RootShellHelper {
                 append("(CTX=\$(ls -dZ \$(dirname $qDest) 2>/dev/null | awk '{print \$1}') && [ -n \"\$CTX\" ] && chcon -R \"\$CTX\" $qDest 2>/dev/null || restorecon -RF $qDest 2>/dev/null || true); ")
                 append("else exit 1; fi")
             }
+        }
+
+        /**
+         * 构造 Root 静默授予媒体读取权限（`pm grant` + `appops set`）的安全 Shell 脚本。
+         *
+         * 兼顾 Android 13+ 细粒度相册权限（`READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO`）与 Android 12 及以下
+         * `READ_EXTERNAL_STORAGE`；`appops` 优先带 `--user <uid>` 并在旧版 ROM 不支持时自动回退无 `--user` 语法。
+         *
+         * @param packageName 经过校验的合法应用包名。
+         * @param userId 目标 Android 用户 ID（非负）。
+         * @param sdkInt 系统 API 级别。
+         * @return 安全拼接的 POSIX Shell 脚本；参数非法时返回空串。
+         */
+        fun buildEnsureMediaPermissionsScript(
+            packageName: String,
+            userId: Int,
+            sdkInt: Int
+        ): String {
+            if (userId < 0 || !isValidPackageName(packageName)) return ""
+            val qPkg = quoteShellArg(packageName)
+            val commands = ArrayList<String>(6)
+            if (sdkInt >= 33) {
+                val perms = listOf(
+                    "android.permission.READ_MEDIA_IMAGES",
+                    "android.permission.READ_MEDIA_VIDEO"
+                )
+                for (perm in perms) {
+                    val qPerm = quoteShellArg(perm)
+                    commands.add("pm grant --user $userId $qPkg $qPerm 2>/dev/null || pm grant $qPkg $qPerm 2>/dev/null || true")
+                }
+                val ops = listOf("READ_MEDIA_IMAGES", "READ_MEDIA_VIDEO", "READ_EXTERNAL_STORAGE")
+                for (op in ops) {
+                    commands.add("appops set --user $userId $qPkg $op allow 2>/dev/null || appops set $qPkg $op allow 2>/dev/null || true")
+                }
+            } else {
+                val qReadExt = quoteShellArg("android.permission.READ_EXTERNAL_STORAGE")
+                commands.add("pm grant --user $userId $qPkg $qReadExt 2>/dev/null || pm grant $qPkg $qReadExt 2>/dev/null || true")
+                commands.add("appops set --user $userId $qPkg READ_EXTERNAL_STORAGE allow 2>/dev/null || appops set $qPkg READ_EXTERNAL_STORAGE allow 2>/dev/null || true")
+            }
+            return commands.joinToString(" ; ")
         }
 
         /**

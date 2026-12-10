@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -18,7 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
-    atomic_replace_file, plan_backup_entries, sanitize_relative_path, COPY_BUF_SIZE,
+    atomic_replace_file, plan_backup_entries_with_options, sanitize_relative_path,
+    BackupFilterOptions, COPY_BUF_SIZE,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::incremental::compute_avg_speed;
@@ -312,6 +313,33 @@ pub fn cdc_create_snapshot(
     cancel_flag_path: &str,
     callback: &mut dyn ProgressCallback,
 ) -> CoreResult<CdcCreateResult> {
+    cdc_create_snapshot_with_options(
+        vault_dir,
+        manifest_json,
+        source_paths,
+        archive_entries,
+        compression_level,
+        cancel_flag_path,
+        &BackupFilterOptions::default(),
+        callback,
+    )
+}
+
+/// 创建基于 FastCDC 块级去重的备份快照（支持扩展名白名单、排除目录与归档前缀过滤）。
+///
+/// 容忍扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`）的临时文件，
+/// 对其他 I/O 错误携带脱敏后的归档相对路径向上返回。
+#[allow(clippy::too_many_arguments)]
+pub fn cdc_create_snapshot_with_options(
+    vault_dir: &str,
+    manifest_json: &str,
+    source_paths: &[String],
+    archive_entries: &[String],
+    compression_level: i32,
+    cancel_flag_path: &str,
+    filter: &BackupFilterOptions,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CdcCreateResult> {
     if vault_dir.trim().is_empty() {
         return Err(CoreError::InvalidArgument("vault_dir must not be empty".into()));
     }
@@ -330,7 +358,8 @@ pub fn cdc_create_snapshot(
     fs::create_dir_all(vault_root.join("chunks"))?;
     fs::create_dir_all(vault_root.join("snapshots"))?;
 
-    let planned = plan_backup_entries(source_paths, archive_entries, &cancel_checker)?;
+    let planned =
+        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
     let total_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
     let zstd_level = compression_level.clamp(1, 19);
 
@@ -357,28 +386,48 @@ pub fn cdc_create_snapshot(
             continue;
         }
 
-        let mtime_secs = fs::metadata(&entry.source_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let mtime_secs = entry.mtime_secs;
+        let file = match File::open(&entry.source_path) {
+            Ok(f) => f,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                tracker.advance(entry.size)?;
+                continue;
+            }
+            Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
+        };
 
-        let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, File::open(&entry.source_path)?);
+        let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, file);
         let mut chunk_hashes: Vec<String> = Vec::new();
         let mut valid_len: usize = 0;
         let mut eof = false;
+        let mut actual_size: u64 = 0;
+        let mut ephemeral_vanished = false;
 
         loop {
             tracker.check_cancelled()?;
             // 将窗口填满至 CDC_MAX_SIZE 或遇到 EOF
             while valid_len < CDC_MAX_SIZE && !eof {
-                let n = reader.read(&mut window[valid_len..CDC_MAX_SIZE])?;
-                if n == 0 {
-                    eof = true;
-                } else {
-                    valid_len += n;
+                match reader.read(&mut window[valid_len..CDC_MAX_SIZE]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        valid_len += n;
+                        actual_size = actual_size.saturating_add(n as u64);
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        ephemeral_vanished = true;
+                        break;
+                    }
+                    Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
                 }
+            }
+            if ephemeral_vanished {
+                break;
             }
             if valid_len == 0 {
                 break;
@@ -418,9 +467,13 @@ pub fn cdc_create_snapshot(
             }
         }
 
+        if ephemeral_vanished {
+            continue;
+        }
+
         file_records.push(CdcFileRecord {
             path: entry.archive_path,
-            size: entry.size,
+            size: actual_size,
             mtime_secs,
             is_dir: false,
             chunk_hashes,

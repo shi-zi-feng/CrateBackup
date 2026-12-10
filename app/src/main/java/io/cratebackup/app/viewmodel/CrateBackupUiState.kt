@@ -56,6 +56,9 @@ data class VerificationUiState(
  * @property sortDirection 当前应用列表的排序方向（默认降序）。
  * @property availableUsers 当前设备检测到的 Android 用户空间列表（`userId` 到中文空间标签的映射）。
  * @property activeBackup 正在执行的批量打包流水线状态与 2.5D 动画驱动数据。
+ * @property activeBackupMainKey 双轨并发打包期间主线大应用轨道当前活跃项唯一键（与快车道严格分离，避免状态抖动）。
+ * @property activeBackupFastTrackKeys 双轨并发打包期间快车道 3 路线程池中当前活跃的小应用唯一键集合。
+ * @property extendedEstimatedSizes 本次打包前异步估算得到的扩展数据体积映射（字节，用于总计体积展示兜底）。
  * @property archives 纸箱仓库中的所有归档记录（按创建时间倒序）。
  * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序）。
  * @property activeRestoreSessionId 当前已点开准备批量还原的批次会话 ID。
@@ -89,6 +92,9 @@ data class CrateBackupUiState(
     val sortDirection: SortDirection = SortDirection.DESC,
     val availableUsers: List<Pair<Int, String>> = listOf(0 to "主空间"),
     val activeBackup: ActiveBackupState = ActiveBackupState(),
+    val activeBackupMainKey: String? = null,
+    val activeBackupFastTrackKeys: Set<String> = emptySet(),
+    val extendedEstimatedSizes: Map<ExtendedDataType, Long> = emptyMap(),
     val verification: VerificationUiState = VerificationUiState(),
     val archives: List<ArchiveRecord> = emptyList(),
     val backupSessions: List<BackupSession> = emptyList(),

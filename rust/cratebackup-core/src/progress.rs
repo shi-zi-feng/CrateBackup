@@ -34,6 +34,28 @@ pub trait ProgressCallback {
         total_bytes: u64,
         speed_bytes_per_sec: u64,
     );
+
+    /// 上报携带阶段标签（如 `"comparing"`、`"packing"`）的进度更新。
+    ///
+    /// 默认实现直接回落至 `on_progress`，确保所有既有 JNI 与测试回调实现零破坏兼容；
+    /// CLI 等支持阶段字段的实现可重写此方法将 `stage` 序列化输出。
+    fn on_stage_progress(
+        &mut self,
+        _stage: &str,
+        chunk_index: i32,
+        total_chunks: i32,
+        bytes_processed: u64,
+        total_bytes: u64,
+        speed_bytes_per_sec: u64,
+    ) {
+        self.on_progress(
+            chunk_index,
+            total_chunks,
+            bytes_processed,
+            total_bytes,
+            speed_bytes_per_sec,
+        );
+    }
 }
 
 /// 空进度回调实现，用于无需进度通知的测试或无回调场景。
@@ -99,6 +121,12 @@ pub struct ProgressTracker<'a> {
     total_bytes: u64,
     /// 当前累计已处理字节数。
     bytes_processed: u64,
+    /// 本阶段允许映射的最小分片编号（默认 `0`）。
+    min_chunk: i32,
+    /// 本阶段允许映射的最大分片编号（不含最终完成态 `64`，默认 `63`）。
+    max_chunk: i32,
+    /// 可选阶段标签（如 `"comparing"` / `"packing"`），为空时直接调用 `on_progress`。
+    stage: Option<&'static str>,
     /// 上一次推送的分片编号（初始为 `-1` 以保证首次事件可发送）。
     last_chunk: i32,
     /// 任务开始时间戳，用于计算平均速度与总耗时。
@@ -112,7 +140,7 @@ pub struct ProgressTracker<'a> {
 }
 
 impl<'a> ProgressTracker<'a> {
-    /// 创建进度追踪器。
+    /// 创建覆盖全量 `0..=63`（完成态 `64`）分片范围的进度追踪器。
     ///
     /// # 参数
     /// - `total_bytes`: 预估需处理的总字节数。
@@ -123,10 +151,42 @@ impl<'a> ProgressTracker<'a> {
         cancel_checker: CancelChecker,
         callback: &'a mut dyn ProgressCallback,
     ) -> Self {
+        Self::new_ranged(
+            total_bytes,
+            0,
+            TOTAL_PROGRESS_CHUNKS - 1,
+            None,
+            cancel_checker,
+            callback,
+        )
+    }
+
+    /// 创建指定分片区间与可选阶段名称的进度追踪器（用于比对与打包两阶段单调衔接）。
+    ///
+    /// # 参数
+    /// - `total_bytes`: 本阶段预估总字节数。
+    /// - `min_chunk`: 本阶段起始分片编号（会被钳制在 `0..=63`）。
+    /// - `max_chunk`: 本阶段最高分片编号（会被钳制在 `min_chunk..=63`）。
+    /// - `stage`: 可选阶段标识（如 `Some("comparing")`、`Some("packing")`）。
+    /// - `cancel_checker`: 协作式取消检查器。
+    /// - `callback`: 进度回调接收者。
+    pub fn new_ranged(
+        total_bytes: u64,
+        min_chunk: i32,
+        max_chunk: i32,
+        stage: Option<&'static str>,
+        cancel_checker: CancelChecker,
+        callback: &'a mut dyn ProgressCallback,
+    ) -> Self {
+        let clamped_min = min_chunk.clamp(0, TOTAL_PROGRESS_CHUNKS - 1);
+        let clamped_max = max_chunk.clamp(clamped_min, TOTAL_PROGRESS_CHUNKS - 1);
         let now = Instant::now();
         Self {
             total_bytes,
             bytes_processed: 0,
+            min_chunk: clamped_min,
+            max_chunk: clamped_max,
+            stage,
             last_chunk: -1,
             started_at: now,
             last_emit_at: now,
@@ -147,26 +207,41 @@ impl<'a> ProgressTracker<'a> {
         self.cancel_checker.check()?;
         self.bytes_processed = self.bytes_processed.saturating_add(delta_bytes);
         let effective_total = self.total_bytes.max(self.bytes_processed);
-        let chunk = compute_chunk_index(self.bytes_processed, effective_total);
+        let chunk = compute_ranged_chunk_index(
+            self.bytes_processed,
+            effective_total,
+            self.min_chunk,
+            self.max_chunk,
+        );
         let now = Instant::now();
         let elapsed_since_emit = now.saturating_duration_since(self.last_emit_at);
         if chunk > self.last_chunk
             || elapsed_since_emit >= Duration::from_millis(PROGRESS_EMIT_INTERVAL_MS)
         {
             let speed = self.compute_speed_bps(now);
-            // 完成前分片封顶在 63，确保 64 仅在最终 finish() 时发出
-            let clamped_chunk = chunk.min(TOTAL_PROGRESS_CHUNKS - 1);
+            let clamped_chunk = chunk.clamp(self.min_chunk, self.max_chunk);
             self.last_chunk = clamped_chunk;
             self.last_emit_at = now;
-            self.callback.on_progress(
-                clamped_chunk,
-                TOTAL_PROGRESS_CHUNKS,
-                self.bytes_processed,
-                effective_total,
-                speed,
-            );
+            self.emit_event(clamped_chunk, self.bytes_processed, effective_total, speed);
         }
         Ok(())
+    }
+
+    /// 强制推送一次当前阶段进度事件（忽略 50ms 节流，用于阶段切换或阶段收尾）。
+    pub fn emit_now(&mut self) {
+        let now = Instant::now();
+        let effective_total = self.total_bytes.max(self.bytes_processed);
+        let chunk = compute_ranged_chunk_index(
+            self.bytes_processed,
+            effective_total,
+            self.min_chunk,
+            self.max_chunk,
+        )
+        .clamp(self.min_chunk, self.max_chunk);
+        let speed = self.compute_speed_bps(now);
+        self.last_chunk = chunk;
+        self.last_emit_at = now;
+        self.emit_event(chunk, self.bytes_processed, effective_total, speed);
     }
 
     /// 发出最终完成进度事件（`chunkIndex = 64`）。
@@ -178,13 +253,18 @@ impl<'a> ProgressTracker<'a> {
         let speed = self.compute_speed_bps(now);
         self.last_chunk = TOTAL_PROGRESS_CHUNKS;
         self.last_emit_at = now;
-        self.callback.on_progress(
-            TOTAL_PROGRESS_CHUNKS,
-            TOTAL_PROGRESS_CHUNKS,
-            final_total,
-            final_total,
-            speed,
-        );
+        self.emit_event(TOTAL_PROGRESS_CHUNKS, final_total, final_total, speed);
+    }
+
+    /// 将单次进度事件分发至回调（带阶段标签时走 `on_stage_progress`）。
+    fn emit_event(&mut self, chunk: i32, processed: u64, total: u64, speed: u64) {
+        if let Some(stage) = self.stage {
+            self.callback
+                .on_stage_progress(stage, chunk, TOTAL_PROGRESS_CHUNKS, processed, total, speed);
+        } else {
+            self.callback
+                .on_progress(chunk, TOTAL_PROGRESS_CHUNKS, processed, total, speed);
+        }
     }
 
     /// 返回自追踪器创建以来经过的毫秒数。
@@ -203,12 +283,13 @@ impl<'a> ProgressTracker<'a> {
     }
 }
 
-/// 将已处理字节数映射为 `0..=64` 范围内的分片索引。
-fn compute_chunk_index(processed: u64, total: u64) -> i32 {
+/// 将已处理字节数线性映射为 `[min_chunk, max_chunk]` 范围内的分片索引。
+fn compute_ranged_chunk_index(processed: u64, total: u64, min_chunk: i32, max_chunk: i32) -> i32 {
     if total == 0 {
-        return TOTAL_PROGRESS_CHUNKS;
+        return max_chunk;
     }
     let ratio = (processed.min(total) as f64) / (total as f64);
-    let idx = (ratio * TOTAL_PROGRESS_CHUNKS as f64).floor() as i32;
-    idx.clamp(0, TOTAL_PROGRESS_CHUNKS)
+    let span = (max_chunk - min_chunk).max(0) as f64;
+    let idx = min_chunk + (ratio * span).floor() as i32;
+    idx.clamp(min_chunk, max_chunk)
 }

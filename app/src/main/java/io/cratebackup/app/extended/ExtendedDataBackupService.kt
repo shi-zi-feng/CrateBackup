@@ -6,16 +6,21 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Environment
 import android.os.Process
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
 import android.util.Log
 import androidx.core.content.ContextCompat
+import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.ExtendedBackupResult
 import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.GalleryManifest
+import io.cratebackup.app.domain.GalleryManifestFolderEntry
+import io.cratebackup.app.domain.MediaFolderBucket
 import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -28,6 +33,33 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+
+/**
+ * Root 零暂存直读相册媒体打包计划，封装了传给 `libcratebackup_cli.so` 的源路径、归档条目、
+ * 扩展名白名单、排除目录与预生成的 `gallery_manifest.json` 统计信息。
+ *
+ * @property success 是否成功生成可直读打包的计划。
+ * @property recoverableFallback 若为 `true`，表示直读计划不可用但允许安全降级到非 Root 导出链路；
+ *   若为 `false`（例如用户未勾选任何文件夹或无媒体文件），应直接向用户返回 [errorMessage]。
+ * @property errorMessage 失败时的中文错误说明。
+ * @property sourcePaths 宿主机源目录与显式清单文件路径列表（与 [archiveEntries] 一一对应）。
+ * @property archiveEntries 归档内部相对路径列表（严格兼容 `ExtendedArchiveContent.restorePhotos/restoreVideos`）。
+ * @property includeExtensions 目录递归过滤扩展名白名单（小写、不含前导点号）。
+ * @property excludeDirs 目录递归排除路径列表（覆盖用户取消勾选的文件夹及缩略图缓存目录）。
+ * @property estimatedTotalBytes 本次直读预计处理的总字节数。
+ * @property totalFiles 本次直读预计处理的文件总数。
+ */
+data class RootDirectMediaPlan(
+    val success: Boolean,
+    val recoverableFallback: Boolean = false,
+    val errorMessage: String? = null,
+    val sourcePaths: List<String> = emptyList(),
+    val archiveEntries: List<String> = emptyList(),
+    val includeExtensions: List<String> = emptyList(),
+    val excludeDirs: List<String> = emptyList(),
+    val estimatedTotalBytes: Long = 0L,
+    val totalFiles: Int = 0
+)
 
 /**
  * 扩展个人与系统数据备份/恢复服务。
@@ -57,9 +89,35 @@ class ExtendedDataBackupService(
 ) {
 
     /**
+     * 在 Root 模式下静默为本应用授予完整相册媒体读取权限（`pm grant` + `appops set`），
+     * 彻底绕过 Android 13–15+ 运行时权限弹窗与系统「媒体选择工具」，并立即解锁 MediaStore 扫描与模糊缩略图采样。
+     *
+     * 若当前已具备照片与视频的完整读取权限，直接返回 `true` 而不启动 `su` 子进程。
+     *
+     * @param rootAvailable 当前设备是否具备可用 Root 权限（或用户已启用 Root 模式）。
+     * @return 已具备完整媒体读取权限或 Root 静默授权成功时返回 `true`，否则返回 `false`。
+     */
+    suspend fun ensureMediaPermissionsIfRoot(rootAvailable: Boolean): Boolean = withContext(Dispatchers.IO) {
+        if (!rootAvailable) return@withContext false
+        val alreadyHasFull = ExtendedArchiveContent.hasFullMediaReadPermission(context, MediaKind.PHOTOS) &&
+            ExtendedArchiveContent.hasFullMediaReadPermission(context, MediaKind.VIDEOS)
+        if (alreadyHasFull) return@withContext true
+
+        val currentUserId = runCatching { Process.myUid() / 100_000 }.getOrDefault(0).coerceAtLeast(0)
+        val grantedBySu = rootShellHelper.ensureMediaPermissionsViaRoot(
+            packageName = context.packageName,
+            userId = currentUserId
+        )
+        grantedBySu ||
+            ExtendedArchiveContent.canReadMediaKind(context, MediaKind.PHOTOS) ||
+            ExtendedArchiveContent.canReadMediaKind(context, MediaKind.VIDEOS)
+    }
+
+    /**
      * 异步并行估算全部（或指定集合）扩展数据类型的条目数量与预计备份体积。
      *
-     * 单项估算失败或缺少权限时不会中断其他项，而是在对应 [ExtendedDataEstimate] 中标记状态与提示文案。
+     * 当 [rootAvailable] 为 `true` 且待估算项包含相册媒体时，先串行静默执行一次 Root 媒体自授权，
+     * 避免并发启动多次重复的 `su` 进程；单项估算失败或缺少权限时不会中断其他项。
      *
      * @param rootAvailable 当前设备是否已检测到可用 Root 权限。
      * @param types 需要统计的扩展数据类型列表，默认为 [ExtendedDataType.selectableEntries]。
@@ -69,6 +127,9 @@ class ExtendedDataBackupService(
         rootAvailable: Boolean = false,
         types: List<ExtendedDataType> = ExtendedDataType.selectableEntries
     ): Map<ExtendedDataType, ExtendedDataEstimate> = withContext(Dispatchers.IO) {
+        if (rootAvailable && types.any { it.isMediaType }) {
+            ensureMediaPermissionsIfRoot(rootAvailable = true)
+        }
         coroutineScope {
             types.map { type ->
                 async {
@@ -100,9 +161,9 @@ class ExtendedDataBackupService(
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> estimateSelectedSafFolder(type, startedMs)
 
-                ExtendedDataType.PHOTOS -> estimateMediaKind(type, MediaKind.PHOTOS)
-                ExtendedDataType.VIDEOS -> estimateMediaKind(type, MediaKind.VIDEOS)
-                ExtendedDataType.PHOTOS_VIDEOS -> estimateLegacyPhotosVideos(startedMs)
+                ExtendedDataType.PHOTOS -> estimateMediaKind(type, MediaKind.PHOTOS, rootAvailable)
+                ExtendedDataType.VIDEOS -> estimateMediaKind(type, MediaKind.VIDEOS, rootAvailable)
+                ExtendedDataType.PHOTOS_VIDEOS -> estimateLegacyPhotosVideos(rootAvailable, startedMs)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -116,6 +177,118 @@ class ExtendedDataBackupService(
                 errorMessage = t.message ?: t.javaClass.simpleName
             )
         }
+    }
+
+    /**
+     * 为 Root 零暂存直读模式准备相册照片或视频的原生打包计划，并生成兼容恢复链路的 `gallery_manifest.json`（显式 UTF-8）。
+     *
+     * 整个过程仅执行毫秒级目录扫描与清单生成，**不拷贝任何照片或视频文件**；
+     * 实际流式压缩与扩展名/排除目录过滤交由 `libcratebackup_cli.so` 以 `uid=0` 直读完成。
+     *
+     * @param kind 目标媒体分类（[MediaKind.PHOTOS] 或 [MediaKind.VIDEOS]）。
+     * @param stagingRoot 本次任务用于存放轻量 `gallery_manifest.json` 的临时目录。
+     * @param selectedFolders 可选的显式文件夹白名单；为 `null` 时自动遵循 [ExtendedDataSourceStore] 的排除集。
+     * @return 封装源路径、归档条目、过滤条件与预计体积的 [RootDirectMediaPlan]。
+     */
+    suspend fun prepareRootDirectMediaPlan(
+        kind: MediaKind,
+        stagingRoot: File,
+        selectedFolders: Set<String>? = null
+    ): RootDirectMediaPlan = withContext(Dispatchers.IO) {
+        ensureMediaPermissionsIfRoot(rootAvailable = true)
+
+        if (selectedFolders != null && selectedFolders.isEmpty()) {
+            return@withContext RootDirectMediaPlan(
+                success = false,
+                recoverableFallback = false,
+                errorMessage = "未勾选任何${kind.label}文件夹"
+            )
+        }
+
+        val scanResult = runCatching {
+            mediaFolderScanner.scanFolders(kind = kind)
+        }.getOrElse { err ->
+            Log.w(TAG, "Root 直读媒体扫描失败 kind=${kind.name}: ${err.javaClass.simpleName}")
+            return@withContext RootDirectMediaPlan(
+                success = false,
+                recoverableFallback = true,
+                errorMessage = err.message ?: "扫描${kind.label}目录失败"
+            )
+        }
+
+        val excludedFolders = if (selectedFolders == null) {
+            ExtendedDataSourceStore.excludedMediaFolders(context, kind)
+        } else {
+            emptySet()
+        }
+
+        val storageRoot = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        val storageRootPath = storageRoot?.absolutePath?.trimEnd('/') ?: "/storage/emulated/0"
+
+        val built = buildRootDirectMediaEntries(
+            kind = kind,
+            scannedBuckets = scanResult.folders,
+            storageRootPath = storageRootPath,
+            selectedFolders = selectedFolders,
+            excludedFolders = excludedFolders
+        )
+        if (built.selectedBuckets.isEmpty() || built.sourcePaths.isEmpty()) {
+            return@withContext RootDirectMediaPlan(
+                success = false,
+                recoverableFallback = false,
+                errorMessage = "已勾选的${kind.label}文件夹中没有可备份文件"
+            )
+        }
+
+        val totalFiles = built.selectedBuckets.sumOf { it.fileCount }
+        val totalBytes = built.selectedBuckets.sumOf { it.totalSizeBytes }
+        val manifestFolders = built.selectedBuckets.map { bucket ->
+            GalleryManifestFolderEntry(
+                relativePath = ExtendedFileOperations.normalizeRelativeFolderPath(bucket.relativePath),
+                displayName = bucket.displayName,
+                kind = kind,
+                fileCount = bucket.fileCount,
+                totalSizeBytes = bucket.totalSizeBytes
+            )
+        }
+        val selectedFolderPaths = manifestFolders.map { it.relativePath }.sorted()
+        val manifest = when (kind) {
+            MediaKind.PHOTOS -> GalleryManifest(
+                imageCount = totalFiles,
+                imageTotalBytes = totalBytes,
+                authorizedImages = true,
+                selectedPhotoFolders = selectedFolderPaths,
+                folders = manifestFolders,
+                exportedAtEpochMs = System.currentTimeMillis()
+            )
+
+            MediaKind.VIDEOS -> GalleryManifest(
+                videoCount = totalFiles,
+                videoTotalBytes = totalBytes,
+                authorizedVideos = true,
+                selectedVideoFolders = selectedFolderPaths,
+                folders = manifestFolders,
+                exportedAtEpochMs = System.currentTimeMillis()
+            )
+        }
+
+        stagingRoot.mkdirs()
+        val manifestFile = File(stagingRoot, "gallery_manifest.json")
+        writeFileAtomicallyUtf8(manifestFile, manifest.toJsonString())
+
+        val finalSources = built.sourcePaths + manifestFile.absolutePath
+        val finalEntries = built.archiveEntries + "extended/gallery/gallery_manifest.json"
+
+        RootDirectMediaPlan(
+            success = true,
+            recoverableFallback = false,
+            sourcePaths = finalSources,
+            archiveEntries = finalEntries,
+            includeExtensions = ExtendedFileOperations.extensionsFor(kind),
+            excludeDirs = built.excludeDirs,
+            estimatedTotalBytes = totalBytes.coerceAtLeast(1L),
+            totalFiles = totalFiles
+        )
     }
 
     /**
@@ -142,6 +315,7 @@ class ExtendedDataBackupService(
      * @param backupDirPath 本地备份根目录绝对路径。
      * @param selectedMediaFolders 可选的相册文件夹白名单（仅对 [ExtendedDataType.PHOTOS] / [ExtendedDataType.VIDEOS] 生效；
      * 为 `null` 时自动遵循 [io.cratebackup.app.data.ExtendedDataSourceStore] 持久化勾选范围）。
+     * @param onProgress 可选的流式导出进度回调（用于非 Root 相册导出阶段实时上报字节数与速率）。
      * @param shouldCancel 取消状态检测回调。
      * @return 结构化备份结果 [ExtendedBackupResult]。
      */
@@ -149,6 +323,7 @@ class ExtendedDataBackupService(
         type: ExtendedDataType,
         backupDirPath: String,
         selectedMediaFolders: Set<String>? = null,
+        onProgress: ExtendedExportProgressCallback? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
@@ -168,16 +343,22 @@ class ExtendedDataBackupService(
                     context = context,
                     extendedDir = extendedDir,
                     selectedFolders = selectedMediaFolders,
-                    shouldCancel = isCancelled
+                    shouldCancel = isCancelled,
+                    onProgress = onProgress
                 ).toBackupResult(type, extendedDir)
                 ExtendedDataType.VIDEOS -> ExtendedArchiveContent.backupVideos(
                     context = context,
                     extendedDir = extendedDir,
                     selectedFolders = selectedMediaFolders,
-                    shouldCancel = isCancelled
+                    shouldCancel = isCancelled,
+                    onProgress = onProgress
                 ).toBackupResult(type, extendedDir)
-                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.backupGallery(context, extendedDir, isCancelled)
-                    .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.backupGallery(
+                    context = context,
+                    extendedDir = extendedDir,
+                    shouldCancel = isCancelled,
+                    onProgress = onProgress
+                ).toBackupResult(type, extendedDir)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1349,11 +1530,22 @@ class ExtendedDataBackupService(
     /**
      * 通过双引擎 [MediaFolderScanner] 扫描并估算相册照片或视频的文件夹分桶、条目数与总大小。
      *
+     * 当 [rootAvailable] 为 `true` 且当前尚未具备完整读取权限时，自动通过 Root 静默补齐权限，
+     * 避免触发系统「媒体选择工具」弹窗。
+     *
      * @param type 对应的扩展数据类型（[ExtendedDataType.PHOTOS] 或 [ExtendedDataType.VIDEOS]）。
      * @param kind 目标媒体分类。
+     * @param rootAvailable 当前设备是否具备可用 Root 权限。
      * @return 包含全部文件夹分桶、扫描引擎与耗时的 [ExtendedDataEstimate]。
      */
-    private suspend fun estimateMediaKind(type: ExtendedDataType, kind: MediaKind): ExtendedDataEstimate {
+    private suspend fun estimateMediaKind(
+        type: ExtendedDataType,
+        kind: MediaKind,
+        rootAvailable: Boolean = false
+    ): ExtendedDataEstimate {
+        if (rootAvailable && !ExtendedArchiveContent.hasFullMediaReadPermission(context, kind)) {
+            ensureMediaPermissionsIfRoot(rootAvailable = true)
+        }
         if (!hasPermissionFor(type, forWrite = false)) {
             return ExtendedDataEstimate(
                 type = type,
@@ -1380,12 +1572,16 @@ class ExtendedDataBackupService(
     /**
      * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的估算入口。
      *
+     * @param rootAvailable 当前设备是否具备可用 Root 权限。
      * @param startedMs 统计起始时间戳（毫秒）。
      * @return 合并后的相册预计统计结果。
      */
-    private suspend fun estimateLegacyPhotosVideos(startedMs: Long): ExtendedDataEstimate {
-        val photos = estimateMediaKind(ExtendedDataType.PHOTOS, MediaKind.PHOTOS)
-        val videos = estimateMediaKind(ExtendedDataType.VIDEOS, MediaKind.VIDEOS)
+    private suspend fun estimateLegacyPhotosVideos(
+        rootAvailable: Boolean,
+        startedMs: Long
+    ): ExtendedDataEstimate {
+        val photos = estimateMediaKind(ExtendedDataType.PHOTOS, MediaKind.PHOTOS, rootAvailable)
+        val videos = estimateMediaKind(ExtendedDataType.VIDEOS, MediaKind.VIDEOS, rootAvailable)
         return ExtendedDataEstimate(
             type = ExtendedDataType.PHOTOS_VIDEOS,
             itemCount = photos.itemCount + videos.itemCount,
@@ -1398,6 +1594,21 @@ class ExtendedDataBackupService(
             scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
         )
     }
+
+    /**
+     * Root 直读媒体目录映射中间结构（供生产路径与 JVM 单元测试共享）。
+     *
+     * @property selectedBuckets 经过文件夹过滤后的已选分桶列表。
+     * @property sourcePaths 去重祖孙重叠后的宿主机源目录路径列表。
+     * @property archiveEntries 与 [sourcePaths] 一一对应的归档内相对路径列表。
+     * @property excludeDirs 传给原生 CLI 的目录排除路径列表。
+     */
+    internal data class BuiltRootDirectMediaEntries(
+        val selectedBuckets: List<MediaFolderBucket>,
+        val sourcePaths: List<String>,
+        val archiveEntries: List<String>,
+        val excludeDirs: List<String>
+    )
 
     companion object {
         private const val TAG = "CrateBackup.Extended"
@@ -1412,5 +1623,101 @@ class ExtendedDataBackupService(
         private const val ESTIMATED_BYTES_PER_SMS = 280L
         private const val ESTIMATED_BYTES_PER_CALL_LOG = 200L
         private val NETWORK_TAG_REGEX = Regex("""<Network\b""")
+
+        /**
+         * 纯逻辑构建 Root 直读相册媒体的源目录、归档条目与排除目录集合，消除父子目录重复打包并严格尊重用户取消勾选的文件夹。
+         *
+         * @param kind 目标媒体分类（照片或视频）。
+         * @param scannedBuckets 扫描得到的全部分桶列表。
+         * @param storageRootPath 外部存储根目录绝对路径（如 `"/storage/emulated/0"`）。
+         * @param selectedFolders 可选的显式白名单文件夹相对路径集合。
+         * @param excludedFolders 用户取消勾选的文件夹相对路径集合。
+         * @return 构造好的 [BuiltRootDirectMediaEntries]。
+         */
+        internal fun buildRootDirectMediaEntries(
+            kind: MediaKind,
+            scannedBuckets: List<MediaFolderBucket>,
+            storageRootPath: String,
+            selectedFolders: Set<String>?,
+            excludedFolders: Set<String>
+        ): BuiltRootDirectMediaEntries {
+            val cleanStorageRoot = storageRootPath.trimEnd('/')
+            val selectedBuckets = scannedBuckets.filter { bucket ->
+                bucket.fileCount > 0 && ExtendedFileOperations.matchesSelectedFolders(
+                    rawRelativePath = bucket.relativePath,
+                    selectedFolders = selectedFolders,
+                    excludedFolders = excludedFolders
+                )
+            }
+            if (selectedBuckets.isEmpty()) {
+                return BuiltRootDirectMediaEntries(
+                    selectedBuckets = emptyList(),
+                    sourcePaths = emptyList(),
+                    archiveEntries = emptyList(),
+                    excludeDirs = emptyList()
+                )
+            }
+
+            val archiveBase = "extended/gallery/${kind.archiveSubDir}"
+            val normalizedSelectedPairs = selectedBuckets
+                .map { bucket ->
+                    ExtendedFileOperations.normalizeRelativeFolderPath(bucket.relativePath) to bucket
+                }
+                .distinctBy { it.first }
+                .sortedBy { (rel, _) -> if (rel.isEmpty()) 0 else rel.count { it == '/' } + 1 }
+
+            val minimalRoots = ArrayList<Pair<String, MediaFolderBucket>>()
+            for ((rel, bucket) in normalizedSelectedPairs) {
+                val coveredByAncestor = minimalRoots.any { (ancestorRel, _) ->
+                    ancestorRel.isEmpty() || rel.startsWith("$ancestorRel/")
+                }
+                if (!coveredByAncestor) {
+                    minimalRoots.add(rel to bucket)
+                }
+            }
+
+            val sourcePaths = ArrayList<String>(minimalRoots.size)
+            val archiveEntries = ArrayList<String>(minimalRoots.size)
+            var includesStorageRoot = false
+            for ((rel, bucket) in minimalRoots) {
+                val hostDir = bucket.absoluteDirPath.trim().takeIf { it.isNotEmpty() }
+                    ?: if (rel.isEmpty()) cleanStorageRoot else "$cleanStorageRoot/$rel"
+                val entry = if (rel.isEmpty()) archiveBase else "$archiveBase/$rel"
+                if (rel.isEmpty()) includesStorageRoot = true
+                sourcePaths.add(hostDir)
+                archiveEntries.add(entry)
+            }
+
+            val excludeSet = LinkedHashSet<String>()
+            excludeSet.add(".thumbnails")
+            excludeSet.add("thumbnails")
+            if (includesStorageRoot) {
+                excludeSet.add("Android")
+                excludeSet.add("$archiveBase/Android")
+            }
+            val normalizedExcluded = excludedFolders
+                .map { ExtendedFileOperations.normalizeRelativeFolderPath(it) }
+                .filter { it.isNotEmpty() }
+            for (ex in normalizedExcluded) {
+                excludeSet.add("$archiveBase/$ex")
+            }
+            // 若显式传入白名单，将未入选的已知分桶也加入排除列表，防止祖先目录递归顺带扫入未勾选子目录
+            if (selectedFolders != null) {
+                val selectedRelSet = normalizedSelectedPairs.mapTo(HashSet()) { it.first }
+                for (bucket in scannedBuckets) {
+                    val rel = ExtendedFileOperations.normalizeRelativeFolderPath(bucket.relativePath)
+                    if (rel.isNotEmpty() && rel !in selectedRelSet) {
+                        excludeSet.add("$archiveBase/$rel")
+                    }
+                }
+            }
+
+            return BuiltRootDirectMediaEntries(
+                selectedBuckets = selectedBuckets,
+                sourcePaths = sourcePaths,
+                archiveEntries = archiveEntries,
+                excludeDirs = excludeSet.toList()
+            )
+        }
     }
 }

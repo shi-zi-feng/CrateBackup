@@ -10,14 +10,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
-    append_file_with_progress, atomic_replace_file, build_payload_reader, map_decode_io_error,
-    plan_backup_entries, sanitize_relative_path, select_effective_zstd_level, HashingWriter,
+    append_file_with_progress, append_file_with_progress_and_hash, atomic_replace_file,
+    build_payload_reader, map_decode_io_error, plan_backup_entries_with_options,
+    sanitize_relative_path, select_effective_zstd_level, BackupFilterOptions, HashingWriter,
     PayloadReader, PayloadWriter, PlannedEntry, TrackingReader, COPY_BUF_SIZE, MANIFEST_ENTRY_PATH,
+    OUTPUT_BUF_SIZE,
 };
 use crate::crypto::{derive_key, ArchiveHeader, EncryptingWriter};
 use crate::error::{CoreError, CoreResult};
@@ -25,6 +28,15 @@ use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
 /// 增量归档内部增量元数据文件的固定路径。
 pub(crate) const INCREMENTAL_DELTA_ENTRY_PATH: &str = "incremental_delta.json";
+
+/// Rayon 并行慢路径单文件 BLAKE3 哈希读取缓冲大小（256 KiB），兼顾吞吐与多线程内存上限。
+const HASH_READ_BUF_SIZE: usize = 256 * 1024;
+
+/// 慢路径 Rayon 并行比对的单批次最大文件数（每批结束后向主线程推送实时比对进度）。
+const COMPARE_BATCH_MAX_FILES: usize = 128;
+
+/// 慢路径 Rayon 并行比对的单批次最大累计字节数（32 MiB），保证大文件场景每批及时刷新进度。
+const COMPARE_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 单个文件的指纹索引条目（用于增量比对）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,6 +222,43 @@ pub fn create_incremental_backup(
     cancel_flag_path: &str,
     callback: &mut dyn ProgressCallback,
 ) -> CoreResult<IncrementalBackupResult> {
+    create_incremental_backup_with_options(
+        manifest_json,
+        source_paths,
+        archive_entries,
+        base_index_path,
+        output_path,
+        index_output_path,
+        compression_level,
+        passphrase,
+        cancel_flag_path,
+        &BackupFilterOptions::default(),
+        callback,
+    )
+}
+
+/// 执行增量备份（支持扩展名白名单、排除目录与归档前缀过滤）。
+///
+/// - **首次增量（无基线索引）**：采用单遍流式「写 tar 同时算 BLAKE3」管线，彻底消除双倍读盘，
+///   并在 tar 末尾追加 `incremental_delta.json`（与 `restore_incremental_chain` 100% 兼容）。
+/// - **后续增量（有基线索引）**：使用扫描阶段缓存的 `mtime_secs` 执行零 `stat` 快路径比对，
+///   慢路径按批次通过 Rayon 并行计算 BLAKE3 并实时上报 `comparing` 阶段进度。
+/// - **瞬时文件容错**：对扫描后消失（`NotFound`）或无权限（`PermissionDenied`）的临时文件安全跳过，
+///   不写入 `current_paths`/`updated_entries`（若曾存在于基线，则自动记入 `deleted_paths`）。
+#[allow(clippy::too_many_arguments)]
+pub fn create_incremental_backup_with_options(
+    manifest_json: &str,
+    source_paths: &[String],
+    archive_entries: &[String],
+    base_index_path: Option<&str>,
+    output_path: &str,
+    index_output_path: &str,
+    compression_level: i32,
+    passphrase: Option<&str>,
+    cancel_flag_path: &str,
+    filter: &BackupFilterOptions,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<IncrementalBackupResult> {
     if output_path.trim().is_empty() {
         return Err(CoreError::InvalidArgument(
             "output_path must not be empty".to_string(),
@@ -223,6 +272,7 @@ pub fn create_incremental_backup(
         )));
     }
 
+    let started_at = Instant::now();
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
@@ -242,6 +292,99 @@ pub fn create_incremental_backup(
         _ => None,
     };
     let is_incremental = base_index.is_some();
+
+    // 2. 多级并行扫描源目录（同时缓存每个文件的 mtime_secs）
+    let all_planned =
+        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
+    let total_scanned_files = all_planned.iter().filter(|e| !e.is_dir).count() as u64;
+    let total_scanned_bytes: u64 = all_planned
+        .iter()
+        .map(|e| e.size)
+        .fold(manifest_json.len() as u64, |acc, s| acc.saturating_add(s));
+
+    let archive_id = Path::new(output_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("archive.cbak")
+        .to_string();
+    let manifest_bytes = manifest_json.as_bytes();
+
+    let out_path = Path::new(output_path);
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_path = PathBuf::from(format!("{}.tmp", output_path));
+    let _ = fs::remove_file(&tmp_path);
+
+    let active_passphrase = passphrase.filter(|p| !p.is_empty());
+    let encrypted = active_passphrase.is_some();
+
+    // 分支 A：首次增量备份（无基线索引）—— 单遍流式打包并同步计算单文件 BLAKE3，避免双倍读盘
+    if !is_incremental {
+        let zstd_level = select_effective_zstd_level(compression_level, &all_planned);
+        let mut tracker = ProgressTracker::new_ranged(
+            total_scanned_bytes,
+            0,
+            63,
+            Some("packing"),
+            cancel_checker,
+            callback,
+        );
+        tracker.emit_now();
+
+        let write_res = write_first_incremental_single_pass(
+            &tmp_path,
+            manifest_bytes,
+            &all_planned,
+            &archive_id,
+            zstd_level,
+            active_passphrase,
+            &mut tracker,
+        );
+
+        return match write_res {
+            Ok((blake3_hex, archive_size, files_count, updated_index)) => {
+                if let Err(err) = tracker.check_cancelled() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if let Err(err) = atomic_replace_file(&tmp_path, out_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if !index_output_path.trim().is_empty() {
+                    write_index_atomic(index_output_path, &updated_index)?;
+                }
+                tracker.finish();
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                let avg_speed = compute_avg_speed(total_scanned_bytes, elapsed_ms);
+                Ok(IncrementalBackupResult {
+                    ok: true,
+                    archive_path: Some(output_path.to_string()),
+                    archive_size: Some(archive_size),
+                    blake3: Some(blake3_hex),
+                    encrypted: Some(encrypted),
+                    files_count: Some(files_count),
+                    skipped_files: Some(0),
+                    total_scanned_files: Some(total_scanned_files),
+                    saved_bytes: Some(0),
+                    elapsed_ms: Some(elapsed_ms),
+                    avg_speed_bytes_per_sec: Some(avg_speed),
+                    is_incremental: Some(false),
+                    error: None,
+                    cancelled: None,
+                })
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                Err(err)
+            }
+        };
+    }
+
+    // 分支 B：后续增量备份（存在基线索引）—— 快路径零 stat + Rayon 分批并行 BLAKE3 + 实时比对进度
     let base_map: BTreeMap<String, FileIndexEntry> = base_index
         .as_ref()
         .map(|idx| {
@@ -252,63 +395,115 @@ pub fn create_incremental_backup(
         })
         .unwrap_or_default();
 
-    // 2. 扫描源目录并与基线索引执行快慢双路径增量比对
-    let all_planned = plan_backup_entries(source_paths, archive_entries, &cancel_checker)?;
-    let total_scanned_files = all_planned.iter().filter(|e| !e.is_dir).count() as u64;
-    let total_scanned_bytes: u64 = all_planned
-        .iter()
-        .map(|e| e.size)
-        .fold(manifest_json.len() as u64, |acc, s| acc.saturating_add(s));
-
     let mut changed_entries: Vec<PlannedEntry> = Vec::new();
     let mut updated_entries: Vec<FileIndexEntry> = Vec::new();
     let mut current_paths: HashSet<String> = HashSet::new();
     let mut skipped_files: u64 = 0;
     let mut saved_bytes: u64 = 0;
-    let mut hash_buf = vec![0u8; COPY_BUF_SIZE];
+    let mut slow_candidates: Vec<PlannedEntry> = Vec::new();
 
-    for entry in all_planned {
-        cancel_checker.check()?;
-        if entry.is_dir {
-            changed_entries.push(entry);
-            continue;
-        }
-        current_paths.insert(entry.archive_path.clone());
-        let mtime_secs = read_mtime_secs(&entry.source_path);
+    {
+        let mut compare_tracker = ProgressTracker::new_ranged(
+            total_scanned_bytes,
+            0,
+            31,
+            Some("comparing"),
+            cancel_checker.clone(),
+            callback,
+        );
+        compare_tracker.emit_now();
 
-        // 快路径：(size, mtime_secs) 一致直接跳过，免去磁盘哈希读取
-        if let Some(base_entry) = base_map.get(&entry.archive_path) {
-            if base_entry.size == entry.size && base_entry.mtime_secs == mtime_secs {
-                skipped_files = skipped_files.saturating_add(1);
-                saved_bytes = saved_bytes.saturating_add(entry.size);
-                updated_entries.push(base_entry.clone());
+        for entry in all_planned {
+            compare_tracker.check_cancelled()?;
+            if entry.is_dir {
+                changed_entries.push(entry);
                 continue;
             }
+            // 快路径：直接复用扫描阶段缓存的 (size, mtime_secs)，零额外 stat() 系统调用
+            if let Some(base_entry) = base_map.get(&entry.archive_path) {
+                if base_entry.size == entry.size && base_entry.mtime_secs == entry.mtime_secs {
+                    current_paths.insert(entry.archive_path.clone());
+                    skipped_files = skipped_files.saturating_add(1);
+                    saved_bytes = saved_bytes.saturating_add(entry.size);
+                    updated_entries.push(base_entry.clone());
+                    compare_tracker.advance(entry.size)?;
+                    continue;
+                }
+            }
+            slow_candidates.push(entry);
         }
 
-        // 慢路径：流式计算文件 BLAKE3 指纹，若内容未变仍可跳过打包
-        let file_blake3 = compute_file_blake3(&entry.source_path, &mut hash_buf, &cancel_checker)?;
-        if let Some(base_entry) = base_map.get(&entry.archive_path) {
-            if base_entry.blake3 == file_blake3 {
-                skipped_files = skipped_files.saturating_add(1);
-                saved_bytes = saved_bytes.saturating_add(entry.size);
+        // 按文件数与字节数切分批次，使用 Rayon 并行计算 BLAKE3，并在每批完成后安全回推进度
+        let mut idx = 0usize;
+        while idx < slow_candidates.len() {
+            compare_tracker.check_cancelled()?;
+            let mut batch_end = idx;
+            let mut batch_bytes: u64 = 0;
+            while batch_end < slow_candidates.len()
+                && (batch_end - idx) < COMPARE_BATCH_MAX_FILES
+                && (batch_bytes == 0 || batch_bytes < COMPARE_BATCH_MAX_BYTES)
+            {
+                batch_bytes = batch_bytes.saturating_add(slow_candidates[batch_end].size);
+                batch_end += 1;
+            }
+
+            let batch_slice = &slow_candidates[idx..batch_end];
+            let hashed_batch: Vec<CoreResult<Option<(String, u64)>>> = batch_slice
+                .par_iter()
+                .map(|entry| {
+                    let mut local_buf = vec![0u8; HASH_READ_BUF_SIZE];
+                    compute_file_blake3_tolerant(
+                        &entry.source_path,
+                        &entry.archive_path,
+                        &mut local_buf,
+                        &cancel_checker,
+                    )
+                })
+                .collect();
+
+            for (offset, hash_res) in hashed_batch.into_iter().enumerate() {
+                let entry = &slow_candidates[idx + offset];
+                let hashed_opt = hash_res?;
+                compare_tracker.advance(entry.size)?;
+
+                // 瞬时消失（NotFound）或无权限（PermissionDenied）的临时文件安全跳过，
+                // 不加入 current_paths，若基线曾记录该文件将自动归入 deleted_paths。
+                let Some((file_blake3, actual_size)) = hashed_opt else {
+                    continue;
+                };
+
+                current_paths.insert(entry.archive_path.clone());
+                if let Some(base_entry) = base_map.get(&entry.archive_path) {
+                    if base_entry.blake3 == file_blake3 {
+                        skipped_files = skipped_files.saturating_add(1);
+                        saved_bytes = saved_bytes.saturating_add(entry.size);
+                        updated_entries.push(FileIndexEntry {
+                            path: entry.archive_path.clone(),
+                            size: actual_size,
+                            mtime_secs: entry.mtime_secs,
+                            blake3: file_blake3,
+                        });
+                        continue;
+                    }
+                }
+
                 updated_entries.push(FileIndexEntry {
                     path: entry.archive_path.clone(),
-                    size: entry.size,
-                    mtime_secs,
+                    size: actual_size,
+                    mtime_secs: entry.mtime_secs,
                     blake3: file_blake3,
                 });
-                continue;
+                changed_entries.push(PlannedEntry {
+                    source_path: entry.source_path.clone(),
+                    archive_path: entry.archive_path.clone(),
+                    is_dir: false,
+                    size: actual_size,
+                    mtime_secs: entry.mtime_secs,
+                });
             }
+            idx = batch_end;
         }
-
-        updated_entries.push(FileIndexEntry {
-            path: entry.archive_path.clone(),
-            size: entry.size,
-            mtime_secs,
-            blake3: file_blake3,
-        });
-        changed_entries.push(entry);
+        compare_tracker.emit_now();
     }
 
     // 3. 计算相对基线已删除的路径列表
@@ -319,11 +514,6 @@ pub fn create_incremental_backup(
         .collect();
     deleted_paths.sort();
 
-    let archive_id = Path::new(output_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("archive.cbak")
-        .to_string();
     let updated_index = BackupIndex {
         schema_version: 1,
         archive_id,
@@ -337,7 +527,6 @@ pub fn create_incremental_backup(
     };
     let delta_json = serde_json::to_string(&delta)?;
     let delta_bytes = delta_json.as_bytes();
-    let manifest_bytes = manifest_json.as_bytes();
 
     let files_count = changed_entries.iter().filter(|e| !e.is_dir).count() as u64;
     let pack_bytes: u64 = changed_entries
@@ -348,18 +537,14 @@ pub fn create_incremental_backup(
             |acc, s| acc.saturating_add(s),
         );
 
-    let out_path = Path::new(output_path);
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_path = PathBuf::from(format!("{}.tmp", output_path));
-    let _ = fs::remove_file(&tmp_path);
-
-    let mut tracker = ProgressTracker::new(pack_bytes, cancel_checker, callback);
-    let active_passphrase = passphrase.filter(|p| !p.is_empty());
-    let encrypted = active_passphrase.is_some();
+    let mut tracker = ProgressTracker::new_ranged(
+        pack_bytes,
+        32,
+        63,
+        Some("packing"),
+        cancel_checker,
+        callback,
+    );
     let zstd_level = select_effective_zstd_level(compression_level, &changed_entries);
 
     let write_res = write_incremental_to_temp(
@@ -389,7 +574,7 @@ pub fn create_incremental_backup(
             }
 
             tracker.finish();
-            let elapsed_ms = tracker.elapsed_ms();
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
             let avg_speed = compute_avg_speed(total_scanned_bytes, elapsed_ms);
             Ok(IncrementalBackupResult {
                 ok: true,
@@ -415,18 +600,19 @@ pub fn create_incremental_backup(
     }
 }
 
-/// 将清单、`incremental_delta.json` 与所有变更文件写入临时 CBK1 归档。
-fn write_incremental_to_temp(
+/// 首次增量备份单遍流式写入临时 CBK1 归档：边打包边计算每个文件的 BLAKE3 摘要，
+/// 并在 tar 末尾追加 `incremental_delta.json`，彻底省去整包二次读盘。
+fn write_first_incremental_single_pass(
     tmp_path: &Path,
     manifest_bytes: &[u8],
-    delta_bytes: &[u8],
-    changed_entries: &[PlannedEntry],
+    all_planned: &[PlannedEntry],
+    archive_id: &str,
     zstd_level: i32,
     passphrase: Option<&str>,
     tracker: &mut ProgressTracker<'_>,
-) -> CoreResult<(String, u64)> {
+) -> CoreResult<(String, u64, u64, BackupIndex)> {
     let file = File::create(tmp_path)?;
-    let buf_writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
+    let buf_writer = BufWriter::with_capacity(OUTPUT_BUF_SIZE, file);
     let mut hashing_writer = HashingWriter::new(buf_writer);
 
     let header = if passphrase.is_some() {
@@ -454,10 +640,136 @@ fn write_incremental_to_temp(
         PayloadWriter::Plain(hashing_writer)
     };
 
-    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
+    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，多线程上限提升至 8 线程
+    let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
+    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
     let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4) as u32)
+        .map(|n| n.get().clamp(2, 8) as u32)
+        .unwrap_or(2);
+    let _ = zstd_encoder.multithread(worker_threads);
+
+    let mut tar_builder = tar::Builder::new(zstd_encoder);
+
+    // 1. 写入 manifest.json
+    tracker.check_cancelled()?;
+    let mut manifest_header = tar::Header::new_gnu();
+    manifest_header.set_size(manifest_bytes.len() as u64);
+    manifest_header.set_mode(0o644);
+    manifest_header.set_cksum();
+    tar_builder.append_data(&mut manifest_header, MANIFEST_ENTRY_PATH, manifest_bytes)?;
+    tracker.advance(manifest_bytes.len() as u64)?;
+
+    // 2. 单遍流式写入所有目录与文件，并收集每个实际落包文件的 BLAKE3 摘要
+    let mut updated_entries: Vec<FileIndexEntry> = Vec::with_capacity(all_planned.len());
+    let mut files_count: u64 = 0;
+
+    for entry in all_planned {
+        tracker.check_cancelled()?;
+        if entry.is_dir {
+            let mut dir_header = tar::Header::new_gnu();
+            dir_header.set_entry_type(tar::EntryType::Directory);
+            dir_header.set_size(0);
+            dir_header.set_mode(0o755);
+            dir_header.set_cksum();
+            tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
+        } else if let Some((file_blake3, actual_size)) = append_file_with_progress_and_hash(
+            &mut tar_builder,
+            &entry.source_path,
+            &entry.archive_path,
+            entry.size,
+            COPY_BUF_SIZE,
+            tracker,
+        )? {
+            updated_entries.push(FileIndexEntry {
+                path: entry.archive_path.clone(),
+                size: actual_size,
+                mtime_secs: entry.mtime_secs,
+                blake3: file_blake3,
+            });
+            files_count = files_count.saturating_add(1);
+        }
+    }
+
+    // 3. 在 tar 末尾追加 incremental_delta.json（与 restore_incremental_chain 完整兼容）
+    tracker.check_cancelled()?;
+    let updated_index = BackupIndex {
+        schema_version: 1,
+        archive_id: archive_id.to_string(),
+        parent_archive_id: None,
+        entries: updated_entries,
+    };
+    let delta = IncrementalDelta {
+        base_archive_id: None,
+        deleted_paths: Vec::new(),
+        updated_index: updated_index.clone(),
+    };
+    let delta_json = serde_json::to_string(&delta)?;
+    let delta_bytes = delta_json.as_bytes();
+    let mut delta_header = tar::Header::new_gnu();
+    delta_header.set_size(delta_bytes.len() as u64);
+    delta_header.set_mode(0o644);
+    delta_header.set_cksum();
+    tar_builder.append_data(&mut delta_header, INCREMENTAL_DELTA_ENTRY_PATH, delta_bytes)?;
+
+    let zstd_encoder = tar_builder.into_inner()?;
+    let payload_writer = zstd_encoder.finish()?;
+    let hashing_writer = payload_writer.finish()?;
+    let (mut buf_writer, blake3_hex, archive_size) = hashing_writer.into_inner_and_hash()?;
+    buf_writer.flush()?;
+    let raw_file = buf_writer
+        .into_inner()
+        .map_err(|e| CoreError::Io(e.to_string()))?;
+    raw_file.sync_all()?;
+
+    Ok((blake3_hex, archive_size, files_count, updated_index))
+}
+
+/// 将清单、`incremental_delta.json` 与所有变更文件写入临时 CBK1 归档。
+fn write_incremental_to_temp(
+    tmp_path: &Path,
+    manifest_bytes: &[u8],
+    delta_bytes: &[u8],
+    changed_entries: &[PlannedEntry],
+    zstd_level: i32,
+    passphrase: Option<&str>,
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<(String, u64)> {
+    let file = File::create(tmp_path)?;
+    let buf_writer = BufWriter::with_capacity(OUTPUT_BUF_SIZE, file);
+    let mut hashing_writer = HashingWriter::new(buf_writer);
+
+    let header = if passphrase.is_some() {
+        ArchiveHeader::encrypted_random()
+    } else {
+        ArchiveHeader::plain()
+    };
+    header.write_to(&mut hashing_writer)?;
+
+    let payload_writer = if let Some(pass) = passphrase {
+        let salt = header
+            .salt
+            .ok_or_else(|| CoreError::Internal("missing salt for encrypted backup".into()))?;
+        let base_nonce = header
+            .base_nonce
+            .ok_or_else(|| CoreError::Internal("missing nonce for encrypted backup".into()))?;
+        let key = derive_key(pass, &salt);
+        PayloadWriter::Encrypted(EncryptingWriter::new(
+            hashing_writer,
+            &key,
+            header.flags,
+            base_nonce,
+        ))
+    } else {
+        PayloadWriter::Plain(hashing_writer)
+    };
+
+    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，多线程上限提升至 8 线程
+    let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
+    let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
+        .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8) as u32)
         .unwrap_or(2);
     let _ = zstd_encoder.multithread(worker_threads);
 
@@ -683,17 +995,7 @@ pub fn restore_incremental_chain(
     })
 }
 
-/// 读取文件修改时间（Unix 秒级时间戳），失败时安全降级为 0。
-fn read_mtime_secs(path: &Path) -> u64 {
-    fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// 以 256 KiB 流式缓冲计算单个文件的 BLAKE3 十六进制摘要，并在读取期间检查取消信号。
+/// 以流式缓冲计算单个文件的 BLAKE3 十六进制摘要（严格模式，供云端上传/下载校验使用）。
 pub(crate) fn compute_file_blake3(
     path: &Path,
     buf: &mut [u8],
@@ -710,6 +1012,49 @@ pub(crate) fn compute_file_blake3(
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// 以流式缓冲计算单个文件的 BLAKE3 十六进制摘要与实际读取字节数，并在读取期间检查取消信号。
+///
+/// 容忍扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`）的临时文件，遇到时返回 `Ok(None)`；
+/// 其他不可忽略的 I/O 错误会携带脱敏后的 `archive_path` 返回，便于故障排查且不泄露敏感信息。
+pub(crate) fn compute_file_blake3_tolerant(
+    path: &Path,
+    archive_path: &str,
+    buf: &mut [u8],
+    cancel_checker: &CancelChecker,
+) -> CoreResult<Option<(String, u64)>> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+    };
+    let mut hasher = blake3::Hasher::new();
+    let mut total_read: u64 = 0;
+    loop {
+        cancel_checker.check()?;
+        let n = match file.read(buf) {
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+        };
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_read = total_read.saturating_add(n as u64);
+    }
+    Ok(Some((hasher.finalize().to_hex().to_string(), total_read)))
 }
 
 /// 将索引对象以显式 UTF-8 JSON 原子写入指定路径。

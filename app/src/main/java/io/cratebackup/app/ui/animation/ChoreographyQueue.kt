@@ -126,6 +126,9 @@ enum class ChoreographyPhase {
  * @property isFailed 后端是否已判定该项失败。
  * @property accentColor 迷你纸箱内微缩体素的主色调。
  * @property secondaryColor 迷你纸箱内微缩体素的次色调。
+ * @property batchCount 本槽位合并演示的小应用数量（高速突增时动态合并，常规为 `1`）。
+ * @property batchSucceededCount 本槽位合并项中已成功打包的数量（用于精确统计「已封箱」）。
+ * @property batchFailedCount 本槽位合并项中失败的数量（绝不计入「已封箱」）。
  */
 class FastLaneSlot(
     val laneIndex: Int,
@@ -136,7 +139,10 @@ class FastLaneSlot(
     var durationSec: Float = 0.72f,
     var isFailed: Boolean = false,
     var accentColor: Color = CrateColors.AcrylicCyan,
-    var secondaryColor: Color = CrateColors.TapeAmber
+    var secondaryColor: Color = CrateColors.TapeAmber,
+    var batchCount: Int = 1,
+    var batchSucceededCount: Int = 0,
+    var batchFailedCount: Int = 0
 )
 
 /**
@@ -200,8 +206,16 @@ class ChoreographyQueueState(
     var currentIndex: Int = 0
         private set
 
-    /** 已完成全部视觉编排的应用/归档总数（主线完成数 + 快车道完成数）。 */
+    /** 已完成全部视觉编排的应用/归档总数（含成功与失败，用于质检已检数与队列进度收尾）。 */
     var visuallyCompletedCount: Int = 0
+        private set
+
+    /** 已成功完成视觉封箱/拆箱的应用总数（严格仅统计成功项，绝不包含失败项）。 */
+    var visuallySucceededCount: Int = 0
+        private set
+
+    /** 已在视觉队列中消费完毕的失败/损坏项数量。 */
+    var visuallyFailedCount: Int = 0
         private set
 
     /** 当前主线视觉编排阶段。 */
@@ -212,8 +226,12 @@ class ChoreographyQueueState(
     var phaseT: Float = 0f
         private set
 
-    /** 当前经过指数阻尼平滑后的播放倍速（`1.0f..2.6f`）。 */
+    /** 当前经过指数阻尼平滑后的主线动态播放倍速（`1.0f..8.0f`，解除旧版 2.6x 硬上限）。 */
     var speedMultiplier: Float = 1f
+        private set
+
+    /** 当前快车道小应用专属动态播放倍速（`1.0f..10.0f`，用于 20-60+ apps/s 突增时平滑追赶）。 */
+    var fastSpeedMultiplier: Float = 1f
         private set
 
     /** 舞台全局累计活跃秒数。 */
@@ -284,17 +302,29 @@ class ChoreographyQueueState(
     /** 当前主线处理到 [mainItemIndices] 的游标位置。 */
     private var mainCursor: Int = 0
 
-    /** 主线已视觉完成的数量。 */
+    /** 主线已视觉完成的数量（含成功与失败）。 */
     private var mainCompletedCount: Int = 0
+
+    /** 主线已视觉完成且成功的项数。 */
+    private var mainSucceededCount: Int = 0
+
+    /** 主线已视觉完成且失败的项数。 */
+    private var mainFailedCount: Int = 0
 
     /** 快车道待处理项在 `items` 中的索引序列。 */
     private var fastItemIndices: IntArray = IntArray(0)
 
-    /** 已派发进快车道槽位的游标位置。 */
-    private var fastDispatchCursor: Int = 0
+    /** 快车道各项的乱序派发状态表（0=待派发，1=在途槽位中，2=已完成/已合并消费）。 */
+    private var fastItemStates: ByteArray = ByteArray(0)
 
-    /** 快车道已视觉完成的数量。 */
+    /** 快车道已视觉完成的总数量（含成功与失败）。 */
     private var fastCompletedCount: Int = 0
+
+    /** 快车道已视觉完成且成功的项数。 */
+    private var fastSucceededCount: Int = 0
+
+    /** 快车道已视觉完成且失败的项数。 */
+    private var fastFailedCount: Int = 0
 
     /** 已完成分组缓存对应的队列规模与首尾键签名，避免逐帧重复分配分组数组。 */
     private var cachedPartitionSize: Int = -1
@@ -344,11 +374,25 @@ class ChoreographyQueueState(
     }
 
     /**
+     * 查询当前批次是否包含主线重型工位任务项（`>=100MB` 大应用或扩展数据，或恢复/质检全量项）。
+     *
+     * 纯 `<100MB` 小应用打包批次返回 `false`，舞台可据此隐藏闲置主纸箱与空体素底座。
+     *
+     * @return 若存在至少一个主线项返回 `true`，否则返回 `false`。
+     */
+    fun hasMainItems(): Boolean = mainItemIndices.isNotEmpty()
+
+    /**
      * 判断当前编排机是否已全部静止收敛（用于暂停 `withFrameNanos` 实现零空闲唤醒功耗）。
+     *
+     * 只要本批次仍存在未完成的视觉项（无论主线还是快车道）或仍在播放的动画元素，均返回 `false`，
+     * 防止帧循环在等待后端下一批完成事件前提前退出。
      *
      * @return 若主线、快车道、出库纸箱、切片粒子与体素弹跳均已静止返回 `true`。
      */
     fun isSettled(): Boolean {
+        val hasAnyItems = mainItemIndices.isNotEmpty() || fastItemIndices.isNotEmpty()
+        if (hasAnyItems && phase != ChoreographyPhase.ALL_DONE) return false
         if (phase != ChoreographyPhase.IDLE && phase != ChoreographyPhase.ALL_DONE) return false
         if (activeFastLaneCount() > 0) return false
         if (outgoingBox.active) return false
@@ -364,12 +408,64 @@ class ChoreographyQueueState(
      * @param totalItems 队列总项数。
      */
     fun skipToComplete(totalItems: Int) {
+        skipToCompleteInternal(
+            totalItems = totalItems,
+            succeededItems = totalItems,
+            failedItems = 0
+        )
+    }
+
+    /**
+     * 立即跳过剩余视觉编排队列，按后端真实成功/失败集合精确同步「已封箱」与「失败」计数并直达静止完成态。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
+     */
+    fun skipToComplete(
+        items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
+        failedKeys: Set<String>
+    ) {
+        var succeeded = 0
+        var failed = 0
+        for (i in items.indices) {
+            val k = items[i].key
+            if (k in failedKeys) {
+                failed++
+            } else if (k in completedKeys) {
+                succeeded++
+            }
+        }
+        skipToCompleteInternal(
+            totalItems = items.size,
+            succeededItems = succeeded,
+            failedItems = failed
+        )
+    }
+
+    /**
+     * 执行跳过动画的内部状态重置与精确计数收口。
+     *
+     * @param totalItems 队列总项数。
+     * @param succeededItems 精确成功项数（不包含失败与取消项）。
+     * @param failedItems 精确失败项数。
+     */
+    private fun skipToCompleteInternal(
+        totalItems: Int,
+        succeededItems: Int,
+        failedItems: Int
+    ) {
         skipped = true
         visuallyCompletedCount = totalItems
+        visuallySucceededCount = succeededItems.coerceIn(0, totalItems)
+        visuallyFailedCount = failedItems.coerceIn(0, totalItems)
         mainCompletedCount = mainItemIndices.size
         fastCompletedCount = fastItemIndices.size
         mainCursor = mainItemIndices.size
-        fastDispatchCursor = fastItemIndices.size
+        for (i in fastItemStates.indices) {
+            fastItemStates[i] = FAST_STATE_DONE
+        }
         currentIndex = totalItems
         hasNextMainItem = false
         phase = ChoreographyPhase.ALL_DONE
@@ -385,6 +481,9 @@ class ChoreographyQueueState(
         for (i in 0 until FAST_LANE_CAPACITY) {
             fastLaneSlots[i].active = false
             fastLaneSlots[i].progress = 1f
+            fastLaneSlots[i].batchCount = 1
+            fastLaneSlots[i].batchSucceededCount = 0
+            fastLaneSlots[i].batchFailedCount = 0
         }
         sliceSystem.reset()
         when (direction) {
@@ -413,9 +512,10 @@ class ChoreographyQueueState(
      * @param completedKeys 后端已完成的任务键集合（质检模式下为校验通过集合）。
      * @param failedKeys 后端已失败的任务键集合（质检模式下为损坏归档集合，避免队列卡死）。
      * @param liveChunkIndex 后端正在处理的实时切片进度（`0..64`）。
-     * @param liveActiveKey 后端当前正在处理的活跃任务键。
+     * @param liveActiveKey 后端当前正在处理的主线活跃任务键。
      * @param isEngineFinished 后端是否已全部执行完毕。
      * @param skipRequested 用户是否触发了「跳过动画」。
+     * @param liveActiveFastKeys 后端快车道线程池当前正在并发打包的小应用键集合（用于优先派发活跃项）。
      */
     fun step(
         dtSec: Float,
@@ -425,7 +525,8 @@ class ChoreographyQueueState(
         liveChunkIndex: Int,
         liveActiveKey: String?,
         isEngineFinished: Boolean,
-        skipRequested: Boolean
+        skipRequested: Boolean,
+        liveActiveFastKeys: Set<String> = emptySet()
     ) {
         if (items.isEmpty()) {
             phase = if (isEngineFinished) ChoreographyPhase.ALL_DONE else ChoreographyPhase.IDLE
@@ -437,7 +538,7 @@ class ChoreographyQueueState(
         ensurePartitionCached(items)
 
         if (skipRequested && !skipped) {
-            skipToComplete(items.size)
+            skipToComplete(items = items, completedKeys = completedKeys, failedKeys = failedKeys)
             return
         }
 
@@ -459,24 +560,34 @@ class ChoreographyQueueState(
             startMainItem(items[firstIdx], failedKeys)
         }
 
-        // 计算后端积压数量（含已完成与已失败终态项）并指数平滑调整播放倍速（1.0x -> 2.6x）。
+        // 计算后端积压数量（含已完成与已失败终态项）并指数平滑动态调整播放倍速（解除旧版 2.6x 硬上限）。
         val terminalCount = countTerminalItems(items, completedKeys, failedKeys)
         val effectiveCompleted = if (isEngineFinished) items.size else terminalCount
         val backlog = (effectiveCompleted - visuallyCompletedCount).coerceAtLeast(0)
         val targetSpeed = when {
-            backlog >= 6 -> 2.6f
-            backlog >= 4 -> 2.25f
-            backlog == 3 -> 1.85f
+            backlog <= 1 -> 1.0f
             backlog == 2 -> 1.45f
-            else -> 1.0f
+            backlog == 3 -> 1.85f
+            backlog in 4..5 -> 2.30f
+            else -> (2.30f + (backlog - 5) * 0.25f).coerceAtMost(MAX_MAIN_SPEED_MULTIPLIER)
         }
-        val smoothAlpha = if (dtSec > 0f) 1f - exp(-6.0f * dtSec) else 1f
+        val smoothAlpha = if (dtSec > 0f) 1f - exp(-7.5f * dtSec) else 1f
         speedMultiplier += (targetSpeed - speedMultiplier) * smoothAlpha
+
+        // 快车道独立计算自身积压倍速，保证小 APK 20-60+ apps/s 突增时平滑加速不掉队。
+        val fastTerminalCount = countFastTerminalItems(items, completedKeys, failedKeys, isEngineFinished)
+        val fastBacklog = (fastTerminalCount - fastCompletedCount).coerceAtLeast(0)
+        val targetFastSpeed = when {
+            fastBacklog <= 2 -> maxOf(1.0f, speedMultiplier)
+            fastBacklog <= 5 -> maxOf(2.0f, speedMultiplier)
+            else -> maxOf(speedMultiplier, (2.2f + (fastBacklog - 5) * 0.35f).coerceAtMost(MAX_FAST_SPEED_MULTIPLIER))
+        }
+        fastSpeedMultiplier += (targetFastSpeed - fastSpeedMultiplier) * smoothAlpha
 
         // 1. 推进右侧出库口正在滑出的上一只主线纸箱（与当前主工位同屏并发推进）。
         stepOutgoingBox(dtSec)
 
-        // 2. 推进 `<100MB` 小应用 3 路并行快车道（仅正向打包模式激活）。
+        // 2. 推进 `<100MB` 小应用 3 路并行快车道（支持乱序派发与高吞吐批量合并封箱）。
         if (direction == ChoreographyDirection.BACKUP && fastItemIndices.isNotEmpty()) {
             stepFastLanes(
                 dtSec = dtSec,
@@ -484,7 +595,9 @@ class ChoreographyQueueState(
                 completedKeys = completedKeys,
                 failedKeys = failedKeys,
                 liveActiveKey = liveActiveKey,
-                isEngineFinished = isEngineFinished
+                liveActiveFastKeys = liveActiveFastKeys,
+                isEngineFinished = isEngineFinished,
+                fastBacklog = fastBacklog
             )
         }
 
@@ -518,7 +631,12 @@ class ChoreographyQueueState(
 
                 ChoreographyPhase.BACKUP_PACK_LEAP -> stepBackupPackLeap(dtSec)
                 ChoreographyPhase.BACKUP_SEAL -> stepBackupSeal(dtSec)
-                ChoreographyPhase.BACKUP_DISPATCH -> stepBackupDispatch(dtSec, items, failedKeys)
+                ChoreographyPhase.BACKUP_DISPATCH -> stepBackupDispatch(
+                    dtSec = dtSec,
+                    items = items,
+                    completedKeys = completedKeys,
+                    failedKeys = failedKeys
+                )
 
                 ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> stepRestoreArriveUnseal(dtSec)
                 ChoreographyPhase.RESTORE_UNBOX_LEAP -> stepRestoreUnboxLeap(dtSec)
@@ -527,7 +645,12 @@ class ChoreographyQueueState(
                     itemCompleted = itemCompletedByBackend
                 )
 
-                ChoreographyPhase.RESTORE_HANDOFF -> stepRestoreHandoff(dtSec, items, failedKeys)
+                ChoreographyPhase.RESTORE_HANDOFF -> stepRestoreHandoff(
+                    dtSec = dtSec,
+                    items = items,
+                    completedKeys = completedKeys,
+                    failedKeys = failedKeys
+                )
 
                 ChoreographyPhase.VERIFY_ARRIVE -> stepVerifyArrive(dtSec)
                 ChoreographyPhase.VERIFY_XRAY_SCAN -> stepVerifyXrayScan(
@@ -535,7 +658,12 @@ class ChoreographyQueueState(
                     itemCompleted = itemCompletedByBackend
                 )
 
-                ChoreographyPhase.VERIFY_STAMP_DISPATCH -> stepVerifyStampDispatch(dtSec, items, failedKeys)
+                ChoreographyPhase.VERIFY_STAMP_DISPATCH -> stepVerifyStampDispatch(
+                    dtSec = dtSec,
+                    items = items,
+                    completedKeys = completedKeys,
+                    failedKeys = failedKeys
+                )
 
                 ChoreographyPhase.IDLE, ChoreographyPhase.ALL_DONE -> Unit
             }
@@ -553,7 +681,9 @@ class ChoreographyQueueState(
         }
         cubeState.step(dtSec)
 
-        // 5. 汇总双轨视觉完成计数，并判断是否全部收敛进入 ALL_DONE。
+        // 5. 汇总双轨视觉完成计数（严格区分成功数与失败数），并判断是否全部收敛进入 ALL_DONE。
+        visuallySucceededCount = (mainSucceededCount + fastSucceededCount).coerceAtMost(items.size)
+        visuallyFailedCount = (mainFailedCount + fastFailedCount).coerceAtMost(items.size)
         visuallyCompletedCount = (mainCompletedCount + fastCompletedCount).coerceAtMost(items.size)
         val allMainDone = mainCompletedCount >= mainItemIndices.size
         val allFastDone = fastCompletedCount >= fastItemIndices.size && activeFastLaneCount() == 0
@@ -582,6 +712,7 @@ class ChoreographyQueueState(
             // 恢复与完整性校验模式下，所有归档均走主线重型工位。
             mainItemIndices = IntArray(items.size) { it }
             fastItemIndices = IntArray(0)
+            fastItemStates = ByteArray(0)
             hasFastLaneItems = false
         } else {
             var mainCount = 0
@@ -602,12 +733,18 @@ class ChoreographyQueueState(
             }
             mainItemIndices = mainArr
             fastItemIndices = fastArr
+            fastItemStates = ByteArray(fastCount) { FAST_STATE_PENDING }
             hasFastLaneItems = fastCount > 0
         }
     }
 
     /**
      * 统计本批次中已被后端标记为终态（成功或失败）的任务项数量。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
+     * @return 已进入终态的任务项数量。
      */
     private fun countTerminalItems(
         items: List<ChoreographyItem>,
@@ -617,6 +754,30 @@ class ChoreographyQueueState(
         var count = 0
         for (i in items.indices) {
             val k = items[i].key
+            if (k in completedKeys || k in failedKeys) count++
+        }
+        return count
+    }
+
+    /**
+     * 统计快车道中已被后端标记为终态（成功、失败或引擎已结束）的小应用数量。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
+     * @param isEngineFinished 后端是否已全部执行完毕。
+     * @return 快车道中已达终态的任务项数量。
+     */
+    private fun countFastTerminalItems(
+        items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
+        failedKeys: Set<String>,
+        isEngineFinished: Boolean
+    ): Int {
+        if (isEngineFinished) return fastItemIndices.size
+        var count = 0
+        for (i in fastItemIndices.indices) {
+            val k = items[fastItemIndices[i]].key
             if (k in completedKeys || k in failedKeys) count++
         }
         return count
@@ -638,15 +799,23 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进 `<100MB` 小应用 3 路并行快车道：自动从待派发队列填充空闲通道，
-     * 并根据后端完成状态平滑加速封箱滑出。
+     * 推进 `<100MB` 小应用 3 路并行快车道：支持乱序派发与高吞吐批量合并封箱。
+     *
+     * 调度策略：
+     * 1. **优先派发已终态项（乱序完成）**：当列表中靠后的小应用先打包完成时立即分配空闲通道封箱，
+     *    彻底避免靠前的慢速项阻塞整条快车道。
+     * 2. **动态批量合并封箱**：当快车道已终态积压超过 `FAST_LANE_CAPACITY * 2` 时，单次迷你纸箱
+     *    自动平滑合并至多 8 个同结果状态（同成功或同失败）的小应用，保证 20–60+ apps/s 突增时
+     *    帧率丝滑且「已封箱」计数实时紧跟后端，同时绝不把失败项混入成功计数。
      *
      * @param dtSec 帧间隔（秒）。
      * @param items 本批次全部视觉任务项。
      * @param completedKeys 后端已完成任务键集合。
      * @param failedKeys 后端已失败任务键集合。
-     * @param liveActiveKey 后端当前活跃任务键。
+     * @param liveActiveKey 后端当前主线活跃任务键。
+     * @param liveActiveFastKeys 后端当前快车道活跃任务键集合。
      * @param isEngineFinished 后端是否已全部结束。
+     * @param fastBacklog 当前快车道已终态但尚未完成视觉演示的积压数量。
      */
     private fun stepFastLanes(
         dtSec: Float,
@@ -654,34 +823,74 @@ class ChoreographyQueueState(
         completedKeys: Set<String>,
         failedKeys: Set<String>,
         liveActiveKey: String?,
-        isEngineFinished: Boolean
+        liveActiveFastKeys: Set<String>,
+        isEngineFinished: Boolean,
+        fastBacklog: Int
     ) {
-        // 1. 尝试为所有空闲快车道分配新的待处理小应用。
+        // 1. 尝试为所有空闲快车道按优先级（已终态 -> 后端活跃 -> 顺位待命）分配小应用。
         for (lane in 0 until FAST_LANE_CAPACITY) {
             val slot = fastLaneSlots[lane]
             if (slot.active) continue
-            if (fastDispatchCursor >= fastItemIndices.size) break
 
-            val item = items[fastItemIndices[fastDispatchCursor]]
-            val readyToLaunch = isEngineFinished ||
-                item.key in completedKeys ||
-                item.key in failedKeys ||
-                item.key == liveActiveKey ||
-                activeFastLaneCount() < FAST_LANE_CAPACITY
+            val pickedFastPos = pickNextFastItemPos(
+                items = items,
+                completedKeys = completedKeys,
+                failedKeys = failedKeys,
+                liveActiveKey = liveActiveKey,
+                liveActiveFastKeys = liveActiveFastKeys,
+                isEngineFinished = isEngineFinished
+            )
+            if (pickedFastPos < 0) break
 
-            if (readyToLaunch) {
-                fastDispatchCursor++
-                slot.active = true
-                slot.itemKey = item.key
-                slot.label = item.label
-                slot.progress = 0f
-                // 错开 3 条快车道的基础耗时，避免 3 只迷你箱完全机械同步显得僵硬。
-                slot.durationSec = 0.64f + lane * 0.08f
-                slot.isFailed = item.key in failedKeys
-                val palette = resolveIconGridColors(item.iconPixelGrid, item.accentColors)
-                slot.accentColor = palette[0]
-                slot.secondaryColor = palette[5]
+            val item = items[fastItemIndices[pickedFastPos]]
+            val pickedFailed = item.key in failedKeys
+            val pickedSucceeded = !pickedFailed && item.key in completedKeys
+            val pickedTerminal = isEngineFinished || pickedFailed || pickedSucceeded
+
+            fastItemStates[pickedFastPos] = FAST_STATE_ACTIVE
+            var batchTotal = 1
+            var batchSucceeded = if (pickedSucceeded) 1 else 0
+            var batchFailed = if (pickedFailed) 1 else 0
+
+            // 高吞吐突发时，对已终态同结果小应用执行平滑批量合并，避免视觉队列远远落后于后端。
+            if (pickedTerminal && fastBacklog > FAST_LANE_CAPACITY * 2) {
+                val maxBurst = (fastBacklog / 6).coerceIn(1, MAX_FAST_COALESCE_BATCH)
+                if (maxBurst > 1) {
+                    var idx = pickedFastPos + 1
+                    while (idx < fastItemIndices.size && batchTotal < maxBurst) {
+                        if (fastItemStates[idx] == FAST_STATE_PENDING) {
+                            val candKey = items[fastItemIndices[idx]].key
+                            val candFailed = candKey in failedKeys
+                            val candSucceeded = !candFailed && candKey in completedKeys
+                            val candTerminal = isEngineFinished || candFailed || candSucceeded
+                            if (candTerminal && candFailed == pickedFailed && candSucceeded == pickedSucceeded) {
+                                fastItemStates[idx] = FAST_STATE_DONE
+                                batchTotal++
+                                if (candFailed) {
+                                    batchFailed++
+                                } else if (candSucceeded) {
+                                    batchSucceeded++
+                                }
+                            }
+                        }
+                        idx++
+                    }
+                }
             }
+
+            slot.active = true
+            slot.itemKey = item.key
+            slot.label = item.label
+            slot.progress = 0f
+            // 错开 3 条快车道的基础耗时，避免 3 只迷你箱完全机械同步显得僵硬。
+            slot.durationSec = 0.64f + lane * 0.08f
+            slot.isFailed = pickedFailed
+            slot.batchCount = batchTotal
+            slot.batchSucceededCount = batchSucceeded
+            slot.batchFailedCount = batchFailed
+            val palette = resolveIconGridColors(item.iconPixelGrid, item.accentColors)
+            slot.accentColor = palette[0]
+            slot.secondaryColor = palette[5]
         }
 
         // 2. 推进所有活跃快车道槽位。
@@ -692,6 +901,7 @@ class ChoreographyQueueState(
             anyActive = true
 
             val itemDone = isEngineFinished ||
+                slot.batchCount > 1 ||
                 slot.itemKey in completedKeys ||
                 slot.itemKey in failedKeys
             if (slot.itemKey in failedKeys) {
@@ -699,11 +909,26 @@ class ChoreographyQueueState(
             }
 
             if (itemDone) {
-                slot.progress += dtSec * speedMultiplier / slot.durationSec
+                slot.progress += dtSec * fastSpeedMultiplier / slot.durationSec
                 if (slot.progress >= 1f) {
                     slot.active = false
                     slot.progress = 1f
-                    fastCompletedCount++
+                    markFastKeyDone(items, slot.itemKey)
+                    if (slot.batchCount > 1) {
+                        fastCompletedCount += slot.batchCount
+                        fastSucceededCount += slot.batchSucceededCount
+                        fastFailedCount += slot.batchFailedCount
+                    } else {
+                        fastCompletedCount++
+                        if (slot.itemKey in failedKeys || slot.isFailed) {
+                            fastFailedCount++
+                        } else if (slot.itemKey in completedKeys) {
+                            fastSucceededCount++
+                        }
+                    }
+                    slot.batchCount = 1
+                    slot.batchSucceededCount = 0
+                    slot.batchFailedCount = 0
                 }
             } else {
                 // 后端仍在压缩该小应用时，迷你箱先滑至封箱位前保持等待（最多 0.56）。
@@ -712,7 +937,58 @@ class ChoreographyQueueState(
         }
 
         if (anyActive) {
-            fastBeltScrollPx += dtSec * 195f * speedMultiplier
+            fastBeltScrollPx += dtSec * 195f * fastSpeedMultiplier
+        }
+    }
+
+    /**
+     * 按「已终态优先 -> 后端活跃优先 -> 首个待命项兜底」的乱序策略，选取下一个待派发快车道项的位置。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
+     * @param liveActiveKey 后端当前主线活跃任务键。
+     * @param liveActiveFastKeys 后端当前快车道活跃任务键集合。
+     * @param isEngineFinished 后端是否已全部结束。
+     * @return 在 [fastItemIndices] 中的下标；若无待派发项则返回 `-1`。
+     */
+    private fun pickNextFastItemPos(
+        items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
+        failedKeys: Set<String>,
+        liveActiveKey: String?,
+        liveActiveFastKeys: Set<String>,
+        isEngineFinished: Boolean
+    ): Int {
+        var firstActivePos = -1
+        var firstPendingPos = -1
+        for (i in fastItemIndices.indices) {
+            if (fastItemStates[i] != FAST_STATE_PENDING) continue
+            if (firstPendingPos < 0) firstPendingPos = i
+            val key = items[fastItemIndices[i]].key
+            if (isEngineFinished || key in completedKeys || key in failedKeys) {
+                return i
+            }
+            if (firstActivePos < 0 && (key in liveActiveFastKeys || key == liveActiveKey)) {
+                firstActivePos = i
+            }
+        }
+        if (firstActivePos >= 0) return firstActivePos
+        return firstPendingPos
+    }
+
+    /**
+     * 将快车道指定键的状态标记为已完成，防止后续重复派发。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @param key 目标任务键。
+     */
+    private fun markFastKeyDone(items: List<ChoreographyItem>, key: String) {
+        for (i in fastItemIndices.indices) {
+            if (fastItemStates[i] == FAST_STATE_ACTIVE && items[fastItemIndices[i]].key == key) {
+                fastItemStates[i] = FAST_STATE_DONE
+                return
+            }
         }
     }
 
@@ -869,18 +1145,31 @@ class ChoreographyQueueState(
     /**
      * 将当前刚完成主工位处理的纸箱交接至右侧出库口槽位，并无缝启动下一只主线纸箱。
      *
+     * 计数口径严格区分成功与失败：仅当当前主线项键位于 [completedKeys] 且不在 [failedKeys] 时
+     * 递增 [mainSucceededCount]，失败项计入 [mainFailedCount] 而绝不计入「已封箱」。
+     *
      * @param items 本批次全部视觉项。
+     * @param completedKeys 后端已成功完成的任务键集合。
      * @param failedKeys 后端已失败/已损坏键集合。
      * @param sealed 出库纸箱是否处于封箱态。
      * @param corrupted 出库纸箱是否带有红色损坏警示章。
      */
     private fun advanceMainItemWithOutgoing(
         items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
         failedKeys: Set<String>,
         sealed: Boolean,
         corrupted: Boolean
     ) {
+        val finishedKey = items.getOrNull(mainItemIndices.getOrNull(mainCursor) ?: -1)?.key
         mainCompletedCount++
+        if (finishedKey != null) {
+            if (finishedKey in failedKeys || corrupted) {
+                mainFailedCount++
+            } else if (finishedKey in completedKeys) {
+                mainSucceededCount++
+            }
+        }
         mainCursor++
         if (mainCursor < mainItemIndices.size) {
             // 将旧箱交接给右侧出库口槽位从 0f 起点继续平滑滑出，与主纸箱离场终点坐标严格对齐。
@@ -973,11 +1262,17 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进正向打包「传送带发运 + 下只新空箱无缝重叠入场」阶段（出库口）。
+     * 推进正向打包「传送带发运 + 下只新空箱切入」阶段（出库口）。
+     *
+     * @param dtSec 帧间隔（秒）。
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
      */
     private fun stepBackupDispatch(
         dtSec: Float,
         items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
         failedKeys: Set<String>
     ) {
         beltScrollPx += dtSec * 260f * speedMultiplier
@@ -985,9 +1280,10 @@ class ChoreographyQueueState(
         if (phaseT >= 1f) {
             advanceMainItemWithOutgoing(
                 items = items,
+                completedKeys = completedKeys,
                 failedKeys = failedKeys,
                 sealed = true,
-                corrupted = false
+                corrupted = currentItemCorrupted
             )
         }
     }
@@ -1063,10 +1359,16 @@ class ChoreographyQueueState(
 
     /**
      * 推进反向恢复「空箱滑出回收 + 下一只封箱接续」阶段（空箱回收口）。
+     *
+     * @param dtSec 帧间隔（秒）。
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已成功完成的任务键集合。
+     * @param failedKeys 后端已失败的任务键集合。
      */
     private fun stepRestoreHandoff(
         dtSec: Float,
         items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
         failedKeys: Set<String>
     ) {
         beltScrollPx += dtSec * 225f * speedMultiplier
@@ -1074,9 +1376,10 @@ class ChoreographyQueueState(
         if (phaseT >= 1f) {
             advanceMainItemWithOutgoing(
                 items = items,
+                completedKeys = completedKeys,
                 failedKeys = failedKeys,
                 sealed = false,
-                corrupted = false
+                corrupted = currentItemCorrupted
             )
         }
     }
@@ -1115,10 +1418,16 @@ class ChoreographyQueueState(
 
     /**
      * 推进质检模式「盖绿色 VERIFIED 或红色 CORRUPTED 章并沿主线/分流滑出」阶段。
+     *
+     * @param dtSec 帧间隔（秒）。
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已判定校验通过的任务键集合。
+     * @param failedKeys 后端已判定损坏的任务键集合。
      */
     private fun stepVerifyStampDispatch(
         dtSec: Float,
         items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
         failedKeys: Set<String>
     ) {
         if (boxImpactT in 0.001f..0.999f) {
@@ -1129,6 +1438,7 @@ class ChoreographyQueueState(
         if (phaseT >= 1f) {
             advanceMainItemWithOutgoing(
                 items = items,
+                completedKeys = completedKeys,
                 failedKeys = failedKeys,
                 sealed = true,
                 corrupted = currentItemCorrupted
@@ -1182,5 +1492,23 @@ class ChoreographyQueueState(
 
         /** 多张隐私模糊缩略图在切片/重建阶段的自动轮换间隔（秒）。 */
         const val VISUAL_FRAME_ROTATE_INTERVAL_SEC: Float = 0.42f
+
+        /** 主线动态追赶倍速上限（解除旧版 2.6x 硬上限以支持高吞吐平滑追赶）。 */
+        const val MAX_MAIN_SPEED_MULTIPLIER: Float = 8.0f
+
+        /** 快车道动态追赶倍速上限（用于 20–60+ 小 APK/s 场景流畅推进）。 */
+        const val MAX_FAST_SPEED_MULTIPLIER: Float = 10.0f
+
+        /** 单次快车道迷你箱最多合并消费的同状态已终态小应用数。 */
+        const val MAX_FAST_COALESCE_BATCH: Int = 8
+
+        /** 快车道项状态：待派发。 */
+        private const val FAST_STATE_PENDING: Byte = 0
+
+        /** 快车道项状态：已在途槽位中演示。 */
+        private const val FAST_STATE_ACTIVE: Byte = 1
+
+        /** 快车道项状态：已完成或已合并消费。 */
+        private const val FAST_STATE_DONE: Byte = 2
     }
 }

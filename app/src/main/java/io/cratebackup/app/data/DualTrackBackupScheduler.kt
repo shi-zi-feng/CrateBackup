@@ -67,6 +67,11 @@ data class DualTrackSplit(
  * @property latestTrack 触发本次进度更新的所属轨道（若有）。
  * @property latestState 触发本次进度更新的单应用实时状态（若有）。
  * @property cancelled 当前批次是否已收到取消信号。
+ * @property activeMainApp 当前主线轨道正在打包的大应用元数据；主线空闲时为 `null`。
+ * @property activeMainState 当前主线轨道大应用的最新实时进度快照（与快车道进度严格隔离，防止切片进度互相覆盖）。
+ * @property totalSpeedBytesPerSec 当前所有在途工作线程的汇总瞬时速率（字节/秒）。
+ * @property inFlightBytesProcessed 当前所有在途应用累计已处理的字节数估算。
+ * @property inFlightTotalBytes 当前所有在途应用累计待处理的总字节数估算。
  */
 data class DualTrackProgressSnapshot(
     val totalApps: Int,
@@ -79,7 +84,12 @@ data class DualTrackProgressSnapshot(
     val latestApp: AppItem?,
     val latestTrack: BackupTrack?,
     val latestState: ActiveBackupState?,
-    val cancelled: Boolean
+    val cancelled: Boolean,
+    val activeMainApp: AppItem? = null,
+    val activeMainState: ActiveBackupState? = null,
+    val totalSpeedBytesPerSec: Long = 0L,
+    val inFlightBytesProcessed: Long = 0L,
+    val inFlightTotalBytes: Long = 0L
 )
 
 /**
@@ -119,15 +129,18 @@ data class DualTrackBatchResult(
  * @property smallAppThresholdBytes 大小应用分流阈值（字节），默认 `100 MiB`。
  * @property smallAppConcurrency 快车道并发线程数，默认 `3`。
  * @property mainTrackDispatcher 主线轨道执行的协程调度器，默认 [Dispatchers.IO]。
+ * @property progressEmitIntervalMs 中间进度快照的最小合并节流间隔（毫秒），默认 `33ms`；任务起止与取消状态始终立即派发。
  */
 class DualTrackBackupScheduler(
     private val smallAppThresholdBytes: Long = SMALL_APP_THRESHOLD_BYTES,
     private val smallAppConcurrency: Int = DEFAULT_SMALL_APP_CONCURRENCY,
-    private val mainTrackDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val mainTrackDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val progressEmitIntervalMs: Long = DEFAULT_PROGRESS_EMIT_INTERVAL_MS
 ) {
     init {
         require(smallAppThresholdBytes > 0L) { "大小应用分流阈值必须大于 0 字节" }
         require(smallAppConcurrency >= 1) { "快车道并发数必须至少为 1" }
+        require(progressEmitIntervalMs >= 0L) { "进度节流间隔不能为负数" }
     }
 
     /**
@@ -185,8 +198,15 @@ class DualTrackBackupScheduler(
         val failedKeys = LinkedHashMap<String, String>()
         val records = ArrayList<ArchiveRecord>()
         var activeMainKey: String? = null
+        var activeMainApp: AppItem? = null
+        var activeMainState: ActiveBackupState? = null
         val activeFastKeys = LinkedHashSet<String>()
         val inProgressFractions = HashMap<String, Float>()
+        val inProgressSpeeds = HashMap<String, Long>()
+        val inProgressBytes = HashMap<String, Long>()
+        val inProgressTotals = HashMap<String, Long>()
+        var lastThrottledEmitNanos = 0L
+        val emitIntervalNanos = progressEmitIntervalMs * 1_000_000L
         var totalSourceBytes = 0L
         var totalArchiveBytes = 0L
 
@@ -204,13 +224,28 @@ class DualTrackBackupScheduler(
 
         /**
          * 在锁内构造不可变进度快照并在锁外回调 [onProgress]，防止回调内部加锁引发死锁。
+         *
+         * 当 [forceEmit] 为 `false` 且距上次派发不足 [emitIntervalNanos] 时跳过本次中间帧派发，
+         * 避免多路并发工作线程触发高频状态风暴。
+         *
+         * @param latestApp 触发本次更新的应用项。
+         * @param latestTrack 触发本次更新的所属轨道。
+         * @param latestState 触发本次更新的单应用实时状态。
+         * @param forceEmit 是否强制立即派发（任务起止、取消切换等关键节点设为 `true`）。
          */
         fun emitSnapshot(
             latestApp: AppItem?,
             latestTrack: BackupTrack?,
-            latestState: ActiveBackupState?
+            latestState: ActiveBackupState?,
+            forceEmit: Boolean = true
         ) {
             val snapshot = synchronized(stateLock) {
+                val nowNanos = System.nanoTime()
+                if (!forceEmit && emitIntervalNanos > 0L && (nowNanos - lastThrottledEmitNanos) < emitIntervalNanos) {
+                    return
+                }
+                lastThrottledEmitNanos = nowNanos
+
                 val activeUnion = LinkedHashSet<String>(activeFastKeys.size + 1)
                 activeMainKey?.let { activeUnion.add(it) }
                 activeUnion.addAll(activeFastKeys)
@@ -219,6 +254,18 @@ class DualTrackBackupScheduler(
                 var inFlightSum = 0f
                 for (fraction in inProgressFractions.values) {
                     inFlightSum += fraction.coerceIn(0f, 1f)
+                }
+                var speedSum = 0L
+                for (speed in inProgressSpeeds.values) {
+                    speedSum += speed.coerceAtLeast(0L)
+                }
+                var bytesSum = 0L
+                for (bytes in inProgressBytes.values) {
+                    bytesSum += bytes.coerceAtLeast(0L)
+                }
+                var totalsSum = 0L
+                for (total in inProgressTotals.values) {
+                    totalsSum += total.coerceAtLeast(0L)
                 }
                 val overall = ((terminalCount.toFloat() + inFlightSum) / totalApps.toFloat())
                     .coerceIn(0f, 1f)
@@ -234,7 +281,12 @@ class DualTrackBackupScheduler(
                     latestApp = latestApp,
                     latestTrack = latestTrack,
                     latestState = latestState,
-                    cancelled = sharedCancelled.get()
+                    cancelled = sharedCancelled.get(),
+                    activeMainApp = activeMainApp,
+                    activeMainState = activeMainState,
+                    totalSpeedBytesPerSec = speedSum,
+                    inFlightBytesProcessed = bytesSum,
+                    inFlightTotalBytes = totalsSum
                 )
             }
             onProgress(snapshot)
@@ -255,24 +307,42 @@ class DualTrackBackupScheduler(
             synchronized(stateLock) {
                 if (track == BackupTrack.MAIN_LARGE) {
                     activeMainKey = key
+                    activeMainApp = app
+                    activeMainState = null
                 } else {
                     activeFastKeys.add(key)
                 }
                 inProgressFractions[key] = 0f
+                inProgressSpeeds[key] = 0L
+                inProgressBytes[key] = 0L
+                inProgressTotals[key] = resolveAppTotalSizeBytes(app)
             }
-            emitSnapshot(latestApp = app, latestTrack = track, latestState = null)
+            emitSnapshot(latestApp = app, latestTrack = track, latestState = null, forceEmit = true)
 
             var outcome: SingleBackupOutcome? = null
             try {
                 outcome = taskRunner(app, itemIndex, track) { state ->
                     // 每次进度上报都同步刷新共享取消标记，确保另一条轨道与 UI 立即感知取消态。
-                    isCancelledNow()
+                    val cancelledNow = isCancelledNow()
                     val fraction = state.progressFraction.coerceIn(0f, 1f)
                     synchronized(stateLock) {
                         val previous = inProgressFractions[key] ?: 0f
                         inProgressFractions[key] = maxOf(previous, fraction)
+                        inProgressSpeeds[key] = state.speedBytesPerSec.coerceAtLeast(0L)
+                        inProgressBytes[key] = state.bytesProcessed.coerceAtLeast(0L)
+                        if (state.totalBytes > 0L) {
+                            inProgressTotals[key] = state.totalBytes
+                        }
+                        if (track == BackupTrack.MAIN_LARGE && activeMainKey == key) {
+                            activeMainState = state
+                        }
                     }
-                    emitSnapshot(latestApp = app, latestTrack = track, latestState = state)
+                    emitSnapshot(
+                        latestApp = app,
+                        latestTrack = track,
+                        latestState = state,
+                        forceEmit = cancelledNow
+                    )
                 }
             } catch (ce: CancellationException) {
                 sharedCancelled.set(true)
@@ -288,10 +358,15 @@ class DualTrackBackupScheduler(
                 synchronized(stateLock) {
                     if (track == BackupTrack.MAIN_LARGE && activeMainKey == key) {
                         activeMainKey = null
+                        activeMainApp = null
+                        activeMainState = null
                     } else {
                         activeFastKeys.remove(key)
                     }
                     inProgressFractions.remove(key)
+                    inProgressSpeeds.remove(key)
+                    inProgressBytes.remove(key)
+                    inProgressTotals.remove(key)
 
                     if (finalOutcome != null) {
                         when {
@@ -312,7 +387,7 @@ class DualTrackBackupScheduler(
                         }
                     }
                 }
-                emitSnapshot(latestApp = app, latestTrack = track, latestState = null)
+                emitSnapshot(latestApp = app, latestTrack = track, latestState = null, forceEmit = true)
             }
 
             val resolvedOutcome = outcome
@@ -418,6 +493,11 @@ class DualTrackBackupScheduler(
          * 快车道小应用线程池默认并发路数。
          */
         const val DEFAULT_SMALL_APP_CONCURRENCY: Int = 3
+
+        /**
+         * 中间进度回调默认合并节流间隔（毫秒，约 30Hz，避免 4 路并发刷新风暴）。
+         */
+        const val DEFAULT_PROGRESS_EMIT_INTERVAL_MS: Long = 33L
 
         /**
          * 解析单个应用的预估总字节大小。

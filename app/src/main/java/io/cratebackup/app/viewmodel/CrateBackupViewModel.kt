@@ -9,6 +9,7 @@ import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.DualTrackBackupScheduler
+import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
 import io.cratebackup.app.data.RootShellHelper
@@ -38,6 +39,7 @@ import io.cratebackup.app.domain.FtpUiState
 import io.cratebackup.app.domain.KeepAliveConfig
 import io.cratebackup.app.domain.LanPeer
 import io.cratebackup.app.domain.LanTransferState
+import io.cratebackup.app.domain.MediaKind
 import io.cratebackup.app.domain.QrPairingPayload
 import io.cratebackup.app.domain.RestoreScope
 import io.cratebackup.app.domain.RestoreStage
@@ -694,7 +696,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     totalApps = totalItemsCount,
                     statusMessage = "正在准备备份...",
                     extendedVisualFrames = initialExtendedFrames
-                )
+                ),
+                activeBackupMainKey = null,
+                activeBackupFastTrackKeys = emptySet(),
+                extendedEstimatedSizes = emptyMap()
             )
         }
 
@@ -730,8 +735,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
             val processedBytes = AtomicLong(0L)
             val compressedBytes = AtomicLong(0L)
+            val extendedEstimatedBytes = AtomicLong(0L)
             var terminalStateWritten = false
             var mediaThumbSamplingJob: Job? = null
+            var extendedEstimateJob: Job? = null
 
             /**
              * 统一检测本批次是否已收到取消信号（内存原子标志与磁盘取消标志任一命中即生效，消除异步写文件竞态）。
@@ -752,7 +759,39 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }
 
             try {
-                // 若开启缩略图开关且选中了相册照片/视频，在后台 Dispatchers.IO 实时零落盘采样模糊缩略图帧。
+                // 若选中了扩展数据，异步估算其待备份体积（含相册照片/视频）并并入批次总计，不阻塞主备份启动。
+                if (selectedExtended.isNotEmpty()) {
+                    extendedEstimateJob = launch(Dispatchers.IO) {
+                        val sizeMap = LinkedHashMap<ExtendedDataType, Long>(selectedExtended.size)
+                        var totalExtBytes = 0L
+                        for (extType in selectedExtended) {
+                            if (isCancelRequested() || !isActive) break
+                            val est = runCatching {
+                                extendedDataBackupService.estimateSingleExtendedData(
+                                    type = extType,
+                                    rootAvailable = snapshot.rootAvailable
+                                )
+                            }.getOrNull()
+                            val bytes = est?.estimatedSizeBytes?.coerceAtLeast(0L) ?: 0L
+                            if (bytes > 0L) {
+                                sizeMap[extType] = bytes
+                                totalExtBytes += bytes
+                            }
+                        }
+                        if (totalExtBytes > 0L && !isCancelRequested() && isActive) {
+                            extendedEstimatedBytes.set(totalExtBytes)
+                            _uiState.update { state ->
+                                if (!state.activeBackup.isRunning) {
+                                    state
+                                } else {
+                                    state.copy(extendedEstimatedSizes = sizeMap.toMap())
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 若开启缩略图开关且选中了相册照片/视频，在后台 Dispatchers.IO 实时零落盘采样模糊缩略图帧（严格遵守用户排除文件夹配置）。
                 val mediaThumbTypes = if (settings.showMediaThumbnailsInAnimation) {
                     selectedExtended.filter { it == ExtendedDataType.PHOTOS || it == ExtendedDataType.VIDEOS }
                 } else {
@@ -762,11 +801,24 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     mediaThumbSamplingJob = launch(Dispatchers.IO) {
                         for (mediaType in mediaThumbTypes) {
                             if (isCancelRequested() || !isActive) break
+                            val mediaKind = when (mediaType) {
+                                ExtendedDataType.PHOTOS -> MediaKind.PHOTOS
+                                ExtendedDataType.VIDEOS -> MediaKind.VIDEOS
+                                else -> null
+                            }
+                            val excludedFolders = if (mediaKind != null) {
+                                runCatching {
+                                    ExtendedDataSourceStore.excludedMediaFolders(getApplication(), mediaKind)
+                                }.getOrDefault(emptySet())
+                            } else {
+                                emptySet()
+                            }
                             val frames = runCatching {
                                 ExtendedAnimationVisualProvider.sampleMediaStoreFrames(
                                     context = getApplication(),
                                     type = mediaType,
-                                    showThumbnails = true
+                                    showThumbnails = true,
+                                    excludedFolders = excludedFolders
                                 )
                             }.getOrElse { ExtendedAnimationVisualProvider.defaultFallbackFrames(mediaType) }
                             val stageKey = ExtendedAnimationVisualProvider.extendedStageKey(mediaType)
@@ -797,7 +849,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     (if (scope.includeApk) app.apkSizeBytes.coerceAtLeast(0L) else 0L) +
                         (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
                 }
-                val batchEstimatedTotalBytes = appEstimatedTotal
+                fun currentBatchEstimatedTotalBytes(): Long =
+                    appEstimatedTotal + extendedEstimatedBytes.get().coerceAtLeast(0L)
 
                 fun currentBatchProgressFraction(): Float {
                     // 先读取进行中项快照，再排除已终结项，确保刚完成的项目不会被重复计入进度。
@@ -869,6 +922,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
                 // 双轨并发调度：>= 100MB 大应用主线单协程顺序打包，< 100MB 小应用独立 3 线程池并发推进。
                 if (enrichedApps.isNotEmpty() && !isCancelRequested()) {
+                    val lastProgressUiEmitNanos = AtomicLong(0L)
+                    val uiEmitIntervalNanos = 40_000_000L
                     val dualTrackResult = dualTrackScheduler.execute(
                         apps = enrichedApps,
                         cancelCheck = { isCancelRequested() },
@@ -881,6 +936,20 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     maxOf(previous ?: 0f, reportedFraction)
                                 }
                             }
+                            val cancellingNow = isCancelRequested() || progressSnapshot.cancelled
+                            val nowNanos = System.nanoTime()
+                            val isBoundaryEvent = latestState == null || cancellingNow
+                            if (!isBoundaryEvent) {
+                                val prevNanos = lastProgressUiEmitNanos.get()
+                                if ((nowNanos - prevNanos) < uiEmitIntervalNanos ||
+                                    !lastProgressUiEmitNanos.compareAndSet(prevNanos, nowNanos)
+                                ) {
+                                    return@execute
+                                }
+                            } else {
+                                lastProgressUiEmitNanos.set(nowNanos)
+                            }
+
                             val appsWeightedFraction =
                                 (progressSnapshot.overallProgressFraction * enrichedApps.size) /
                                     totalItemsCount.coerceAtLeast(1)
@@ -888,31 +957,74 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             val completedSnapshot = completed.toSet() + progressSnapshot.completedKeys
                             val failedSnapshot = failed.toMap() + progressSnapshot.failedKeys
                             val finishedCount = completedSnapshot.size + failedSnapshot.size
-                            val cancellingNow = isCancelRequested() || progressSnapshot.cancelled
+                            val primaryMainApp = progressSnapshot.activeMainApp
+                            val primaryMainState = progressSnapshot.activeMainState
+                            val batchProcessedNow = processedBytes.get() + progressSnapshot.inFlightBytesProcessed
+                            val batchTotalNow = maxOf(
+                                currentBatchEstimatedTotalBytes(),
+                                processedBytes.get() + progressSnapshot.inFlightTotalBytes
+                            )
                             _uiState.update { state ->
-                                val baseState = latestState ?: state.activeBackup
+                                val prevActive = state.activeBackup
+                                // 严格分离主线大应用与快车道小应用活跃状态，避免 4 路并发工作线程互相覆写 currentApp 与 chunkIndex。
+                                val resolvedCurrentApp = when {
+                                    primaryMainApp != null -> primaryMainApp
+                                    prevActive.currentApp != null &&
+                                        prevActive.currentApp.appKey in progressSnapshot.activeFastTrackKeys -> prevActive.currentApp
+                                    latestApp != null && latestApp.appKey in progressSnapshot.activeKeys -> latestApp
+                                    else -> prevActive.currentApp
+                                }
+                                val resolvedChunkIndex = when {
+                                    primaryMainApp != null -> primaryMainState?.chunkIndex ?: prevActive.chunkIndex
+                                    else -> prevActive.chunkIndex
+                                }
+                                val resolvedStage = when {
+                                    primaryMainApp != null -> primaryMainState?.stage ?: BackupStage.SLICING
+                                    latestState != null -> latestState.stage
+                                    else -> prevActive.stage
+                                }
+                                val resolvedSpeed = when {
+                                    progressSnapshot.totalSpeedBytesPerSec > 0L -> progressSnapshot.totalSpeedBytesPerSec
+                                    primaryMainState != null && primaryMainState.speedBytesPerSec > 0L -> primaryMainState.speedBytesPerSec
+                                    latestState != null && latestState.speedBytesPerSec > 0L -> latestState.speedBytesPerSec
+                                    else -> prevActive.speedBytesPerSec
+                                }
                                 val mergedStatus = if (cancellingNow) {
                                     "正在安全取消并清理临时文件..."
                                 } else {
-                                    baseState.statusMessage.ifBlank {
+                                    val candidateMsg = primaryMainState?.statusMessage?.takeIf { it.isNotBlank() }
+                                        ?: latestState?.statusMessage?.takeIf { it.isNotBlank() }
+                                        ?: prevActive.statusMessage
+                                    candidateMsg.ifBlank {
                                         if (activeCount > 1) "正在同时打包 $activeCount 个应用…" else "正在打包…"
                                     }
                                 }
                                 state.copy(
-                                    activeBackup = baseState.copy(
+                                    activeBackup = prevActive.copy(
                                         isRunning = true,
+                                        currentApp = resolvedCurrentApp,
                                         currentIndex = (finishedCount + activeCount)
                                             .coerceIn(1, totalItemsCount),
                                         totalApps = totalItemsCount,
+                                        stage = resolvedStage,
+                                        chunkIndex = resolvedChunkIndex,
+                                        progressFraction = primaryMainState?.progressFraction
+                                            ?: latestState?.progressFraction
+                                            ?: prevActive.progressFraction,
                                         batchProgressFraction = maxOf(
-                                            state.activeBackup.batchProgressFraction,
+                                            prevActive.batchProgressFraction,
                                             maxOf(currentBatchProgressFraction(), appsWeightedFraction.coerceIn(0f, 1f))
                                         ),
+                                        bytesProcessed = maxOf(prevActive.bytesProcessed, batchProcessedNow),
+                                        totalBytes = maxOf(prevActive.totalBytes, batchTotalNow),
+                                        speedBytesPerSec = resolvedSpeed,
                                         completedPackages = completedSnapshot,
                                         failedPackages = failedSnapshot,
                                         statusMessage = mergedStatus,
-                                        extendedVisualFrames = state.activeBackup.extendedVisualFrames
-                                    )
+                                        extendedVisualFrames = prevActive.extendedVisualFrames
+                                    ),
+                                    activeBackupMainKey = progressSnapshot.activeMainTrackKey,
+                                    activeBackupFastTrackKeys = progressSnapshot.activeFastTrackKeys
                                 )
                             }
                         },
@@ -923,21 +1035,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 outcome.record != null -> {
                                     inProgressFractions.remove(key)
                                     completed.add(key)
-                                    failed.remove(key)
+                                    val hadPriorFailure = failed.remove(key) != null ||
+                                        transientFailures.remove(sessionId to key) != null
                                     processedBytes.addAndGet(outcome.sourceBytesProcessed.coerceAtLeast(0L))
                                     compressedBytes.addAndGet(outcome.record.archiveSizeBytes.coerceAtLeast(0L))
-                                    transientFailures.remove(sessionId to key)
-                                    val remainingFailures = runCatching { failureStore.remove(sessionId, key) }
-                                        .getOrElse { error ->
-                                            if (error is CancellationException) throw error
-                                            _uiState.update {
-                                                it.copy(
-                                                    toastMessage = "已完成备份，但旧失败明细暂时无法从索引移除：${error.message ?: "存储错误"}"
-                                                )
+                                    // 仅在同批次存在历史失败记录时才写盘移除，避免每个小 APK 完成都触发同步 JSON 读写与全量 pruneMissing 扫描。
+                                    if (hadPriorFailure) {
+                                        val remainingFailures = runCatching { failureStore.remove(sessionId, key) }
+                                            .getOrElse { error ->
+                                                if (error is CancellationException) throw error
+                                                _uiState.value.backupFailures
                                             }
-                                            _uiState.value.backupFailures
-                                        }
-                                    updateFailureState(mergeTransientFailures(remainingFailures))
+                                        updateFailureState(mergeTransientFailures(remainingFailures))
+                                    }
                                     syncBatchProgress()
                                 }
                                 else -> recordFailure(
@@ -947,12 +1057,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     userId = app.userId,
                                     userLabel = app.userLabel,
                                     reason = outcome.error ?: "未知错误"
-                                )
-                            }
-                            runCatching {
-                                updateArchivesState(
-                                    records = catalogStore.loadRecords(pruneMissing = true),
-                                    failures = mergeTransientFailures(failureStore.loadRecords())
                                 )
                             }
                         },
@@ -990,7 +1094,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     currentBatchProgressFraction()
                                 ),
                                 statusMessage = "已处理 $terminalItems/$totalItemsCount 项"
-                            )
+                            ),
+                            activeBackupMainKey = null,
+                            activeBackupFastTrackKeys = emptySet()
                         )
                     }
                     updateArchivesState(
@@ -1096,7 +1202,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     failedPackages = failed.toMap(),
                     cancelled = isCancelRequested(),
                     batchProcessedBytes = processed,
-                    batchTotalBytes = maxOf(processed, batchEstimatedTotalBytes),
+                    batchTotalBytes = maxOf(processed, currentBatchEstimatedTotalBytes()),
                     batchCompressedBytes = compressedBytes.get(),
                     avgSpeedBytesPerSec = if (processed > 0L) (processed / elapsedSec).toLong() else 0L,
                     fallbackState = _uiState.value.activeBackup
@@ -1105,7 +1211,14 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     catalogStore.loadRecords(pruneMissing = true),
                     mergeTransientFailures(failureStore.loadRecords())
                 )
-                _uiState.update { state -> state.copy(activeBackup = terminalState, toastMessage = terminalState.statusMessage) }
+                _uiState.update { state ->
+                    state.copy(
+                        activeBackup = terminalState,
+                        activeBackupMainKey = null,
+                        activeBackupFastTrackKeys = emptySet(),
+                        toastMessage = terminalState.statusMessage
+                    )
+                }
                 terminalStateWritten = true
                 CrateBackupWidgetProvider.requestUpdate(getApplication())
             } catch (cancel: CancellationException) {
@@ -1136,12 +1249,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             statusMessage = "备份任务中断：$reason",
                             extendedVisualFrames = emptyMap()
                         ),
+                        activeBackupMainKey = null,
+                        activeBackupFastTrackKeys = emptySet(),
                         toastMessage = "备份任务中断：$reason"
                     )
                 }
                 terminalStateWritten = true
             } finally {
                 mediaThumbSamplingJob?.cancel()
+                extendedEstimateJob?.cancel()
                 sampledExtendedFrames.clear()
                 val wasCancelled = isCancelRequested()
                 withContext(NonCancellable) {
@@ -1160,7 +1276,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     stage = if (wasCancelled) BackupStage.CANCELLED else BackupStage.FAILED,
                                     statusMessage = if (wasCancelled) "备份已取消" else "备份任务未完成",
                                     extendedVisualFrames = emptyMap()
-                                )
+                                ),
+                                activeBackupMainKey = null,
+                                activeBackupFastTrackKeys = emptySet()
                             )
                         }
                     }
@@ -1178,6 +1296,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             stage = if (wasCancelled) BackupStage.CANCELLED else BackupStage.FAILED,
                             statusMessage = if (wasCancelled) "备份已取消" else "备份任务未能完成"
                         ),
+                        activeBackupMainKey = null,
+                        activeBackupFastTrackKeys = emptySet(),
                         toastMessage = if (wasCancelled) "备份已取消" else "备份任务未能完成"
                     )
                 }
