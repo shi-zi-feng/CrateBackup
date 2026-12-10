@@ -4,8 +4,12 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,12 +17,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
@@ -26,15 +36,19 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +58,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -61,13 +78,22 @@ import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 
 /**
- * 工坊设置界面（完整适配卡通纸箱工坊与 Material Design 3 浅/深色主题）。
+ * 工坊设置界面（5 大分组卡片重构版，完整适配卡通纸箱工坊与 Material Design 3 浅/深色四态主题）。
  *
- * 性能与结构约定：
- * - 采用 [LazyColumn] 按需组合各配置卡片，避免一次性测量整页所有表单与动画节点。
- * - 仅接收设置页直接依赖的细粒度状态字段，隔离后台应用扫描与归档进度变化引发的无效重组。
+ * 分组结构：
+ * 1. **外观与体验**：界面主题风格实时切换（卡通纸箱工坊 / Material Design 3）与双色预览胶囊。
+ * 2. **权限与备份模式**：Root / Shizuku / 无 Root 模式切换、权限状态检测与 Shizuku 授权入口。
+ * 3. **存储与压缩引擎**：Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像。
+ * 4. **安全与自动化**：归档密码保护与默认口令、定时自动增量备份策略、后台保活守护与电池优化白名单。
+ * 5. **传输与高级工具**：局域网互传 / FTP / 性能压测实验室统一入口卡片。
+ *
+ * 性能与状态约定：
+ * - 采用 [LazyColumn] 并为每组设置稳定 `key` 与 `contentType`，静态分组卡片不订阅按压态动画；
+ * - 仅接收设置页直接依赖的细粒度状态字段，隔离后台扫描与进度更新导致的无效重组。
  *
  * @param settings 当前持久化的全局备份设置。
  * @param rootAvailable 当前设备是否检测到可用 Root 权限。
@@ -114,6 +140,8 @@ fun SettingsScreen(
     onOpenTransferHub: () -> Unit
 ) {
     val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
 
     var passphraseDraft by remember(settings.defaultPassphrase) {
         mutableStateOf(settings.defaultPassphrase)
@@ -137,606 +165,828 @@ fun SettingsScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(scheme.background),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item(key = "settings_header") {
-            Text(
-                text = "工坊设置",
-                style = MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-        }
-
-        // 0. 界面主题风格设置（实时热切换 卡通纸箱工坊 / Material Design 3）。
-        item(key = "settings_theme_style") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Palette,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "界面主题风格",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    AppThemeStyle.entries.forEach { style ->
-                        val selected = settings.themeStyle == style
-                        CartoonButton(
-                            text = style.label,
-                            containerColor = if (selected) {
-                                CrateColors.TapeAmber
-                            } else {
-                                CrateColors.KraftPaperSurface
-                            },
-                            modifier = Modifier.weight(1f),
-                            onClick = { onUpdateThemeStyle(style) }
-                        )
-                    }
-                }
-
+        item(key = "settings_header", contentType = "page_header") {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = if (settings.themeStyle == AppThemeStyle.MATERIAL_YOU) {
-                        "当前为 Material Design 3：Android 12+ 自动启用莫奈动态取色并跟随系统深浅色。"
-                    } else {
-                        "当前为卡通纸箱工坊：温暖牛皮纸底色与手绘墨线卡片风格。"
-                    },
+                    text = "工坊设置",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = scheme.onBackground
+                )
+                Text(
+                    text = "按功能分组管理视觉风格、权限引擎、存储策略与自动化任务",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = scheme.onSurfaceVariant
                 )
             }
         }
-        }
 
-        // 1. 备份模式设置（Root / Shizuku / 无 Root 三模式 + 授权检测）。
-        item(key = "settings_backup_mode") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "备份模式",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                    )
-                    CartoonChip(
-                        text = when {
-                            rootAvailable -> "Root 可用"
-                            shizukuGranted -> "Shizuku 已授权"
-                            shizukuAvailable -> "Shizuku 待授权"
-                            else -> "刷新权限"
-                        },
-                        icon = Icons.Rounded.Refresh,
-                        containerColor = if (rootAvailable || shizukuGranted) {
-                            CrateColors.StampGreenLight
-                        } else {
-                            CrateColors.KraftPaperSurface
-                        },
-                        onClick = {
-                            onCheckRoot()
-                            onCheckShizuku()
-                        }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CartoonButton(
-                        text = "Root",
-                        containerColor = if (settings.mode == BackupMode.ROOT) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onUpdateBackupMode(BackupMode.ROOT) }
-                    )
-                    CartoonButton(
-                        text = "Shizuku",
-                        containerColor = if (settings.mode == BackupMode.SHIZUKU) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onUpdateBackupMode(BackupMode.SHIZUKU) }
-                    )
-                    CartoonButton(
-                        text = "无 Root",
-                        containerColor = if (settings.mode == BackupMode.NON_ROOT) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                        modifier = Modifier.weight(1f),
-                        onClick = { onUpdateBackupMode(BackupMode.NON_ROOT) }
-                    )
-                }
-
-                if (settings.mode == BackupMode.SHIZUKU && shizukuAvailable && !shizukuGranted) {
-                    CartoonButton(
-                        text = "请求 Shizuku 授权",
-                        leadingIcon = Icons.Rounded.Bolt,
-                        containerColor = CrateColors.StampGreenLight,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onRequestShizukuPermission
-                    )
-                }
-
-                Text(
-                    text = when (settings.mode) {
-                        BackupMode.ROOT -> "当前为 Root 完整模式：备份应用本体、应用数据与登录状态及分身空间。"
-                        BackupMode.SHIZUKU -> "当前为 Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
-                        BackupMode.NON_ROOT -> "当前为轻享模式：备份应用安装包与可读外部文件。"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+        // ==================== 分组 1：外观与体验 ====================
+        item(key = "group_appearance", contentType = "settings_group") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroupHeader(
+                    icon = Icons.Rounded.Palette,
+                    title = "外观与体验",
+                    subtitle = "界面主题风格与实时配色预览"
                 )
-            }
-        }
-        }
-
-        // 2. 压缩模式选择（极速 / 均衡 / 省空间）。
-        item(key = "settings_compression") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "压缩模式",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                )
-                Row(
+                CartoonCard(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
                 ) {
-                    CompressionLevel.entries.forEach { level ->
-                        val selected = settings.compressionLevel == level
-                        val friendlyLabel = when (level) {
-                            CompressionLevel.FAST -> "极速"
-                            CompressionLevel.BALANCED -> "均衡"
-                            CompressionLevel.ULTRA -> "省空间"
-                        }
-                        CartoonButton(
-                            text = friendlyLabel,
-                            containerColor = if (selected) {
-                                CrateColors.TapeAmber
-                            } else {
-                                CrateColors.KraftPaperSurface
-                            },
-                            modifier = Modifier.weight(1f),
-                            onClick = { onUpdateCompressionLevel(level) }
-                        )
-                    }
-                }
-            }
-        }
-        }
-
-        // 3. 密码保护设置。
-        item(key = "settings_encryption") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurface
-                        )
-                        Column {
-                            Text(
-                                text = "密码保护",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            ThemePreviewCapsule(
+                                style = AppThemeStyle.CARTOON_CRAFT,
+                                selected = settings.themeStyle == AppThemeStyle.CARTOON_CRAFT,
+                                swatchPrimary = CrateColors.KraftPaperLight,
+                                swatchAccent = CrateColors.TapeAmber,
+                                swatchOutline = CrateColors.InkOutline,
+                                subtitle = "牛皮纸与手绘墨线",
+                                modifier = Modifier.weight(1f),
+                                onClick = { onUpdateThemeStyle(AppThemeStyle.CARTOON_CRAFT) }
                             )
-                            Text(
-                                text = "为备份文件设置加密密码，防止隐私泄露",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            ThemePreviewCapsule(
+                                style = AppThemeStyle.MATERIAL_YOU,
+                                selected = settings.themeStyle == AppThemeStyle.MATERIAL_YOU,
+                                swatchPrimary = Color(0xFF9DF2E5),
+                                swatchAccent = Color(0xFF006A60),
+                                swatchOutline = Color(0xFF4A635F),
+                                subtitle = "莫奈动态取色",
+                                modifier = Modifier.weight(1f),
+                                onClick = { onUpdateThemeStyle(AppThemeStyle.MATERIAL_YOU) }
                             )
                         }
-                    }
-                    Switch(
-                        checked = settings.encryptionEnabled,
-                        onCheckedChange = { enabled ->
-                            onUpdateEncryption(enabled, passphraseDraft)
-                        }
-                    )
-                }
 
-                if (settings.encryptionEnabled) {
-                    OutlinedTextField(
-                        value = passphraseDraft,
-                        onValueChange = { passphraseDraft = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("默认加密口令（留空则每次打包时弹窗询问）") },
-                        visualTransformation = if (passphraseVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        trailingIcon = {
-                            IconButton(onClick = { passphraseVisible = !passphraseVisible }) {
-                                Icon(
-                                    imageVector = if (passphraseVisible) {
-                                        Icons.Rounded.VisibilityOff
+                        Text(
+                            text = if (settings.themeStyle == AppThemeStyle.MATERIAL_YOU) {
+                                "当前为 Material Design 3：Android 12+ 自动启用莫奈动态取色并跟随系统浅/深色。"
+                            } else {
+                                "当前为卡通纸箱工坊：温暖牛皮纸与深胡桃木纸箱双态自适应配色。"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // ==================== 分组 2：权限与备份模式 ====================
+        item(key = "group_permissions", contentType = "settings_group") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroupHeader(
+                    icon = Icons.Rounded.AdminPanelSettings,
+                    title = "权限与备份模式",
+                    subtitle = "切换打包提权方式并检测 Root / Shizuku 环境"
+                )
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "运行模式",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                color = scheme.onSurface
+                            )
+                            CartoonChip(
+                                text = "重新检测",
+                                icon = Icons.Rounded.Refresh,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                onClick = {
+                                    onCheckRoot()
+                                    onCheckShizuku()
+                                }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CartoonButton(
+                                text = "Root",
+                                containerColor = if (settings.mode == BackupMode.ROOT) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.ROOT) }
+                            )
+                            CartoonButton(
+                                text = "Shizuku",
+                                containerColor = if (settings.mode == BackupMode.SHIZUKU) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.SHIZUKU) }
+                            )
+                            CartoonButton(
+                                text = "无 Root",
+                                containerColor = if (settings.mode == BackupMode.NON_ROOT) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.NON_ROOT) }
+                            )
+                        }
+
+                        Text(
+                            text = when (settings.mode) {
+                                BackupMode.ROOT -> "Root 完整模式：备份应用本体、私有数据与登录状态及多用户分身。"
+                                BackupMode.SHIZUKU -> "Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
+                                BackupMode.NON_ROOT -> "无 Root 轻享模式：备份应用安装包与可读外部文件。"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant
+                        )
+
+                        SettingsGroupDivider()
+
+                        // 权限实时状态胶囊行。
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CartoonChip(
+                                text = if (rootAvailable) "Root 已就绪" else "Root 未检测",
+                                containerColor = if (rootAvailable) {
+                                    CrateColors.StampGreenLight
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                onClick = onCheckRoot
+                            )
+                            CartoonChip(
+                                text = when {
+                                    shizukuGranted -> "Shizuku 已授权"
+                                    shizukuAvailable -> "Shizuku 待授权"
+                                    else -> "Shizuku 未运行"
+                                },
+                                containerColor = if (shizukuGranted) {
+                                    CrateColors.StampGreenLight
+                                } else if (shizukuAvailable) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                onClick = {
+                                    if (shizukuAvailable && !shizukuGranted) {
+                                        onRequestShizukuPermission()
                                     } else {
-                                        Icons.Rounded.Visibility
+                                        onCheckShizuku()
+                                    }
+                                }
+                            )
+                        }
+
+                        if (shizukuAvailable && !shizukuGranted) {
+                            CartoonButton(
+                                text = "立即请求 Shizuku 授权",
+                                leadingIcon = Icons.Rounded.Bolt,
+                                containerColor = CrateColors.StampGreenLight,
+                                modifier = Modifier.fillMaxWidth(),
+                                shadowOffset = 2.dp,
+                                onClick = onRequestShizukuPermission
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== 分组 3：存储与压缩引擎 ====================
+        item(key = "group_storage_engine", contentType = "settings_group") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroupHeader(
+                    icon = Icons.Rounded.Storage,
+                    title = "存储与压缩引擎",
+                    subtitle = "Zstandard 压缩、BLAKE3 增量、块级去重与归档目录"
+                )
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // 3.1 压缩等级选择。
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "压缩等级",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                color = scheme.onSurface
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CompressionLevel.entries.forEach { level ->
+                                    val selected = settings.compressionLevel == level
+                                    val friendlyLabel = when (level) {
+                                        CompressionLevel.FAST -> "极速"
+                                        CompressionLevel.BALANCED -> "均衡"
+                                        CompressionLevel.ULTRA -> "省空间"
+                                    }
+                                    CartoonButton(
+                                        text = friendlyLabel,
+                                        containerColor = if (selected) {
+                                            CrateColors.TapeAmber
+                                        } else {
+                                            CrateColors.KraftPaperSurface
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shadowOffset = 2.dp,
+                                        onClick = { onUpdateCompressionLevel(level) }
+                                    )
+                                }
+                            }
+                        }
+
+                        SettingsGroupDivider()
+
+                        // 3.2 BLAKE3 智能增量备份。
+                        SettingsSwitchRow(
+                            title = "BLAKE3 智能增量备份",
+                            subtitle = "仅打包新增或变动文件并跳过未改动数据，还原时自动合并",
+                            checked = settings.incrementalEnabled,
+                            onCheckedChange = onUpdateIncrementalEnabled
+                        )
+
+                        SettingsGroupDivider()
+
+                        // 3.3 CDC 块级去重仓与冗余清理。
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SettingsSwitchRow(
+                                title = "省空间块级去重仓 (CDC)",
+                                subtitle = "多版本与多应用共享相同数据块，显著降低本地存储占用",
+                                checked = settings.cdcDedupeEnabled,
+                                onCheckedChange = onUpdateCdcDedupeEnabled
+                            )
+                            CartoonButton(
+                                text = "清理冗余数据块",
+                                leadingIcon = Icons.Rounded.CleaningServices,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                shadowOffset = 2.dp,
+                                onClick = onPruneCdcVault
+                            )
+                        }
+
+                        SettingsGroupDivider()
+
+                        // 3.4 系统应用显示开关。
+                        SettingsSwitchRow(
+                            title = "显示系统应用",
+                            subtitle = "开启后应用选择列表将包含系统预装应用",
+                            checked = settings.includeSystemApps,
+                            onCheckedChange = onUpdateIncludeSystemApps
+                        )
+
+                        SettingsGroupDivider()
+
+                        // 3.5 备份目录与 SAF 镜像选择器。
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "备份目录与 SAF 镜像",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                color = scheme.onSurface
+                            )
+                            Text(
+                                text = settings.backupDirTreeUri ?: settings.backupDirPath.ifBlank {
+                                    "默认应用外部专属归档目录"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            CartoonButton(
+                                text = "选择自定义目录",
+                                leadingIcon = Icons.Rounded.FolderOpen,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                shadowOffset = 2.dp,
+                                onClick = { dirPicker.launch(null) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // ==================== 分组 4：安全与自动化 ====================
+        item(key = "group_security_automation", contentType = "settings_group") {
+            val sched = settings.scheduleConfig
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroupHeader(
+                    icon = Icons.Rounded.Security,
+                    title = "安全与自动化",
+                    subtitle = "归档加密口令、定时增量策略与后台保活守护"
+                )
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // 4.1 归档密码保护与默认口令。
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Lock,
+                                title = "归档密码保护",
+                                subtitle = "启用 ChaCha20-Poly1305 加密，防止归档隐私泄露",
+                                checked = settings.encryptionEnabled,
+                                onCheckedChange = { enabled ->
+                                    onUpdateEncryption(enabled, passphraseDraft)
+                                }
+                            )
+                            if (settings.encryptionEnabled) {
+                                OutlinedTextField(
+                                    value = passphraseDraft,
+                                    onValueChange = { passphraseDraft = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true,
+                                    label = { Text("默认加密口令（留空则打包时弹窗询问）") },
+                                    visualTransformation = if (passphraseVisible) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
                                     },
-                                    contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    trailingIcon = {
+                                        IconButton(onClick = { passphraseVisible = !passphraseVisible }) {
+                                            Icon(
+                                                imageVector = if (passphraseVisible) {
+                                                    Icons.Rounded.VisibilityOff
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
+                                            )
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(14.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedBorderColor = scheme.primary,
+                                        unfocusedBorderColor = scheme.outlineVariant
+                                    )
+                                )
+                                CartoonButton(
+                                    text = "保存默认口令",
+                                    leadingIcon = Icons.Rounded.Save,
+                                    containerColor = CrateColors.KraftPaperSurface,
+                                    shadowOffset = 2.dp,
+                                    onClick = { onUpdateEncryption(true, passphraseDraft) }
                                 )
                             }
-                        },
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
-                        )
-                    )
-                    CartoonButton(
-                        text = "保存默认口令",
-                        leadingIcon = Icons.Rounded.Save,
-                        containerColor = CrateColors.KraftPaperSurface,
-                        onClick = { onUpdateEncryption(true, passphraseDraft) }
-                    )
+                        }
+
+                        SettingsGroupDivider()
+
+                        // 4.2 定时自动增量备份策略。
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Schedule,
+                                title = "定时自动增量备份",
+                                subtitle = "按条件静默执行增量备份并清理过期未锁定快照",
+                                checked = sched.enabled,
+                                onCheckedChange = { onUpdateScheduleConfig(sched.copy(enabled = it)) }
+                            )
+                            if (sched.enabled) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CartoonChip(
+                                        text = "仅充电",
+                                        containerColor = if (sched.requireCharging) {
+                                            CrateColors.TapeAmber
+                                        } else {
+                                            CrateColors.KraftPaperSurface
+                                        },
+                                        onClick = {
+                                            onUpdateScheduleConfig(sched.copy(requireCharging = !sched.requireCharging))
+                                        }
+                                    )
+                                    CartoonChip(
+                                        text = "仅 Wi-Fi",
+                                        containerColor = if (sched.requireWifi) {
+                                            CrateColors.TapeAmber
+                                        } else {
+                                            CrateColors.KraftPaperSurface
+                                        },
+                                        onClick = {
+                                            onUpdateScheduleConfig(sched.copy(requireWifi = !sched.requireWifi))
+                                        }
+                                    )
+                                    CartoonChip(
+                                        text = "仅夜间",
+                                        containerColor = if (sched.nightOnly) {
+                                            CrateColors.TapeAmber
+                                        } else {
+                                            CrateColors.KraftPaperSurface
+                                        },
+                                        onClick = {
+                                            onUpdateScheduleConfig(sched.copy(nightOnly = !sched.nightOnly))
+                                        }
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "保留最近份数：",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                    listOf(3, 5, 10).forEach { keep ->
+                                        CartoonChip(
+                                            text = "${keep}份",
+                                            containerColor = if (sched.maxRetainedSnapshots == keep) {
+                                                CrateColors.TapeAmber
+                                            } else {
+                                                CrateColors.KraftPaperSurface
+                                            },
+                                            onClick = {
+                                                onUpdateScheduleConfig(sched.copy(maxRetainedSnapshots = keep))
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SettingsGroupDivider()
+
+                        // 4.3 后台保活守护与电池优化白名单。
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SettingsSwitchRow(
+                                icon = Icons.Rounded.Shield,
+                                title = "后台保活守护通知",
+                                subtitle = "防止大文件打包与夜间定时任务被系统冻结或回收",
+                                checked = settings.keepAliveConfig.enabled,
+                                onCheckedChange = onUpdateKeepAliveEnabled
+                            )
+                            CartoonButton(
+                                text = if (batteryOptimizationIgnored) {
+                                    "已加入电池优化白名单"
+                                } else {
+                                    "申请忽略电池优化白名单"
+                                },
+                                leadingIcon = Icons.Rounded.BatteryChargingFull,
+                                enabled = !batteryOptimizationIgnored,
+                                containerColor = if (batteryOptimizationIgnored) {
+                                    CrateColors.StampGreenLight
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                shadowOffset = 2.dp,
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            BatteryOptimizationHelper.buildIgnoreBatteryOptimizationIntent(context)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
-        }
 
-        // 4. 备份存放目录与 SAF 目录选择器。
-        item(key = "settings_backup_dir") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
+        // ==================== 分组 5：传输与高级工具 ====================
+        item(key = "group_transfer_tools", contentType = "settings_group") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "备份存放目录",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                SettingsGroupHeader(
+                    icon = Icons.Rounded.SwapHoriz,
+                    title = "传输与高级工具",
+                    subtitle = "局域网互传、FTP / NAS 远程同步与性能压测"
                 )
-                Text(
-                    text = settings.backupDirTreeUri ?: settings.backupDirPath.ifBlank {
-                        "默认应用外部专属归档目录"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                CartoonButton(
-                    text = "选择自定义目录",
-                    leadingIcon = Icons.Rounded.FolderOpen,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = { dirPicker.launch(null) }
-                )
-            }
-        }
-        }
-
-        // 4.5. 智能增量备份开关与局域网/FTP 传输入口。
-        item(key = "settings_incremental") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "智能增量备份",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                    )
-                    Text(
-                        text = "仅打包新增或变动文件并跳过未改动数据，还原时自动合并",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(
-                    checked = settings.incrementalEnabled,
-                    onCheckedChange = onUpdateIncrementalEnabled
-                )
-            }
-        }
-        }
-
-        item(key = "settings_transfer_hub") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            onClick = onOpenTransferHub,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
-                    )
-                    Column {
-                        Text(
-                            text = "局域网与 FTP 传输",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                        )
-                        Text(
-                            text = "局域网自动发现互传 · FTP 远程备份",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                CartoonChip(text = "进入", containerColor = CrateColors.TapeAmber)
-            }
-        }
-        }
-
-        // 4.6. 省空间块级去重仓设置。
-        item(key = "settings_cdc_dedupe") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
+                CartoonCard(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "省空间块级去重仓",
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                        )
-                        Text(
-                            text = "多版本与多应用共享相同数据块，大幅节省存储占用",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.cdcDedupeEnabled,
-                        onCheckedChange = onUpdateCdcDedupeEnabled
-                    )
-                }
-                CartoonButton(
-                    text = "清理冗余数据块",
-                    leadingIcon = Icons.Rounded.CleaningServices,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = onPruneCdcVault
-                )
-            }
-        }
-        }
-
-        // 4.7. 定时自动增量备份策略卡片。
-        item(key = "settings_schedule") {
-        val sched = settings.scheduleConfig
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    containerColor = CrateColors.CreamCard,
+                    onClick = onOpenTransferHub,
+                    contentPadding = PaddingValues(14.dp)
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Rounded.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Column {
-                            Text(
-                                text = "定时自动增量备份",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                            )
-                            Text(
-                                text = "自动定时增量备份并清理过期未锁定快照",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(semantics.cyanContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.SwapHoriz,
+                                    contentDescription = null,
+                                    tint = semantics.onCyanContainer,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "传输中心与性能压测实验室",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = scheme.onSurface
+                                )
+                                Text(
+                                    text = "局域网自动发现互传 · FTP / WebDAV / SMB · Rust 引擎压测",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant
+                                )
+                            }
                         }
-                    }
-                    Switch(
-                        checked = sched.enabled,
-                        onCheckedChange = { onUpdateScheduleConfig(sched.copy(enabled = it)) }
-                    )
-                }
-
-                if (sched.enabled) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        CartoonChip(
-                            text = "仅充电",
-                            containerColor = if (sched.requireCharging) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                            onClick = { onUpdateScheduleConfig(sched.copy(requireCharging = !sched.requireCharging)) }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "进入传输与高级工具",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
-                        CartoonChip(
-                            text = "仅 Wi-Fi",
-                            containerColor = if (sched.requireWifi) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                            onClick = { onUpdateScheduleConfig(sched.copy(requireWifi = !sched.requireWifi)) }
-                        )
-                        CartoonChip(
-                            text = "仅夜间",
-                            containerColor = if (sched.nightOnly) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                            onClick = { onUpdateScheduleConfig(sched.copy(nightOnly = !sched.nightOnly)) }
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "保留最近份数：",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        listOf(3, 5, 10).forEach { keep ->
-                            CartoonChip(
-                                text = "${keep}份",
-                                containerColor = if (sched.maxRetainedSnapshots == keep) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                                onClick = { onUpdateScheduleConfig(sched.copy(maxRetainedSnapshots = keep)) }
-                            )
-                        }
                     }
                 }
             }
         }
-        }
 
-        // 4.8. 后台保活与电池优化设置卡片。
-        item(key = "settings_keep_alive") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Column {
-                            Text(
-                                text = "后台保活守护通知",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                            )
-                            Text(
-                                text = "防止大文件打包与夜间定时任务被系统终止",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Switch(
-                        checked = settings.keepAliveConfig.enabled,
-                        onCheckedChange = onUpdateKeepAliveEnabled
-                    )
-                }
-                CartoonButton(
-                    text = if (batteryOptimizationIgnored) "已加入电池优化白名单" else "申请忽略电池优化白名单",
-                    leadingIcon = Icons.Rounded.BatteryChargingFull,
-                    enabled = !batteryOptimizationIgnored,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = {
-                        runCatching {
-                            context.startActivity(
-                                BatteryOptimizationHelper.buildIgnoreBatteryOptimizationIntent(context)
-                            )
-                        }
-                    }
-                )
-            }
-        }
-        }
-
-        // 5. 应用扫描过滤开关。
-        item(key = "settings_system_apps") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.CreamCard,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Row(
+        // 底部简洁版本信息页脚。
+        item(key = "settings_footer", contentType = "footer") {
+            CartoonCard(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                containerColor = CrateColors.KraftPaperSurface,
+                contentPadding = PaddingValues(14.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "显示系统应用",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                        text = "CrateBackup v1.0",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface
                     )
                     Text(
-                        text = "开启后应用选择列表将包含系统预装应用",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "高级备份 · 安全、极速、温暖的本地备份工坊",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant
                     )
                 }
-                Switch(
-                    checked = settings.includeSystemApps,
-                    onCheckedChange = onUpdateIncludeSystemApps
-                )
             }
         }
-        }
 
-        // 6. 底部简洁版本信息页脚。
-        item(key = "settings_footer") {
-        CartoonCard(
-            modifier = Modifier.fillMaxWidth(),
-            containerColor = CrateColors.KraftPaperSurface,
-            contentPadding = PaddingValues(14.dp)
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "CrateBackup v1.0",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Text(
-                    text = "高级备份 · 安全、极速、温暖的本地备份工坊",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-        }
-
-        item(key = "settings_bottom_spacer") {
+        item(key = "settings_bottom_spacer", contentType = "spacer") {
             Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+/**
+ * 设置页 5 大分组统一的分类小标题（图标徽章 + 分组主标题 + 简短说明）。
+ *
+ * @param icon 分组矢量图标。
+ * @param title 分组中文名称。
+ * @param subtitle 分组简短说明。
+ */
+@Composable
+private fun SettingsGroupHeader(
+    icon: ImageVector,
+    title: String,
+    subtitle: String
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(scheme.primaryContainer),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = scheme.onPrimaryContainer,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    color = scheme.onBackground,
+                    fontWeight = FontWeight.Black
+                )
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/**
+ * 分组卡片内部各项之间的柔和水平分割线。
+ */
+@Composable
+private fun SettingsGroupDivider() {
+    HorizontalDivider(
+        thickness = 0.8.dp,
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+    )
+}
+
+/**
+ * 分组卡片内标准的「标题 + 说明 + Switch」紧凑配置行。
+ *
+ * @param title 配置项主标题。
+ * @param subtitle 配置项功能说明。
+ * @param checked 当前开关状态。
+ * @param onCheckedChange 开关切换回调。
+ * @param icon 可选前置矢量图标。
+ */
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    icon: ImageVector? = null
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = scheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium.copy(
+                        color = scheme.onSurface,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant
+                )
+            }
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange
+        )
+    }
+}
+
+/**
+ * 外观与体验分组中的主题风格直观预览胶囊（含双色色板缩略图与选中勾选标识）。
+ *
+ * @param style 主题风格枚举。
+ * @param selected 当前是否已激活该主题。
+ * @param swatchPrimary 主表面预览色。
+ * @param swatchAccent 强调色预览点。
+ * @param swatchOutline 描边色预览。
+ * @param subtitle 主题风格短说明。
+ * @param modifier 外部布局修饰符。
+ * @param onClick 切换该主题回调。
+ */
+@Composable
+private fun ThemePreviewCapsule(
+    style: AppThemeStyle,
+    selected: Boolean,
+    swatchPrimary: Color,
+    swatchAccent: Color,
+    swatchOutline: Color,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val shape = RoundedCornerShape(14.dp)
+    val bg = if (selected) semantics.accentContainer.copy(alpha = if (isMd3) 0.72f else 0.9f) else scheme.surfaceContainer
+    val fg = if (selected) semantics.onAccentContainer else scheme.onSurface
+    val border = if (selected) {
+        BorderStroke(2.dp, scheme.primary)
+    } else {
+        BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.65f))
+    }
+
+    Surface(
+        modifier = modifier
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = bg,
+        border = border
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(swatchPrimary)
+                            .border(1.dp, swatchOutline, CircleShape)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(swatchAccent)
+                            .border(1.dp, swatchOutline, CircleShape)
+                    )
+                }
+                if (selected) {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(scheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "已选中",
+                            tint = scheme.onPrimary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = style.label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    color = fg,
+                    fontWeight = FontWeight.ExtraBold
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) fg.copy(alpha = 0.82f) else scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
