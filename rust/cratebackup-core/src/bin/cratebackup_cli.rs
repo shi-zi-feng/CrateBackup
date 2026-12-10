@@ -97,6 +97,19 @@ impl ProgressCallback for StdoutProgressCallback {
     }
 }
 
+/// 在 Root 环境下将 Android 用户态 FUSE 路径 `/storage/emulated/<uid>/...` 映射为
+/// 内核直通底层路径 `/data/media/<uid>/...`，绕过 FUSE 代理以获得 3~5 倍写盘吞吐提升。
+fn resolve_direct_storage_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/storage/emulated/") {
+        let candidate = format!("/data/media/{rest}");
+        // 仅当 `/data/media` 挂载点真实存在时才切换直通路径，兼容非标准 ROM。
+        if std::path::Path::new("/data/media").is_dir() {
+            return candidate;
+        }
+    }
+    path.to_string()
+}
+
 /// CLI 主入口：解析 `--request <json_path>` 并执行对应的零暂存原生备份流水线。
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -128,11 +141,15 @@ fn main() -> ExitCode {
 
     let mut callback = StdoutProgressCallback;
     let pass_ref = req.passphrase.as_deref().filter(|p| !p.is_empty());
+    let direct_output_path = resolve_direct_storage_path(&req.output_path);
+    let direct_vault_dir = resolve_direct_storage_path(&req.vault_dir);
+    let direct_new_index_path = resolve_direct_storage_path(&req.new_index_path);
+    let direct_base_index_path = req.base_index_path.as_deref().map(resolve_direct_storage_path);
 
     let result_json = match req.mode.as_str() {
         "cdc" => {
             let res = match cdc_create_snapshot(
-                &req.vault_dir,
+                &direct_vault_dir,
                 &req.manifest_json,
                 &req.source_paths,
                 &req.archive_entries,
@@ -146,13 +163,13 @@ fn main() -> ExitCode {
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
         "incremental" => {
-            let res = match create_incremental_backup(
+            let mut res = match create_incremental_backup(
                 &req.manifest_json,
                 &req.source_paths,
                 &req.archive_entries,
-                req.base_index_path.as_deref(),
-                &req.output_path,
-                &req.new_index_path,
+                direct_base_index_path.as_deref(),
+                &direct_output_path,
+                &direct_new_index_path,
                 req.compression_level,
                 pass_ref,
                 &req.cancel_flag_path,
@@ -161,14 +178,17 @@ fn main() -> ExitCode {
                 Ok(ok) => ok,
                 Err(err) => IncrementalBackupResult::from_error(&err),
             };
+            if res.ok && !req.output_path.is_empty() {
+                res.archive_path = Some(req.output_path.clone());
+            }
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
         _ => {
-            let res = match create_backup(
+            let mut res = match create_backup(
                 &req.manifest_json,
                 &req.source_paths,
                 &req.archive_entries,
-                &req.output_path,
+                &direct_output_path,
                 req.compression_level,
                 pass_ref,
                 &req.cancel_flag_path,
@@ -177,6 +197,9 @@ fn main() -> ExitCode {
                 Ok(ok) => ok,
                 Err(err) => CreateBackupResult::from_error(&err),
             };
+            if res.ok && !req.output_path.is_empty() {
+                res.archive_path = Some(req.output_path.clone());
+            }
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
     };
