@@ -9,20 +9,64 @@ import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.GalleryManifest
+import io.cratebackup.app.domain.GalleryManifestFolderEntry
+import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CancellationException
-import org.json.JSONObject
 
+/**
+ * 扩展目录或相册媒体备份/恢复的内部结果模型。
+ *
+ * @property success 本次操作是否成功。
+ * @property itemCount 处理成功的文件条目数。
+ * @property message 面向用户的中文结果说明。
+ */
 internal data class ExtendedContentResult(
     val success: Boolean,
     val itemCount: Int,
     val message: String
 )
 
-/** 将用户选择的文档文件夹与相册媒体拷入或还原出扩展数据归档。 */
+/**
+ * 用户自定义 SAF 目录（笔记/录音）的文件数与字节数统计结果。
+ *
+ * @property configured 是否已选择来源文件夹。
+ * @property readable 已选来源文件夹当前是否仍具备读取权限。
+ * @property fileCount 统计到的常规文件总数。
+ * @property totalSizeBytes 统计到的文件总字节数。
+ * @property displayName 来源文件夹展示名。
+ */
+internal data class SelectedFolderEstimate(
+    val configured: Boolean,
+    val readable: Boolean,
+    val fileCount: Int,
+    val totalSizeBytes: Long,
+    val displayName: String = ""
+)
+
+/**
+ * 将用户选择的文档文件夹与相册照片/视频拷入或还原出扩展数据归档。
+ *
+ * 支持按「相册照片」([MediaKind.PHOTOS]) 与「相册视频」([MediaKind.VIDEOS]) 独立备份与恢复，
+ * 严格遵循用户在 [ExtendedDataSourceStore] 或显式参数中指定的文件夹勾选范围，
+ * 并在 `extended/gallery/gallery_manifest.json` 中记录完整文件夹路径结构（显式 UTF-8）。
+ */
 internal object ExtendedArchiveContent {
+    private const val GALLERY_MANIFEST_FILE_NAME = "gallery_manifest.json"
+    private const val MAX_SAF_ESTIMATE_FILES = 10_000
+
+    /**
+     * 备份用户通过 SAF 选择的笔记或录音来源文件夹到 `<extendedDir>/<notes|recordings>/`。
+     *
+     * @param context 应用上下文。
+     * @param type 目标类型（[ExtendedDataType.NOTES] 或 [ExtendedDataType.RECORDINGS]）。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 结构化备份结果。
+     */
     fun backupSelectedFolder(
         context: Context,
         type: ExtendedDataType,
@@ -45,6 +89,74 @@ internal object ExtendedArchiveContent {
         return ExtendedContentResult(true, count, "已备份 $count 个${type.label}文件")
     }
 
+    /**
+     * 估算用户通过 SAF 选择的笔记或录音文件夹中的文件数量与总字节大小。
+     *
+     * 为避免超深或超大 SAF 目录阻塞统计，设置最大遍历上限 [MAX_SAF_ESTIMATE_FILES]。
+     *
+     * @param context 应用上下文。
+     * @param type 目标类型（[ExtendedDataType.NOTES] 或 [ExtendedDataType.RECORDINGS]）。
+     * @return 目录估算结果 [SelectedFolderEstimate]。
+     */
+    fun estimateSelectedFolder(
+        context: Context,
+        type: ExtendedDataType
+    ): SelectedFolderEstimate {
+        val displayName = ExtendedDataSourceStore.displayName(context, type).orEmpty()
+        val sourceUri = ExtendedDataSourceStore.treeUri(context, type)
+            ?: return SelectedFolderEstimate(
+                configured = false,
+                readable = false,
+                fileCount = 0,
+                totalSizeBytes = 0L,
+                displayName = displayName
+            )
+        val source = runCatching { DocumentFile.fromTreeUri(context, sourceUri) }.getOrNull()
+        if (source == null || !source.canRead()) {
+            return SelectedFolderEstimate(
+                configured = true,
+                readable = false,
+                fileCount = 0,
+                totalSizeBytes = 0L,
+                displayName = displayName
+            )
+        }
+
+        var count = 0
+        var totalBytes = 0L
+        val stack = ArrayDeque<DocumentFile>()
+        stack.addLast(source)
+        while (stack.isNotEmpty() && count < MAX_SAF_ESTIMATE_FILES) {
+            val current = stack.removeLast()
+            val children = runCatching { current.listFiles() }.getOrDefault(emptyArray())
+            for (child in children) {
+                if (count >= MAX_SAF_ESTIMATE_FILES) break
+                if (child.isDirectory) {
+                    stack.addLast(child)
+                } else if (child.isFile) {
+                    count++
+                    totalBytes += child.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        return SelectedFolderEstimate(
+            configured = true,
+            readable = true,
+            fileCount = count,
+            totalSizeBytes = totalBytes,
+            displayName = displayName.ifBlank { source.name.orEmpty() }
+        )
+    }
+
+    /**
+     * 从归档恢复用户之前备份的笔记或录音文件夹到公共媒体目录。
+     *
+     * @param context 应用上下文。
+     * @param type 目标类型（[ExtendedDataType.NOTES] 或 [ExtendedDataType.RECORDINGS]）。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 结构化恢复结果。
+     */
     fun restoreSelectedFolder(
         context: Context,
         type: ExtendedDataType,
@@ -82,6 +194,484 @@ internal object ExtendedArchiveContent {
         }
     }
 
+    /**
+     * 独立备份「相册照片」([MediaKind.PHOTOS])，严格仅备份已勾选文件夹并更新 `gallery_manifest.json`。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param selectedFolders 可选显式白名单文件夹相对路径集合；为 `null` 时自动按 [ExtendedDataSourceStore] 排除集过滤。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 照片备份结果。
+     */
+    fun backupPhotos(
+        context: Context,
+        extendedDir: File,
+        selectedFolders: Set<String>? = null,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult = backupMediaKind(
+        context = context,
+        kind = MediaKind.PHOTOS,
+        extendedDir = extendedDir,
+        selectedFolders = selectedFolders,
+        shouldCancel = shouldCancel
+    )
+
+    /**
+     * 独立备份「相册视频」([MediaKind.VIDEOS])，严格仅备份已勾选文件夹并更新 `gallery_manifest.json`。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param selectedFolders 可选显式白名单文件夹相对路径集合；为 `null` 时自动按 [ExtendedDataSourceStore] 排除集过滤。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 视频备份结果。
+     */
+    fun backupVideos(
+        context: Context,
+        extendedDir: File,
+        selectedFolders: Set<String>? = null,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult = backupMediaKind(
+        context = context,
+        kind = MediaKind.VIDEOS,
+        extendedDir = extendedDir,
+        selectedFolders = selectedFolders,
+        shouldCancel = shouldCancel
+    )
+
+    /**
+     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的相册全量备份入口。
+     *
+     * 分别按当前授权范围与已勾选文件夹备份照片和视频，并将双分类目录明细合并写入 `gallery_manifest.json`。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 合并后的相册备份结果。
+     */
+    fun backupGallery(
+        context: Context,
+        extendedDir: File,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult {
+        checkCancelled(shouldCancel)
+        val canReadImages = canReadVisualMedia(context, images = true)
+        val canReadVideos = canReadVisualMedia(context, images = false)
+        if (!canReadImages && !canReadVideos) {
+            return ExtendedContentResult(false, 0, "请先授予照片或视频访问权限")
+        }
+
+        val photoRes = if (canReadImages) {
+            backupPhotos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel)
+        } else {
+            ExtendedContentResult(false, 0, "")
+        }
+        val videoRes = if (canReadVideos) {
+            backupVideos(context, extendedDir, selectedFolders = null, shouldCancel = shouldCancel)
+        } else {
+            ExtendedContentResult(false, 0, "")
+        }
+        val total = photoRes.itemCount + videoRes.itemCount
+        if (total == 0 && !photoRes.success && !videoRes.success) {
+            val fallbackMsg = listOf(photoRes.message, videoRes.message)
+                .filter { it.isNotBlank() }
+                .joinToString("；")
+                .ifBlank { "当前授权或已选文件夹中没有可备份的照片或视频" }
+            return ExtendedContentResult(false, 0, fallbackMsg)
+        }
+        val detail = buildList {
+            if (canReadImages) add("照片 ${photoRes.itemCount} 张")
+            if (canReadVideos) add("视频 ${videoRes.itemCount} 个")
+        }.joinToString("，")
+        return ExtendedContentResult(true, total, "已备份 $detail（按已选文件夹与授权范围）")
+    }
+
+    /**
+     * 独立恢复归档中的「相册照片」，支持按可选文件夹白名单细选恢复。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部照片文件夹）。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 照片恢复结果。
+     */
+    fun restorePhotos(
+        context: Context,
+        extendedDir: File,
+        selectedFolders: Set<String>? = null,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult {
+        checkCancelled(shouldCancel)
+        val photosDir = File(File(extendedDir, "gallery"), MediaKind.PHOTOS.archiveSubDir)
+        if (!photosDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有相册照片")
+        val targetFiles = collectRestorableMediaFiles(photosDir, selectedFolders, shouldCancel)
+        if (targetFiles.isEmpty()) {
+            return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的照片")
+        }
+        val restored = copyFilesToMediaStore(
+            context = context,
+            sourceDirectory = photosDir,
+            target = RestoreTarget(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                "${Environment.DIRECTORY_PICTURES}/CrateBackup/Restored"
+            ),
+            shouldCancel = shouldCancel,
+            explicitFiles = targetFiles
+        )
+        return ExtendedContentResult(true, restored, "已恢复相册照片 $restored 张")
+    }
+
+    /**
+     * 独立恢复归档中的「相册视频」，支持按可选文件夹白名单细选恢复。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部视频文件夹）。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 视频恢复结果。
+     */
+    fun restoreVideos(
+        context: Context,
+        extendedDir: File,
+        selectedFolders: Set<String>? = null,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult {
+        checkCancelled(shouldCancel)
+        val videosDir = File(File(extendedDir, "gallery"), MediaKind.VIDEOS.archiveSubDir)
+        if (!videosDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有相册视频")
+        val targetFiles = collectRestorableMediaFiles(videosDir, selectedFolders, shouldCancel)
+        if (targetFiles.isEmpty()) {
+            return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的视频")
+        }
+        val restored = copyFilesToMediaStore(
+            context = context,
+            sourceDirectory = videosDir,
+            target = RestoreTarget(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "${Environment.DIRECTORY_MOVIES}/CrateBackup/Restored"
+            ),
+            shouldCancel = shouldCancel,
+            explicitFiles = targetFiles
+        )
+        return ExtendedContentResult(true, restored, "已恢复相册视频 $restored 个")
+    }
+
+    /**
+     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的相册恢复入口。
+     *
+     * @param context 应用上下文。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 恢复结果。
+     */
+    fun restoreGallery(
+        context: Context,
+        extendedDir: File,
+        shouldCancel: () -> Boolean = { false }
+    ): ExtendedContentResult {
+        checkCancelled(shouldCancel)
+        val galleryDir = File(extendedDir, "gallery")
+        if (!galleryDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有照片或视频")
+
+        val photos = File(galleryDir, MediaKind.PHOTOS.archiveSubDir)
+        val videos = File(galleryDir, MediaKind.VIDEOS.archiveSubDir)
+        val imageCount = if (photos.isDirectory) {
+            copyFilesToMediaStore(
+                context,
+                photos,
+                RestoreTarget(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_PICTURES}/CrateBackup/Restored"
+                ),
+                shouldCancel
+            )
+        } else 0
+        val videoCount = if (videos.isDirectory) {
+            copyFilesToMediaStore(
+                context,
+                videos,
+                RestoreTarget(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MOVIES}/CrateBackup/Restored"
+                ),
+                shouldCancel
+            )
+        } else 0
+        val total = imageCount + videoCount
+        if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的照片或视频")
+        return ExtendedContentResult(true, total, "已恢复照片 $imageCount 张、视频 $videoCount 个")
+    }
+
+    /**
+     * 读取归档中 `extended/gallery/gallery_manifest.json` 清单文件（显式 UTF-8）。
+     *
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @return 解析成功的 [GalleryManifest]，不存在或损坏时返回 `null`。
+     */
+    fun readGalleryManifest(extendedDir: File): GalleryManifest? {
+        val manifestFile = File(File(extendedDir, "gallery"), GALLERY_MANIFEST_FILE_NAME)
+        if (!manifestFile.exists() || !manifestFile.isFile) return null
+        return runCatching {
+            GalleryManifest.fromJsonString(manifestFile.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    /**
+     * 检查当前进程是否具备读取任意视觉媒体（照片或视频）的权限。
+     *
+     * @param context 应用上下文。
+     * @return 允许读取照片或视频任一项时返回 `true`。
+     */
+    fun hasVisualReadPermission(context: Context): Boolean =
+        canReadVisualMedia(context, images = true) || canReadVisualMedia(context, images = false)
+
+    /**
+     * 检查当前进程是否具备读取指定媒体分类（照片或视频）的权限。
+     *
+     * @param context 应用上下文。
+     * @param kind 目标媒体分类。
+     * @return 已授权返回 `true`。
+     */
+    fun canReadMediaKind(context: Context, kind: MediaKind): Boolean = when (kind) {
+        MediaKind.PHOTOS -> canReadVisualMedia(context, images = true)
+        MediaKind.VIDEOS -> canReadVisualMedia(context, images = false)
+    }
+
+    /**
+     * 按单个媒体分类（照片或视频）执行文件夹过滤备份，并将分文件夹统计合并写入 `gallery_manifest.json`。
+     *
+     * @param context 应用上下文。
+     * @param kind 媒体分类。
+     * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param selectedFolders 可选的显式勾选文件夹白名单；为 `null` 时使用 [ExtendedDataSourceStore.excludedMediaFolders]。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 单分类备份结果。
+     */
+    private fun backupMediaKind(
+        context: Context,
+        kind: MediaKind,
+        extendedDir: File,
+        selectedFolders: Set<String>?,
+        shouldCancel: () -> Boolean
+    ): ExtendedContentResult {
+        checkCancelled(shouldCancel)
+        if (!canReadMediaKind(context, kind)) {
+            return ExtendedContentResult(false, 0, "请先授予${kind.label}访问权限")
+        }
+
+        if (selectedFolders != null && selectedFolders.isEmpty()) {
+            return ExtendedContentResult(false, 0, "未勾选任何${kind.label}文件夹")
+        }
+        val excludedFolders = if (selectedFolders == null) {
+            ExtendedDataSourceStore.excludedMediaFolders(context, kind)
+        } else {
+            emptySet()
+        }
+
+        val galleryDir = File(extendedDir, "gallery").apply { mkdirs() }
+        val targetSubDir = File(galleryDir, kind.archiveSubDir).apply { mkdirs() }
+        val collection = when (kind) {
+            MediaKind.PHOTOS -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            MediaKind.VIDEOS -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        }
+
+        val copyReport = copyMediaCollectionFiltered(
+            context = context,
+            collection = collection,
+            kind = kind,
+            destination = targetSubDir,
+            selectedFolders = selectedFolders,
+            excludedFolders = excludedFolders,
+            shouldCancel = shouldCancel
+        )
+        checkCancelled(shouldCancel)
+
+        if (copyReport.totalFiles == 0) {
+            return ExtendedContentResult(
+                success = false,
+                itemCount = 0,
+                message = "已勾选的${kind.label}文件夹中没有可备份文件"
+            )
+        }
+
+        val selectedFolderPaths = copyReport.folders.map { it.relativePath }.sorted()
+        val incomingManifest = when (kind) {
+            MediaKind.PHOTOS -> GalleryManifest(
+                imageCount = copyReport.totalFiles,
+                imageTotalBytes = copyReport.totalBytes,
+                authorizedImages = true,
+                selectedPhotoFolders = selectedFolderPaths,
+                folders = copyReport.folders,
+                exportedAtEpochMs = System.currentTimeMillis()
+            )
+
+            MediaKind.VIDEOS -> GalleryManifest(
+                videoCount = copyReport.totalFiles,
+                videoTotalBytes = copyReport.totalBytes,
+                authorizedVideos = true,
+                selectedVideoFolders = selectedFolderPaths,
+                folders = copyReport.folders,
+                exportedAtEpochMs = System.currentTimeMillis()
+            )
+        }
+
+        val manifestFile = File(galleryDir, GALLERY_MANIFEST_FILE_NAME)
+        val existingManifest = readGalleryManifest(extendedDir)
+        val mergedManifest = existingManifest?.mergeKind(kind, incomingManifest) ?: incomingManifest
+        manifestFile.writeText(mergedManifest.toJsonString(), Charsets.UTF_8)
+
+        val unit = if (kind == MediaKind.PHOTOS) "张" else "个"
+        return ExtendedContentResult(
+            success = true,
+            itemCount = copyReport.totalFiles,
+            message = "已备份 ${copyReport.folders.size} 个文件夹共 ${copyReport.totalFiles} $unit${kind.label}"
+        )
+    }
+
+    /**
+     * 按文件夹过滤条件从 MediaStore 流式复制照片或视频至目标目录，并汇总分文件夹明细。
+     *
+     * @param context 应用上下文。
+     * @param collection MediaStore 集合 URI。
+     * @param kind 目标媒体分类。
+     * @param destination 目标归档子目录。
+     * @param selectedFolders 可选显式文件夹白名单。
+     * @param excludedFolders 排除文件夹集合。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 复制完成后的统计报告。
+     */
+    private fun copyMediaCollectionFiltered(
+        context: Context,
+        collection: Uri,
+        kind: MediaKind,
+        destination: File,
+        selectedFolders: Set<String>?,
+        excludedFolders: Set<String>,
+        shouldCancel: () -> Boolean
+    ): MediaCopyReport {
+        destination.mkdirs()
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME
+        )
+        var totalFiles = 0
+        var totalBytes = 0L
+        val folderStats = LinkedHashMap<String, MutableManifestFolderStats>()
+
+        context.contentResolver.query(
+            collection,
+            projection,
+            null,
+            null,
+            "${MediaStore.MediaColumns.DATE_ADDED} ASC"
+        )?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val pathColumn = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val bucketColumn = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+
+            while (cursor.moveToNext()) {
+                checkCancelled(shouldCancel)
+                val rawRelPath = if (pathColumn >= 0 && !cursor.isNull(pathColumn)) {
+                    cursor.getString(pathColumn)
+                } else {
+                    ""
+                }
+                val bucketName = if (bucketColumn >= 0 && !cursor.isNull(bucketColumn)) {
+                    cursor.getString(bucketColumn)
+                } else {
+                    null
+                }
+                val normalizedFolder = ExtendedFileOperations.normalizeRelativeFolderPath(rawRelPath)
+                if (!ExtendedFileOperations.matchesSelectedFolders(normalizedFolder, selectedFolders, excludedFolders)) {
+                    continue
+                }
+
+                val id = cursor.getLong(idColumn)
+                val name = ExtendedFileOperations.safeSegment(cursor.getString(nameColumn))
+                val parent = ExtendedFileOperations.safeSegments(normalizedFolder).fold(destination) { current, segment ->
+                    File(current, segment)
+                }
+                val target = ExtendedFileOperations.uniqueDestination(File(parent, name))
+                val mediaUri = Uri.withAppendedPath(collection, id.toString())
+                val copiedBytes = ExtendedFileOperations.copyToFile(
+                    sourceName = name,
+                    target = target,
+                    shouldCancel = shouldCancel,
+                    openInput = { context.contentResolver.openInputStream(mediaUri) }
+                )
+
+                totalFiles++
+                totalBytes += copiedBytes
+                val stat = folderStats.getOrPut(normalizedFolder) {
+                    MutableManifestFolderStats(
+                        relativePath = normalizedFolder,
+                        displayName = ExtendedFileOperations.extractFolderDisplayName(normalizedFolder, bucketName)
+                    )
+                }
+                stat.fileCount++
+                stat.totalSizeBytes += copiedBytes
+            }
+        } ?: throw IOException("无法读取媒体库")
+
+        val entries = folderStats.values
+            .map {
+                GalleryManifestFolderEntry(
+                    relativePath = it.relativePath,
+                    displayName = it.displayName,
+                    kind = kind,
+                    fileCount = it.fileCount,
+                    totalSizeBytes = it.totalSizeBytes
+                )
+            }
+            .sortedByDescending { it.totalSizeBytes }
+        return MediaCopyReport(
+            totalFiles = totalFiles,
+            totalBytes = totalBytes,
+            folders = entries
+        )
+    }
+
+    /**
+     * 收集归档照片/视频目录中符合可选文件夹白名单的待恢复文件列表。
+     *
+     * @param mediaRootDir 归档内的 `photos/` 或 `videos/` 根目录。
+     * @param selectedFolders 可选的文件夹相对路径白名单（为 `null` 时返回全部文件）。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 符合过滤条件的文件列表。
+     */
+    internal fun collectRestorableMediaFiles(
+        mediaRootDir: File,
+        selectedFolders: Set<String>?,
+        shouldCancel: () -> Boolean = { false }
+    ): List<File> {
+        val result = ArrayList<File>()
+        mediaRootDir.walkTopDown().forEach { file ->
+            checkCancelled(shouldCancel)
+            if (!file.isFile) return@forEach
+            val relativeParent = file.parentFile?.let { parent ->
+                mediaRootDir.toPath()
+                    .relativize(parent.toPath())
+                    .toString()
+                    .replace(File.separatorChar, '/')
+                    .takeUnless { it == "." }
+            }.orEmpty()
+            if (ExtendedFileOperations.matchesSelectedFolders(relativeParent, selectedFolders)) {
+                result.add(file)
+            }
+        }
+        return result
+    }
+
+    /**
+     * 分类恢复录音文件（音频写回 Music 目录，非音频附件写回 Download 目录）。
+     *
+     * @param context 应用上下文。
+     * @param source 归档内录音源目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 录音恢复结果。
+     */
     private fun restoreRecordings(
         context: Context,
         source: File,
@@ -134,96 +724,15 @@ internal object ExtendedArchiveContent {
         return ExtendedContentResult(true, total, "已恢复 $destinations")
     }
 
-    fun backupGallery(
-        context: Context,
-        extendedDir: File,
-        shouldCancel: () -> Boolean = { false }
-    ): ExtendedContentResult {
-        checkCancelled(shouldCancel)
-        val canReadImages = canReadVisualMedia(context, images = true)
-        val canReadVideos = canReadVisualMedia(context, images = false)
-        if (!canReadImages && !canReadVideos) {
-            return ExtendedContentResult(false, 0, "请先授予照片或视频访问权限")
-        }
-
-        val galleryDir = File(extendedDir, "gallery").apply { mkdirs() }
-        val imageCount = if (canReadImages) {
-            copyMediaCollection(
-                context,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                File(galleryDir, "photos"),
-                shouldCancel
-            )
-        } else 0
-        val videoCount = if (canReadVideos) {
-            copyMediaCollection(
-                context,
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                File(galleryDir, "videos"),
-                shouldCancel
-            )
-        } else 0
-        checkCancelled(shouldCancel)
-
-        File(galleryDir, "gallery_manifest.json").writeText(
-            JSONObject()
-                .put("imageCount", imageCount)
-                .put("videoCount", videoCount)
-                .put("authorizedImages", canReadImages)
-                .put("authorizedVideos", canReadVideos)
-                .put("exportedAtEpochMs", System.currentTimeMillis())
-                .toString(2),
-            Charsets.UTF_8
-        )
-        val total = imageCount + videoCount
-        val detail = buildList {
-            if (canReadImages) add("照片 $imageCount 张")
-            if (canReadVideos) add("视频 $videoCount 个")
-        }.joinToString("，")
-        return ExtendedContentResult(true, total, "已备份 $detail（按当前授权范围）")
-    }
-
-    fun hasVisualReadPermission(context: Context): Boolean =
-        canReadVisualMedia(context, images = true) || canReadVisualMedia(context, images = false)
-
-    fun restoreGallery(
-        context: Context,
-        extendedDir: File,
-        shouldCancel: () -> Boolean = { false }
-    ): ExtendedContentResult {
-        checkCancelled(shouldCancel)
-        val galleryDir = File(extendedDir, "gallery")
-        if (!galleryDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有照片或视频")
-
-        val photos = File(galleryDir, "photos")
-        val videos = File(galleryDir, "videos")
-        val imageCount = if (photos.isDirectory) {
-            copyFilesToMediaStore(
-                context,
-                photos,
-                RestoreTarget(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    "${Environment.DIRECTORY_PICTURES}/CrateBackup/Restored"
-                ),
-                shouldCancel
-            )
-        } else 0
-        val videoCount = if (videos.isDirectory) {
-            copyFilesToMediaStore(
-                context,
-                videos,
-                RestoreTarget(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    "${Environment.DIRECTORY_MOVIES}/CrateBackup/Restored"
-                ),
-                shouldCancel
-            )
-        } else 0
-        val total = imageCount + videoCount
-        if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的照片或视频")
-        return ExtendedContentResult(true, total, "已恢复照片 $imageCount 张、视频 $videoCount 个")
-    }
-
+    /**
+     * 递归复制 SAF 文档目录中的所有子文件到目标本地目录。
+     *
+     * @param context 应用上下文。
+     * @param source SAF 源目录节点。
+     * @param destination 本地目标目录。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 成功复制的文件总数。
+     */
     private fun copyDocumentChildren(
         context: Context,
         source: DocumentFile,
@@ -251,53 +760,16 @@ internal object ExtendedArchiveContent {
         return count
     }
 
-    private fun copyMediaCollection(
-        context: Context,
-        collection: Uri,
-        destination: File,
-        shouldCancel: () -> Boolean
-    ): Int {
-        destination.mkdirs()
-        val projection = arrayOf(
-            MediaStore.MediaColumns._ID,
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.RELATIVE_PATH
-        )
-        var count = 0
-        context.contentResolver.query(
-            collection,
-            projection,
-            null,
-            null,
-            "${MediaStore.MediaColumns.DATE_ADDED} ASC"
-        )?.use { cursor ->
-            val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-            val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
-            val pathColumn = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
-            while (cursor.moveToNext()) {
-                checkCancelled(shouldCancel)
-                val id = cursor.getLong(idColumn)
-                val name = ExtendedFileOperations.safeSegment(cursor.getString(nameColumn))
-                val relativePath = if (pathColumn >= 0 && !cursor.isNull(pathColumn)) {
-                    cursor.getString(pathColumn)
-                } else ""
-                val parent = ExtendedFileOperations.safeSegments(relativePath).fold(destination) { current, segment ->
-                    File(current, segment)
-                }
-                val target = ExtendedFileOperations.uniqueDestination(File(parent, name))
-                val mediaUri = Uri.withAppendedPath(collection, id.toString())
-                ExtendedFileOperations.copyToFile(
-                    sourceName = name,
-                    target = target,
-                    shouldCancel = shouldCancel,
-                    openInput = { context.contentResolver.openInputStream(mediaUri) }
-                )
-                count++
-            }
-        } ?: throw IOException("无法读取媒体库")
-        return count
-    }
-
+    /**
+     * 将本地目录中的文件写入 Android 公共 MediaStore 集合并保持相对子目录层级。
+     *
+     * @param context 应用上下文。
+     * @param sourceDirectory 源本地根目录。
+     * @param target 公共媒体库目标描述。
+     * @param shouldCancel 取消状态检测回调。
+     * @param explicitFiles 可选的显式文件列表（为空时自动遍历 [sourceDirectory] 全部文件）。
+     * @return 成功发布的文件数量。
+     */
     private fun copyFilesToMediaStore(
         context: Context,
         sourceDirectory: File,
@@ -351,6 +823,13 @@ internal object ExtendedArchiveContent {
         return count
     }
 
+    /**
+     * 检查当前进程是否具备读取照片或视频的运行时权限（兼容 Android 10–15+）。
+     *
+     * @param context 应用上下文。
+     * @param images `true` 检测照片读取权限，`false` 检测视频读取权限。
+     * @return 已授权返回 `true`。
+     */
     private fun canReadVisualMedia(context: Context, images: Boolean): Boolean {
         val permission = if (images) {
             android.Manifest.permission.READ_MEDIA_IMAGES
@@ -369,24 +848,77 @@ internal object ExtendedArchiveContent {
         )
     }
 
+    /**
+     * 检查单个 Android 权限是否已授予。
+     *
+     * @param context 应用上下文。
+     * @param permission 权限常量名。
+     * @return 已授予返回 `true`。
+     */
     private fun hasPermission(context: Context, permission: String) =
         androidx.core.content.ContextCompat.checkSelfPermission(context, permission) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
 
+    /**
+     * 按文件扩展名推断标准 MIME 类型。
+     *
+     * @param fileName 文件名。
+     * @return MIME 字符串，无法识别时回退为 `application/octet-stream`。
+     */
     private fun mimeTypeFor(fileName: String): String {
         val extension = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
     }
 
+    /**
+     * 返回笔记或录音类型在归档 `extended/` 下的子目录名。
+     *
+     * @param type 扩展数据类型。
+     * @return 目录名（`"notes"` 或 `"recordings"`）。
+     */
     private fun folderName(type: ExtendedDataType): String = when (type) {
         ExtendedDataType.NOTES -> "notes"
         ExtendedDataType.RECORDINGS -> "recordings"
-        else -> error("No selected folder for $type")
+        else -> error("类型 $type 不对应用户自定义文件夹")
     }
 
+    /**
+     * 检查取消状态并在已取消时抛出 [CancellationException]。
+     *
+     * @param shouldCancel 取消回调。
+     */
     private fun checkCancelled(shouldCancel: () -> Boolean) {
         if (shouldCancel()) throw CancellationException("扩展数据备份或恢复已取消")
     }
 
+    /**
+     * 公共媒体库恢复目标描述。
+     *
+     * @property collection 目标 MediaStore 集合 URI。
+     * @property relativePath 目标公共目录相对路径前缀。
+     */
     private data class RestoreTarget(val collection: Uri, val relativePath: String)
+
+    /**
+     * 单次媒体分类过滤复制的汇总结果。
+     *
+     * @property totalFiles 实际复制的文件总数。
+     * @property totalBytes 实际复制的字节总数。
+     * @property folders 分文件夹明细列表。
+     */
+    private data class MediaCopyReport(
+        val totalFiles: Int,
+        val totalBytes: Long,
+        val folders: List<GalleryManifestFolderEntry>
+    )
+
+    /**
+     * 文件夹清单统计可变累加器。
+     */
+    private class MutableManifestFolderStats(
+        val relativePath: String,
+        val displayName: String,
+        var fileCount: Int = 0,
+        var totalSizeBytes: Long = 0L
+    )
 }

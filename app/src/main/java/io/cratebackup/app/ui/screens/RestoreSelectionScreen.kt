@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -336,6 +337,7 @@ private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel
  * @param type 扩展数据类型枚举。
  * @return 对应图标。
  */
+@Suppress("DEPRECATION")
 private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (type) {
     ExtendedDataType.CONTACTS -> Icons.Rounded.Contacts
     ExtendedDataType.SMS -> Icons.Rounded.Sms
@@ -344,8 +346,10 @@ private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (ty
     ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
     ExtendedDataType.NOTES -> Icons.Rounded.EditNote
     ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
+    ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
     ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
-    else -> Icons.Rounded.FolderOpen
+    null -> Icons.Rounded.FolderOpen
 }
 
 /**
