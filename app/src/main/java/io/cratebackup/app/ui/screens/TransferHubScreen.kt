@@ -45,9 +45,11 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
@@ -634,6 +636,9 @@ private fun TransferAppPickerView(
                                 ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
                                 ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
                                 ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
+                                ExtendedDataType.NOTES -> Icons.Rounded.EditNote
+                                ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+                                ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
                                 null -> Icons.Rounded.FolderOpen
                             }
                             Box(

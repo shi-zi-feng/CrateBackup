@@ -16,7 +16,10 @@ import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.ExtendedBackupResult
 import io.cratebackup.app.domain.ExtendedDataType
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,13 +27,15 @@ import org.json.JSONObject
 /**
  * 扩展个人与系统数据备份/恢复服务。
  *
- * 支持将以下 5 类数据以显式 `Charsets.UTF_8` JSON 或系统配置文件形式备份至 `<backupDir>/extended/`，
+ * 支持将个人数据文件与系统配置备份至 `<backupDir>/extended/`，
  * 并在具备对应运行时权限或 Root 权限时执行安全恢复：
  * - [ExtendedDataType.CONTACTS]：联系人（姓名 + 电话号码）；
  * - [ExtendedDataType.SMS]：短信记录（只读导出，恢复时返回合规说明，遵循 Android 默认短信应用写入限制）；
  * - [ExtendedDataType.CALL_LOGS]：通话记录（导出与批量回写）；
  * - [ExtendedDataType.WIFI_CONFIG]：已保存 Wi-Fi 配置（需 Root，备份/还原 `WifiConfigStore.xml`）；
- * - [ExtendedDataType.LAUNCHER_LAYOUT]：默认桌面布局（需 Root，备份/还原默认启动器的 `databases` 与 `shared_prefs`）。
+ * - [ExtendedDataType.LAUNCHER_LAYOUT]：默认桌面布局（需 Root，备份/还原默认启动器的 `databases` 与 `shared_prefs`）；
+ * - [ExtendedDataType.NOTES] 与 [ExtendedDataType.RECORDINGS]：用户选择的笔记或录音文件夹；
+ * - [ExtendedDataType.PHOTOS_VIDEOS]：系统媒体库中当前授权范围内的照片与视频。
  *
  * 严格隐私约束：禁止在任何日志中输出联系人姓名、手机号、短信正文、通话记录或 Wi-Fi 密码。
  *
@@ -68,9 +73,12 @@ class ExtendedDataBackupService(
      */
     suspend fun backupSingle(
         type: ExtendedDataType,
-        backupDirPath: String
+        backupDirPath: String,
+        shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
+        val coroutineContext = currentCoroutineContext()
+        val isCancelled = { shouldCancel() || !coroutineContext.isActive }
         try {
             when (type) {
                 ExtendedDataType.CONTACTS -> backupContacts(extendedDir)
@@ -78,7 +86,14 @@ class ExtendedDataBackupService(
                 ExtendedDataType.CALL_LOGS -> backupCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> backupWifiConfig(extendedDir)
                 ExtendedDataType.LAUNCHER_LAYOUT -> backupLauncherLayout(extendedDir)
+                ExtendedDataType.NOTES,
+                ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.backupSelectedFolder(context, type, extendedDir, isCancelled)
+                    .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.backupGallery(context, extendedDir, isCancelled)
+                    .toBackupResult(type, extendedDir)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
             Log.w(TAG, "备份扩展数据失败 type=${type.name}: ${t.javaClass.simpleName}")
             ExtendedBackupResult(
@@ -115,9 +130,12 @@ class ExtendedDataBackupService(
      */
     suspend fun restoreSingle(
         type: ExtendedDataType,
-        backupDirPath: String
+        backupDirPath: String,
+        shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
+        val coroutineContext = currentCoroutineContext()
+        val isCancelled = { shouldCancel() || !coroutineContext.isActive }
         try {
             when (type) {
                 ExtendedDataType.CONTACTS -> restoreContacts(extendedDir)
@@ -125,7 +143,14 @@ class ExtendedDataBackupService(
                 ExtendedDataType.CALL_LOGS -> restoreCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> restoreWifiConfig(extendedDir)
                 ExtendedDataType.LAUNCHER_LAYOUT -> restoreLauncherLayout(extendedDir)
+                ExtendedDataType.NOTES,
+                ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.restoreSelectedFolder(context, type, extendedDir, isCancelled)
+                    .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.restoreGallery(context, extendedDir, isCancelled)
+                    .toBackupResult(type, extendedDir)
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
             Log.w(TAG, "恢复扩展数据失败 type=${type.name}: ${t.javaClass.simpleName}")
             ExtendedBackupResult(
@@ -162,7 +187,11 @@ class ExtendedDataBackupService(
             }
 
             ExtendedDataType.WIFI_CONFIG,
-            ExtendedDataType.LAUNCHER_LAYOUT -> return true
+            ExtendedDataType.LAUNCHER_LAYOUT,
+            ExtendedDataType.NOTES,
+            ExtendedDataType.RECORDINGS -> return true
+            ExtendedDataType.PHOTOS_VIDEOS -> return forWrite ||
+                ExtendedArchiveContent.hasVisualReadPermission(context)
         }
         return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     }
@@ -921,6 +950,14 @@ class ExtendedDataBackupService(
             ?: (context.getExternalFilesDir("CrateBackups") ?: File(context.filesDir, "CrateBackups"))
         return File(baseDir, "extended").apply { mkdirs() }
     }
+
+    private fun ExtendedContentResult.toBackupResult(type: ExtendedDataType, extendedDir: File) = ExtendedBackupResult(
+        type = type,
+        success = success,
+        itemCount = itemCount,
+        filePath = if (success) extendedDir.absolutePath else "",
+        message = message
+    )
 
     /**
      * 以 `.tmp` 临时文件 + 原子重命名策略显式按 UTF-8 写入文本文件，避免中途中断产生残缺 JSON。
