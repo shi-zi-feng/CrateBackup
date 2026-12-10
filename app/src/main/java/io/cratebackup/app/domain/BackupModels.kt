@@ -157,8 +157,68 @@ enum class ExtendedDataType(
     /** 用户选择文件夹中的录音文件，兼容不同厂商的目录结构。 */
     RECORDINGS("录音", false),
 
-    /** 系统媒体库中当前授权可读的照片与视频。 */
-    PHOTOS_VIDEOS("相册照片与视频", false)
+    /** 系统相册中的照片文件（支持按文件夹细选备份与恢复）。 */
+    PHOTOS("相册照片", false),
+
+    /** 系统相册中的视频文件（支持按文件夹细选备份与恢复）。 */
+    VIDEOS("相册视频", false),
+
+    /**
+     * 历史归档兼容项：旧版合并的相册照片与视频类型。
+     *
+     * 新建备份流程应使用 [PHOTOS] 与 [VIDEOS]，本枚举项仅用于反序列化与恢复历史归档，
+     * 避免旧版目录清单解析失败。
+     */
+    @Deprecated(
+        message = "旧归档兼容项，新建备份请使用 PHOTOS 与 VIDEOS",
+        replaceWith = ReplaceWith("ExtendedDataType.PHOTOS")
+    )
+    PHOTOS_VIDEOS("相册照片与视频", false);
+
+    /**
+     * 判断当前枚举项是否为历史兼容别名（不应在新建备份选择列表中展示）。
+     */
+    val isLegacyAlias: Boolean
+        get() = this == PHOTOS_VIDEOS
+
+    /**
+     * 判断当前枚举项是否属于相册媒体类型（照片、视频或历史合并项）。
+     */
+    val isMediaType: Boolean
+        get() = this == PHOTOS || this == VIDEOS || this == PHOTOS_VIDEOS
+
+    companion object {
+        /**
+         * 面向新建备份流程的可选扩展数据类型列表（已过滤历史兼容项 [PHOTOS_VIDEOS]）。
+         */
+        val selectableEntries: List<ExtendedDataType>
+            get() = entries.filterNot { it.isLegacyAlias }
+
+        /**
+         * 将可能包含历史合并项的扩展数据类型展开为实际执行类型列表。
+         *
+         * 例如将旧版 [PHOTOS_VIDEOS] 映射为 `[PHOTOS, VIDEOS]`，其余类型保持原样返回。
+         *
+         * @param type 待展开的扩展数据类型。
+         * @return 展开后的标准扩展数据类型列表。
+         */
+        fun expandLegacyType(type: ExtendedDataType): List<ExtendedDataType> = when (type) {
+            PHOTOS_VIDEOS -> listOf(PHOTOS, VIDEOS)
+            else -> listOf(type)
+        }
+
+        /**
+         * 按枚举名称安全解析扩展数据类型，兼容历史 `PHOTOS_VIDEOS` 归档清单与未知值降级。
+         *
+         * @param raw 持久化清单中的枚举名称字符串。
+         * @return 对应的 [ExtendedDataType]，无法识别或空白时返回 `null`。
+         */
+        fun fromSerializedNameOrNull(raw: String?): ExtendedDataType? {
+            val normalized = raw?.trim().orEmpty()
+            if (normalized.isEmpty()) return null
+            return entries.firstOrNull { it.name.equals(normalized, ignoreCase = true) }
+        }
+    }
 }
 
 /**
