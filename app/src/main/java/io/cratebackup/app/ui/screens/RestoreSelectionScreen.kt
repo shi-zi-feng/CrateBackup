@@ -9,13 +9,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -50,15 +51,19 @@ import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -81,8 +87,13 @@ import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.RestoreScope
 import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.domain.extractFolderGroupLabel
+import io.cratebackup.app.domain.filterByRestoreScope
+import io.cratebackup.app.domain.isMediaArchive
+import io.cratebackup.app.domain.isOtherExtendedArchive
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -96,17 +107,27 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
- * 恢复应用选择页的顶部分类筛选枚举。
+ * 恢复明细页（第 3 步）的二级分类筛选枚举。
+ *
+ * 根据第 2 步选定的 [RestoreScope] 自动裁剪可见标签，避免展示与当前范围无关的空分类。
+ *
+ * @property label 胶囊展示文案。
  */
 private enum class RestoreCategory(val label: String) {
-    /** 全部归档（含应用与扩展数据）。 */
+    /** 当前范围内的全部归档。 */
     ALL("全部"),
 
     /** 仅应用归档。 */
     APPS("应用"),
 
-    /** 仅扩展数据归档。 */
+    /** 仅相册照片与视频媒体归档。 */
+    MEDIA("相册"),
+
+    /** 仅其他扩展数据归档（联系人/短信/通话记录/Wi-Fi/桌面布局/笔记/录音）。 */
     EXTENDED("扩展"),
+
+    /** 仅第三方用户应用归档。 */
+    USER_APPS("用户"),
 
     /** 仅分身/多用户归档。 */
     CLONED("分身"),
@@ -116,30 +137,230 @@ private enum class RestoreCategory(val label: String) {
 }
 
 /**
- * 判断单个归档记录是否命中恢复页分类筛选条件。
+ * 列表行微徽章语义色调枚举，便于在不可变行模型中预计算并在组合期映射到四态主题颜色。
+ */
+private enum class RestoreBadgeTone {
+    /** 成功/完整数据/校验通过语义。 */
+    SUCCESS,
+
+    /** 主题强调/锁定/增量语义。 */
+    ACCENT,
+
+    /** 青色/媒体/加密语义。 */
+    CYAN,
+
+    /** 紫色/分身/其他扩展数据语义。 */
+    VIOLET,
+
+    /** 危险/校验异常语义。 */
+    DANGER,
+
+    /** 中性辅助标签语义。 */
+    NEUTRAL
+}
+
+/**
+ * 预计算的列表行微徽章不可变数据模型。
+ *
+ * @property text 徽章短文案。
+ * @property tone 徽章语义色调。
+ */
+@Immutable
+private data class RestoreRowBadge(
+    val text: String,
+    val tone: RestoreBadgeTone
+)
+
+/**
+ * 预计算的恢复列表单行不可变展示模型，消除 [LazyColumn] 滑动期间的重复字符串拼接、字节格式化与条件分支开销。
+ *
+ * @property id 归档唯一标识（用作稳定 `LazyColumn` key）。
+ * @property archive 原始归档记录引用（用于点击浏览/改备注等回调）。
+ * @property isExtendedData 是否为扩展数据归档。
+ * @property isMediaArchive 是否为相册照片/视频媒体归档。
+ * @property title 卡片主标题（应用名或扩展数据类型名）。
+ * @property subtitleLine 预拼装的单行副标题（版本/包名/数据范围或目录/类型说明）。
+ * @property sizeText 预格式化的归档体积文本。
+ * @property noteText 非空时展示的备注摘要。
+ * @property folderLabel 提取后的目录/来源分组标签（用于相册/扩展数据展示）。
+ * @property badges 预裁剪的最多 3 个高价值微徽章，彻底替代重型 `FlowRow` 多次测量。
+ * @property isLocked 是否已锁定防误删。
+ * @property hasNote 是否已存在自定义备注。
+ */
+@Immutable
+private data class RestoreArchiveRowModel(
+    val id: String,
+    val archive: ArchiveRecord,
+    val isExtendedData: Boolean,
+    val isMediaArchive: Boolean,
+    val title: String,
+    val subtitleLine: String,
+    val sizeText: String,
+    val noteText: String?,
+    val folderLabel: String,
+    val badges: List<RestoreRowBadge>,
+    val isLocked: Boolean,
+    val hasNote: Boolean
+)
+
+/**
+ * 依据第 2 步选定的 [RestoreScope] 返回第 3 步工具栏应当展示的分类胶囊列表。
+ *
+ * @param scope 当前恢复范围。
+ * @return 该范围下有意义的分类胶囊列表。
+ */
+private fun categoriesForScope(scope: RestoreScope): List<RestoreCategory> = when (scope) {
+    RestoreScope.ALL -> listOf(
+        RestoreCategory.ALL,
+        RestoreCategory.APPS,
+        RestoreCategory.MEDIA,
+        RestoreCategory.EXTENDED,
+        RestoreCategory.CLONED,
+        RestoreCategory.SYSTEM
+    )
+
+    RestoreScope.APPS_ONLY -> listOf(
+        RestoreCategory.ALL,
+        RestoreCategory.USER_APPS,
+        RestoreCategory.CLONED,
+        RestoreCategory.SYSTEM
+    )
+
+    RestoreScope.MEDIA_ONLY -> listOf(RestoreCategory.ALL)
+    RestoreScope.EXTENDED_ONLY -> listOf(RestoreCategory.ALL)
+}
+
+/**
+ * 判断单条归档记录是否命中恢复明细页的二级分类筛选条件。
  *
  * @param archive 归档记录。
- * @param category 当前选中的恢复分类。
+ * @param category 当前选中的二级分类。
  * @return 命中返回 `true`。
  */
 private fun matchesRestoreCategory(archive: ArchiveRecord, category: RestoreCategory): Boolean = when (category) {
     RestoreCategory.ALL -> true
     RestoreCategory.APPS -> !archive.isExtendedData
-    RestoreCategory.EXTENDED -> archive.isExtendedData
-    RestoreCategory.CLONED -> archive.userId != 0
-    RestoreCategory.SYSTEM -> archive.isSystemApp
+    RestoreCategory.MEDIA -> archive.isMediaArchive()
+    RestoreCategory.EXTENDED -> archive.isOtherExtendedArchive()
+    RestoreCategory.USER_APPS -> !archive.isExtendedData && !archive.isSystemApp && archive.userId == 0
+    RestoreCategory.CLONED -> !archive.isExtendedData && archive.userId != 0
+    RestoreCategory.SYSTEM -> !archive.isExtendedData && archive.isSystemApp
 }
 
 /**
- * 竖版恢复应用选择页（进入时默认全选所选备份批次中的全部应用）。
+ * 将单条 [ArchiveRecord] 预计算为轻量、不可变的 [RestoreArchiveRowModel]。
  *
- * 与备份应用选择页保持统一交互语言：
- * - 顶部导航栏集成返回、批次标题、可展开搜索框与全选勾选框。
- * - 顶栏工具条左侧为可横向滑动的分类胶囊，右侧固定「筛选排序」与紧凑「刷新」按钮。
- * - 每行归档卡片将版本号、包名、本体/数据状态及校验标签全部以胶囊排布在 [FlowRow] 中，防止超长版本号挤占数据。
+ * @param archive 原始归档记录。
+ * @return 供 `LazyColumn` 直接渲染的不可变行模型。
+ */
+private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel {
+    val isMedia = archive.isMediaArchive()
+    val folderLabel = archive.extractFolderGroupLabel()
+    val subtitleLine = when {
+        isMedia -> "相册媒体 · 来源：$folderLabel"
+        archive.isExtendedData -> {
+            val typeLabel = archive.extendedDataType?.label ?: "扩展数据"
+            "$typeLabel · 分组：$folderLabel"
+        }
+
+        else -> buildString {
+            if (archive.versionName.isNotBlank()) {
+                append("v")
+                append(archive.versionName)
+                append(" · ")
+            }
+            append(if (archive.includesPrivateData) "本体+完整数据" else "本体/外部数据")
+            if (archive.packageName.isNotBlank()) {
+                append(" · ")
+                append(archive.packageName)
+            }
+        }
+    }
+
+    // 仅保留最具决策价值的最多 3 个状态徽章，单行 Row 一次性测量完毕，避免 FlowRow 多遍折行卡顿。
+    val badges = buildList(capacity = 4) {
+        if (isMedia) {
+            add(RestoreRowBadge("照片与视频", RestoreBadgeTone.CYAN))
+        } else if (archive.isExtendedData) {
+            add(RestoreRowBadge(archive.extendedDataType?.label ?: "扩展数据", RestoreBadgeTone.VIOLET))
+        } else if (archive.includesPrivateData && archive.preservesLoginMeta) {
+            add(RestoreRowBadge("保登录态", RestoreBadgeTone.SUCCESS))
+        }
+
+        if (archive.isLocked) {
+            add(RestoreRowBadge("已锁定", RestoreBadgeTone.ACCENT))
+        }
+        if (archive.userId != 0 && !archive.isExtendedData) {
+            add(RestoreRowBadge(archive.userLabel, RestoreBadgeTone.VIOLET))
+        } else if (archive.isSystemApp && !archive.isExtendedData) {
+            add(RestoreRowBadge("系统", RestoreBadgeTone.NEUTRAL))
+        }
+        if (archive.encrypted) {
+            add(RestoreRowBadge("加密", RestoreBadgeTone.CYAN))
+        }
+        if (archive.isCdcSnapshot) {
+            add(RestoreRowBadge("块去重", RestoreBadgeTone.SUCCESS))
+        } else if (archive.isIncremental) {
+            val incText = if (archive.skippedFilesCount > 0) "增量·省${archive.skippedFilesCount}项" else "增量"
+            add(RestoreRowBadge(incText, RestoreBadgeTone.ACCENT))
+        }
+        when (archive.verifiedState) {
+            VerifyState.VALID -> add(RestoreRowBadge("校验完好", RestoreBadgeTone.SUCCESS))
+            VerifyState.CORRUPTED -> add(RestoreRowBadge("校验异常", RestoreBadgeTone.DANGER))
+            VerifyState.VERIFYING -> add(RestoreRowBadge("校验中", RestoreBadgeTone.CYAN))
+            VerifyState.UNKNOWN -> Unit
+        }
+    }.take(3)
+
+    return RestoreArchiveRowModel(
+        id = archive.id,
+        archive = archive,
+        isExtendedData = archive.isExtendedData,
+        isMediaArchive = isMedia,
+        title = archive.appName,
+        subtitleLine = subtitleLine,
+        sizeText = formatBytes(archive.archiveSizeBytes),
+        noteText = archive.note.trim().takeIf { it.isNotEmpty() }?.let { "备注：$it" },
+        folderLabel = folderLabel,
+        badges = badges,
+        isLocked = archive.isLocked,
+        hasNote = archive.note.isNotBlank()
+    )
+}
+
+/**
+ * 根据扩展数据类型返回对应的矢量图标。
+ *
+ * 使用安全 `else` 兜底，兼容未来新增的独立照片/视频或其他扩展类型。
+ *
+ * @param type 扩展数据类型枚举。
+ * @return 对应图标。
+ */
+private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (type) {
+    ExtendedDataType.CONTACTS -> Icons.Rounded.Contacts
+    ExtendedDataType.SMS -> Icons.Rounded.Sms
+    ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
+    ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
+    ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
+    ExtendedDataType.NOTES -> Icons.Rounded.EditNote
+    ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
+    else -> Icons.Rounded.FolderOpen
+}
+
+/**
+ * 三步式专项恢复向导第 3 步「细选恢复明细」页面（向后兼容旧版直接调用签名）。
+ *
+ * 核心能力与性能优化：
+ * - 顶部展示三步进度条（1 选批次 ✓ -> 2 选范围 ✓ -> 3 选明细 ●），支持点击第 2 步快速回退重选范围。
+ * - 按 [restoreScope] 自动聚焦并过滤对应类别（全部 / 仅应用 / 仅相册照片与视频 / 仅其他扩展数据），
+ *   并在提供 [onApplyScopeSelection] 时自动预选当前范围下的归档条目。
+ * - 针对相册媒体与扩展数据提供清晰的目录/类型明细与可选文件夹/子类型快捷过滤。
+ * - 列表项采用预计算不可变 [RestoreArchiveRowModel]、单行扁平布局（移除每行 `FlowRow`）、
+ *   无按压动画订阅的轻量卡片容器以及稳定的 `key` 与 `contentType`，确保大列表顺滑不掉帧。
  *
  * @param uiState 全局 UI 状态快照。
- * @param onNavigateBack 返回纸箱仓库批次列表回调。
+ * @param onNavigateBack 返回上一级（若未提供 [onBackToScope] 则返回纸箱仓库）。
  * @param onToggleArchive 切换单个归档勾选状态回调。
  * @param onBrowseArchive 打开归档内部文件浏览器回调。
  * @param onUpdateArchiveNote 更新单个归档自定义备注回调。
@@ -148,6 +369,9 @@ private fun matchesRestoreCategory(archive: ArchiveRecord, category: RestoreCate
  * @param onClearSelection 清空当前批次勾选回调。
  * @param onRefreshArchives 刷新当前仓库与批次归档回调。
  * @param onConfirmStartRestore 确认启动批量恢复并跳转反向拆箱动画舞台回调。
+ * @param restoreScope 第 2 步选定的恢复范围（默认 [RestoreScope.ALL] 保持向后兼容）。
+ * @param onBackToScope 可选的返回第 2 步「选择恢复范围」回调（为空时沿用 [onNavigateBack]）。
+ * @param onApplyScopeSelection 可选的按范围批量覆写勾选集合回调（提供后进入页与全选动作精准作用于当前范围）。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -161,37 +385,91 @@ fun RestoreSelectionScreen(
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onRefreshArchives: () -> Unit,
-    onConfirmStartRestore: (passphraseOverride: String?) -> Unit
+    onConfirmStartRestore: (passphraseOverride: String?) -> Unit,
+    restoreScope: RestoreScope = RestoreScope.ALL,
+    onBackToScope: (() -> Unit)? = null,
+    onApplyScopeSelection: ((Set<String>) -> Unit)? = null
 ) {
     val activeSession = remember(uiState.backupSessions, uiState.activeRestoreSessionId) {
         uiState.backupSessions.firstOrNull { it.sessionId == uiState.activeRestoreSessionId }
     }
     val sessionArchives = activeSession?.archives.orEmpty()
+    val scopedArchives = remember(sessionArchives, restoreScope) {
+        sessionArchives.filterByRestoreScope(restoreScope)
+    }
     val failedApps = activeSession?.failedApps.orEmpty()
 
-    var restoreSearchQuery by rememberSaveable(activeSession?.sessionId) { mutableStateOf("") }
-    var searchExpanded by rememberSaveable(activeSession?.sessionId) { mutableStateOf(false) }
-    var selectedCategory by rememberSaveable(activeSession?.sessionId) { mutableStateOf(RestoreCategory.ALL) }
+    // 当从第 2 步带入特定恢复范围且外层支持覆写勾选集合时，自动将勾选范围收敛到该类别。
+    LaunchedEffect(activeSession?.sessionId, restoreScope, scopedArchives.size) {
+        if (onApplyScopeSelection != null && restoreScope != RestoreScope.ALL && scopedArchives.isNotEmpty()) {
+            onApplyScopeSelection(scopedArchives.mapTo(LinkedHashSet()) { it.id })
+        }
+    }
+
+    var restoreSearchQuery by rememberSaveable(activeSession?.sessionId, restoreScope) { mutableStateOf("") }
+    var searchExpanded by rememberSaveable(activeSession?.sessionId, restoreScope) { mutableStateOf(false) }
+    var selectedCategory by rememberSaveable(activeSession?.sessionId, restoreScope) {
+        mutableStateOf(RestoreCategory.ALL)
+    }
+    var selectedFolderFilter by rememberSaveable(activeSession?.sessionId, restoreScope) {
+        mutableStateOf<String?>(null)
+    }
+    var selectedExtendedTypeName by rememberSaveable(activeSession?.sessionId, restoreScope) {
+        mutableStateOf<String?>(null)
+    }
     var sortField by rememberSaveable(activeSession?.sessionId) { mutableStateOf(AppSortField.SIZE) }
     var sortDirection by rememberSaveable(activeSession?.sessionId) { mutableStateOf(SortDirection.DESC) }
     var showFilterSheet by remember { mutableStateOf(false) }
 
-    val searchTerm = restoreSearchQuery.trim().lowercase()
-    val categoryCounts = remember(sessionArchives) {
-        RestoreCategory.entries.associateWith { category ->
-            sessionArchives.count { matchesRestoreCategory(it, category) }
+    val availableCategories = remember(restoreScope) { categoriesForScope(restoreScope) }
+    val effectiveCategory = if (selectedCategory in availableCategories) selectedCategory else RestoreCategory.ALL
+
+    val availableFolderLabels = remember(scopedArchives, restoreScope) {
+        if (restoreScope == RestoreScope.MEDIA_ONLY || restoreScope == RestoreScope.EXTENDED_ONLY) {
+            scopedArchives.map { it.extractFolderGroupLabel() }.distinct()
+        } else {
+            emptyList()
         }
     }
-    val visibleArchives = remember(sessionArchives, searchTerm, selectedCategory, sortField, sortDirection) {
-        val filtered = sessionArchives.filter { archive ->
-            matchesRestoreCategory(archive, selectedCategory) && (
-                searchTerm.isBlank() ||
-                    archive.appName.lowercase().contains(searchTerm) ||
-                    archive.packageName.lowercase().contains(searchTerm) ||
-                    archive.versionName.lowercase().contains(searchTerm)
-                )
+    val availableExtendedTypes = remember(scopedArchives, restoreScope) {
+        if (restoreScope == RestoreScope.EXTENDED_ONLY) {
+            scopedArchives.mapNotNull { it.extendedDataType }.distinct()
+        } else {
+            emptyList()
         }
-        when (sortField) {
+    }
+
+    val searchTerm = restoreSearchQuery.trim().lowercase()
+    val categoryCounts = remember(scopedArchives, availableCategories) {
+        availableCategories.associateWith { category ->
+            scopedArchives.count { matchesRestoreCategory(it, category) }
+        }
+    }
+
+    val visibleRowModels = remember(
+        scopedArchives,
+        searchTerm,
+        effectiveCategory,
+        selectedFolderFilter,
+        selectedExtendedTypeName,
+        sortField,
+        sortDirection
+    ) {
+        val filtered = scopedArchives.filter { archive ->
+            val categoryMatch = matchesRestoreCategory(archive, effectiveCategory)
+            val folderMatch = selectedFolderFilter == null ||
+                archive.extractFolderGroupLabel() == selectedFolderFilter
+            val extTypeMatch = selectedExtendedTypeName == null ||
+                archive.extendedDataType?.name == selectedExtendedTypeName
+            val queryMatch = searchTerm.isBlank() ||
+                archive.appName.lowercase().contains(searchTerm) ||
+                archive.packageName.lowercase().contains(searchTerm) ||
+                archive.versionName.lowercase().contains(searchTerm) ||
+                archive.note.lowercase().contains(searchTerm) ||
+                archive.extractFolderGroupLabel().lowercase().contains(searchTerm)
+            categoryMatch && folderMatch && extTypeMatch && queryMatch
+        }
+        val sorted = when (sortField) {
             AppSortField.SIZE -> if (sortDirection == SortDirection.DESC) {
                 filtered.sortedByDescending { it.archiveSizeBytes }
             } else {
@@ -204,9 +482,13 @@ fun RestoreSelectionScreen(
                 filtered.sortedBy { it.appName.lowercase() }
             }
         }
+        sorted.map(::buildRestoreRowModel)
     }
-    val visibleFailedApps = remember(failedApps, searchTerm, selectedCategory) {
-        if (selectedCategory != RestoreCategory.ALL) {
+
+    val visibleFailedApps = remember(failedApps, searchTerm, effectiveCategory, restoreScope) {
+        val showFailures = (restoreScope == RestoreScope.ALL || restoreScope == RestoreScope.APPS_ONLY) &&
+            effectiveCategory == RestoreCategory.ALL
+        if (!showFailures) {
             emptyList()
         } else if (searchTerm.isBlank()) {
             failedApps
@@ -216,12 +498,30 @@ fun RestoreSelectionScreen(
             }
         }
     }
-    val selectedArchives = remember(sessionArchives, uiState.selectedRestoreIds) {
+
+    val appRows = remember(visibleRowModels) { visibleRowModels.filter { !it.isExtendedData } }
+    val mediaRows = remember(visibleRowModels) { visibleRowModels.filter { it.isMediaArchive } }
+    val otherExtRows = remember(visibleRowModels) {
+        visibleRowModels.filter { it.isExtendedData && !it.isMediaArchive }
+    }
+
+    val selectedInScope = remember(scopedArchives, uiState.selectedRestoreIds) {
+        scopedArchives.filter { it.id in uiState.selectedRestoreIds }
+    }
+    val selectedAllInSession = remember(sessionArchives, uiState.selectedRestoreIds) {
         sessionArchives.filter { it.id in uiState.selectedRestoreIds }
     }
-    val allSessionSelected = sessionArchives.isNotEmpty() && selectedArchives.size == sessionArchives.size
-    val selectedTotalBytes = remember(selectedArchives) {
-        selectedArchives.sumOf { it.archiveSizeBytes }
+    val allScopedSelected = scopedArchives.isNotEmpty() && selectedInScope.size == scopedArchives.size
+    val selectedTotalBytes = remember(selectedAllInSession) {
+        selectedAllInSession.sumOf { it.archiveSizeBytes }
+    }
+
+    val selectScopedAll = {
+        if (onApplyScopeSelection != null && restoreScope != RestoreScope.ALL) {
+            onApplyScopeSelection(scopedArchives.mapTo(LinkedHashSet()) { it.id })
+        } else {
+            onSelectAll()
+        }
     }
 
     var showRootRestoreHint by remember { mutableStateOf(false) }
@@ -229,21 +529,25 @@ fun RestoreSelectionScreen(
     var editingNoteTarget by remember { mutableStateOf<ArchiveRecord?>(null) }
     var noteDraft by remember { mutableStateOf("") }
 
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+
     // 自定义快照备注编辑弹窗。
     val noteTarget = editingNoteTarget
     if (noteTarget != null) {
         AlertDialog(
             onDismissRequest = { editingNoteTarget = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            containerColor = scheme.surfaceContainerHigh,
             shape = RoundedCornerShape(22.dp),
-            title = { Text("编辑快照备注", style = MaterialTheme.typography.titleLarge) },
+            title = { Text("编辑快照备注", style = MaterialTheme.typography.titleLarge, color = scheme.onSurface) },
             text = {
                 OutlinedTextField(
                     value = noteDraft,
                     onValueChange = { noteDraft = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("例如：刷机前留档、重要版本") },
+                    placeholder = { Text("例如：刷机前留档、DCIM/Camera") },
                     shape = RoundedCornerShape(14.dp)
                 )
             },
@@ -268,7 +572,7 @@ fun RestoreSelectionScreen(
     }
 
     val proceedWithPassphraseCheck = {
-        val needsPassphrase = selectedArchives.any { it.encrypted } &&
+        val needsPassphrase = selectedAllInSession.any { it.encrypted } &&
             uiState.settings.defaultPassphrase.isBlank()
         if (needsPassphrase) {
             showPassphrasePrompt = true
@@ -277,29 +581,31 @@ fun RestoreSelectionScreen(
         }
     }
 
-    // Root / 私有数据批量恢复前的保登录态说明确认弹窗。
+    // Root / 私有数据批量恢复前的保登录态说明确认弹窗（四态主题高对比配色）。
     if (showRootRestoreHint) {
         AlertDialog(
             onDismissRequest = { showRootRestoreHint = false },
-            containerColor = CrateColors.CreamCard,
+            containerColor = scheme.surfaceContainerHigh,
             shape = RoundedCornerShape(22.dp),
             icon = {
                 Icon(
                     imageVector = Icons.Rounded.Restore,
                     contentDescription = null,
-                    tint = CrateColors.StampGreen
+                    tint = scheme.primary
                 )
             },
             title = {
                 Text(
-                    text = "确认批量还原 ${selectedArchives.size} 个应用？",
-                    style = MaterialTheme.typography.titleLarge
+                    text = "确认批量还原 ${selectedAllInSession.size} 项归档？",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = scheme.onSurface
                 )
             },
             text = {
                 Text(
                     text = "将自动还原所选应用本体、应用数据与登录状态及必要权限，尽可能保留原样。",
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant
                 )
             },
             confirmButton = {
@@ -334,10 +640,6 @@ fun RestoreSelectionScreen(
             }
         )
     }
-
-    val scheme = MaterialTheme.colorScheme
-    val semantics = LocalCrateSemanticColors.current
-    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
 
     // 恢复页筛选与排序底部弹窗。
     if (showFilterSheet) {
@@ -401,19 +703,19 @@ fun RestoreSelectionScreen(
                     Text("批量勾选", style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CartoonButton(
-                            text = "全选本批次",
+                            text = if (restoreScope == RestoreScope.ALL) "全选本批次" else "全选当前范围",
                             containerColor = CrateColors.StampGreenLight,
                             modifier = Modifier.weight(1f),
                             shadowOffset = 2.dp,
                             onClick = {
-                                onSelectAll()
+                                selectScopedAll()
                                 showFilterSheet = false
                             }
                         )
                         CartoonButton(
                             text = "清空已选",
                             containerColor = CrateColors.KraftPaperSurface,
-                            enabled = selectedArchives.isNotEmpty(),
+                            enabled = selectedAllInSession.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                             shadowOffset = 2.dp,
                             onClick = {
@@ -429,38 +731,62 @@ fun RestoreSelectionScreen(
         }
     }
 
+    val defaultPassphrase = uiState.settings.defaultPassphrase.ifBlank { null }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(scheme.background)
             .statusBarsPadding()
     ) {
-        // 1. 顶部导航栏：返回 + 批次标题 + 搜索切换 + 全选勾选框（与备份页对齐）。
+        // 1. 顶部导航栏：返回 + 批次标题/当前范围徽章 + 搜索切换 + 全选勾选框。
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onNavigateBack) {
+            IconButton(onClick = { (onBackToScope ?: onNavigateBack).invoke() }) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "返回仓库",
+                    contentDescription = if (onBackToScope != null) "返回选择范围" else "返回仓库",
                     tint = scheme.onBackground
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = activeSession?.label ?: "选择要恢复的明细",
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            color = scheme.onBackground,
+                            fontWeight = FontWeight.Black
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (restoreScope != RestoreScope.ALL) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(semantics.accentContainer)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = restoreScope.badgeLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = semantics.onAccentContainer,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            )
+                        }
+                    }
+                }
                 Text(
-                    text = activeSession?.label ?: "选择要恢复的应用",
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        color = scheme.onBackground,
-                        fontWeight = FontWeight.Black
-                    ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "本批次共 ${sessionArchives.size} 个归档 · 已选 ${selectedArchives.size} 个",
+                    text = "当前范围 ${scopedArchives.size} 项 · 已选 ${selectedInScope.size} 项",
                     style = MaterialTheme.typography.labelMedium,
                     color = scheme.onSurfaceVariant
                 )
@@ -474,18 +800,24 @@ fun RestoreSelectionScreen(
             }
             IconButton(
                 modifier = Modifier.semantics {
-                    contentDescription = if (allSessionSelected) "取消全选本批次" else "全选本批次"
+                    contentDescription = if (allScopedSelected) "取消全选当前范围" else "全选当前范围"
                 },
-                enabled = sessionArchives.isNotEmpty(),
+                enabled = scopedArchives.isNotEmpty(),
                 onClick = {
-                    if (allSessionSelected) onClearSelection() else onSelectAll()
+                    if (allScopedSelected) onClearSelection() else selectScopedAll()
                 }
             ) {
-                RestoreSelectionCheckbox(checked = allSessionSelected)
+                RestoreSelectionCheckbox(checked = allScopedSelected)
             }
         }
 
-        // 2. 平滑展开/收起搜索输入框。
+        // 2. 三步式恢复向导顶部进度条：1 选批次 ✓ -> 2 选范围 ✓ -> 3 选明细 ●。
+        RestoreWizardStepBar(
+            currentStep = 3,
+            onClickStep2 = onBackToScope
+        )
+
+        // 3. 平滑展开/收起搜索输入框。
         AnimatedVisibility(
             visible = searchExpanded,
             enter = fadeIn(tween(200)) + expandVertically(spring(dampingRatio = 0.85f)),
@@ -524,7 +856,11 @@ fun RestoreSelectionScreen(
                 },
                 placeholder = {
                     Text(
-                        text = "搜索应用名、包名或版本号",
+                        text = when (restoreScope) {
+                            RestoreScope.MEDIA_ONLY -> "搜索相册名称、文件夹或备注"
+                            RestoreScope.EXTENDED_ONLY -> "搜索扩展数据类型、目录或备注"
+                            else -> "搜索应用名、包名、版本号或备注"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = scheme.onSurfaceVariant
                     )
@@ -541,39 +877,127 @@ fun RestoreSelectionScreen(
             )
         }
 
-        // 3. 顶部工具栏：左侧分类胶囊可横向滑动，右侧「筛选」与紧凑「刷新」按钮固定不动。
+        // 4. 顶部工具栏：按恢复范围动态展示分类 / 扩展子类型 / 文件夹过滤胶囊，右侧固定「筛选」与「刷新」。
         val sortTag = buildString {
             append(if (sortField == AppSortField.SIZE) "大小" else "名称")
             append(if (sortDirection == SortDirection.DESC) "↓" else "↑")
         }
         StickyFilterToolbar(
             filterLabel = "筛选 $sortTag",
-            filterHighlighted = sortField != AppSortField.SIZE || sortDirection != SortDirection.DESC,
+            filterHighlighted = sortField != AppSortField.SIZE ||
+                sortDirection != SortDirection.DESC ||
+                selectedFolderFilter != null ||
+                selectedExtendedTypeName != null,
             onFilterClick = { showFilterSheet = true },
             onRefreshClick = onRefreshArchives
         ) {
-            items(
-                items = RestoreCategory.entries,
-                key = { it.name }
-            ) { category ->
-                val count = categoryCounts[category] ?: 0
-                val selected = selectedCategory == category
-                val chipLabel = if (count > 0) "${category.label} $count" else category.label
-                CartoonChip(
-                    text = chipLabel,
-                    containerColor = if (selected) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                    onClick = { selectedCategory = category }
-                )
+            when (restoreScope) {
+                RestoreScope.MEDIA_ONLY -> {
+                    item(key = "folder_all") {
+                        CartoonChip(
+                            text = "全部相册 ${scopedArchives.size}",
+                            containerColor = if (selectedFolderFilter == null) {
+                                CrateColors.TapeAmber
+                            } else {
+                                CrateColors.KraftPaperSurface
+                            },
+                            onClick = { selectedFolderFilter = null }
+                        )
+                    }
+                    items(
+                        items = availableFolderLabels,
+                        key = { "folder_$it" }
+                    ) { folder ->
+                        CartoonChip(
+                            text = folder,
+                            icon = Icons.Rounded.Folder,
+                            containerColor = if (selectedFolderFilter == folder) {
+                                CrateColors.TapeAmber
+                            } else {
+                                CrateColors.KraftPaperSurface
+                            },
+                            onClick = {
+                                selectedFolderFilter = if (selectedFolderFilter == folder) null else folder
+                            }
+                        )
+                    }
+                }
+
+                RestoreScope.EXTENDED_ONLY -> {
+                    item(key = "ext_all") {
+                        CartoonChip(
+                            text = "全部扩展 ${scopedArchives.size}",
+                            containerColor = if (selectedExtendedTypeName == null && selectedFolderFilter == null) {
+                                CrateColors.TapeAmber
+                            } else {
+                                CrateColors.KraftPaperSurface
+                            },
+                            onClick = {
+                                selectedExtendedTypeName = null
+                                selectedFolderFilter = null
+                            }
+                        )
+                    }
+                    items(
+                        items = availableExtendedTypes,
+                        key = { "ext_type_${it.name}" }
+                    ) { extType ->
+                        val selected = selectedExtendedTypeName == extType.name
+                        CartoonChip(
+                            text = extType.label,
+                            containerColor = if (selected) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                            onClick = {
+                                selectedExtendedTypeName = if (selected) null else extType.name
+                            }
+                        )
+                    }
+                    if (availableFolderLabels.size > 1) {
+                        items(
+                            items = availableFolderLabels,
+                            key = { "ext_folder_$it" }
+                        ) { folder ->
+                            val selected = selectedFolderFilter == folder
+                            CartoonChip(
+                                text = folder,
+                                icon = Icons.Rounded.Folder,
+                                containerColor = if (selected) {
+                                    CrateColors.StampGreenLight
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                onClick = {
+                                    selectedFolderFilter = if (selected) null else folder
+                                }
+                            )
+                        }
+                    }
+                }
+
+                else -> {
+                    items(
+                        items = availableCategories,
+                        key = { it.name }
+                    ) { category ->
+                        val count = categoryCounts[category] ?: 0
+                        val selected = effectiveCategory == category
+                        val chipLabel = if (count > 0) "${category.label} $count" else category.label
+                        CartoonChip(
+                            text = chipLabel,
+                            containerColor = if (selected) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                            onClick = { selectedCategory = category }
+                        )
+                    }
+                }
             }
         }
 
-        // 竖版待恢复归档列表。
+        // 5. 高性能竖版待恢复明细列表（预计算不可变模型 + 稳定 key/contentType + 无 FlowRow 与按压动画开销）。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            if (sessionArchives.isEmpty() && failedApps.isEmpty()) {
+            if (scopedArchives.isEmpty() && visibleFailedApps.isEmpty()) {
                 CartoonCard(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -581,150 +1005,183 @@ fun RestoreSelectionScreen(
                     containerColor = CrateColors.KraftPaperSurface
                 ) {
                     Text(
-                        text = "该备份批次中暂无可恢复的归档记录",
-                        style = MaterialTheme.typography.bodyMedium
+                        text = "当前恢复范围内暂无可恢复的归档记录",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
                     )
                 }
-            } else if (visibleArchives.isEmpty() && visibleFailedApps.isEmpty()) {
+            } else if (visibleRowModels.isEmpty() && visibleFailedApps.isEmpty()) {
                 CartoonCard(
-                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
                     containerColor = CrateColors.KraftPaperSurface
-                ) { Text("没有匹配的应用或失败记录", style = MaterialTheme.typography.bodyMedium) }
+                ) {
+                    Text(
+                        text = "没有匹配的归档或失败记录",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
             } else {
-                val appArchives = remember(visibleArchives) { visibleArchives.filter { !it.isExtendedData } }
-                val extendedArchives = remember(visibleArchives) { visibleArchives.filter { it.isExtendedData } }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (visibleFailedApps.isNotEmpty()) {
-                        item(key = "hdr_failed_apps") {
-                            Text(
+                        item(key = "hdr_failed_apps", contentType = "section_header") {
+                            RestoreSectionTitle(
                                 text = "备份失败 (${visibleFailedApps.size})",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    color = MaterialTheme.colorScheme.error,
-                                    fontWeight = FontWeight.ExtraBold
-                                ),
-                                modifier = Modifier.padding(top = 2.dp)
+                                color = scheme.error
                             )
                         }
-                        items(visibleFailedApps, key = { "failed_${it.appKey}" }) { failure ->
+                        items(
+                            items = visibleFailedApps,
+                            key = { "failed_${it.appKey}" },
+                            contentType = { "failed_app" }
+                        ) { failure ->
                             RestoreFailureCard(failure)
                         }
                     }
-                    if (appArchives.isNotEmpty()) {
-                        item(key = "hdr_apps") {
-                            Text(
-                                text = "可恢复应用 (${appArchives.size})",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.ExtraBold
-                                ),
-                                modifier = Modifier.padding(top = 2.dp)
+
+                    if (appRows.isNotEmpty()) {
+                        item(key = "hdr_apps", contentType = "section_header") {
+                            RestoreSectionTitle(
+                                text = "可恢复应用 (${appRows.size})",
+                                color = scheme.primary
+                            )
+                        }
+                        items(
+                            items = appRows,
+                            key = { it.id },
+                            contentType = { "app_archive" }
+                        ) { rowModel ->
+                            RestoreArchiveRowCard(
+                                rowModel = rowModel,
+                                selected = rowModel.id in uiState.selectedRestoreIds,
+                                onToggle = { onToggleArchive(rowModel.id) },
+                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                onEditNote = {
+                                    editingNoteTarget = rowModel.archive
+                                    noteDraft = rowModel.archive.note
+                                },
+                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
                             )
                         }
                     }
-                    items(
-                        items = appArchives,
-                        key = { it.id }
-                    ) { archive ->
-                        RestoreArchiveRowCard(
-                            archive = archive,
-                            selected = archive.id in uiState.selectedRestoreIds,
-                            onToggle = { onToggleArchive(archive.id) },
-                            onBrowse = {
-                                onBrowseArchive(
-                                    archive,
-                                    uiState.settings.defaultPassphrase.ifBlank { null }
-                                )
-                            },
-                            onEditNote = {
-                                editingNoteTarget = archive
-                                noteDraft = archive.note
-                            },
-                            onToggleLock = { onToggleArchiveLock(archive.id) }
-                        )
-                    }
-                    if (extendedArchives.isNotEmpty()) {
-                        item(key = "hdr_ext") {
-                            Text(
-                                text = "扩展数据 (${extendedArchives.size})",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.ExtraBold
-                                ),
-                                modifier = Modifier.padding(top = 6.dp)
+
+                    if (mediaRows.isNotEmpty()) {
+                        item(key = "hdr_media", contentType = "section_header") {
+                            RestoreSectionTitle(
+                                text = "相册照片与视频 (${mediaRows.size})",
+                                color = scheme.primary
+                            )
+                        }
+                        items(
+                            items = mediaRows,
+                            key = { it.id },
+                            contentType = { "media_archive" }
+                        ) { rowModel ->
+                            RestoreArchiveRowCard(
+                                rowModel = rowModel,
+                                selected = rowModel.id in uiState.selectedRestoreIds,
+                                onToggle = { onToggleArchive(rowModel.id) },
+                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                onEditNote = {
+                                    editingNoteTarget = rowModel.archive
+                                    noteDraft = rowModel.archive.note
+                                },
+                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
                             )
                         }
                     }
-                    items(
-                        items = extendedArchives,
-                        key = { it.id }
-                    ) { archive ->
-                        RestoreArchiveRowCard(
-                            archive = archive,
-                            selected = archive.id in uiState.selectedRestoreIds,
-                            onToggle = { onToggleArchive(archive.id) },
-                            onBrowse = {
-                                onBrowseArchive(
-                                    archive,
-                                    uiState.settings.defaultPassphrase.ifBlank { null }
-                                )
-                            },
-                            onEditNote = {
-                                editingNoteTarget = archive
-                                noteDraft = archive.note
-                            },
-                            onToggleLock = { onToggleArchiveLock(archive.id) }
-                        )
+
+                    if (otherExtRows.isNotEmpty()) {
+                        item(key = "hdr_ext", contentType = "section_header") {
+                            RestoreSectionTitle(
+                                text = "其他扩展数据 (${otherExtRows.size})",
+                                color = scheme.primary
+                            )
+                        }
+                        items(
+                            items = otherExtRows,
+                            key = { it.id },
+                            contentType = { "extended_archive" }
+                        ) { rowModel ->
+                            RestoreArchiveRowCard(
+                                rowModel = rowModel,
+                                selected = rowModel.id in uiState.selectedRestoreIds,
+                                onToggle = { onToggleArchive(rowModel.id) },
+                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                onEditNote = {
+                                    editingNoteTarget = rowModel.archive
+                                    noteDraft = rowModel.archive.note
+                                },
+                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                            )
+                        }
+                    }
+
+                    item(key = "restore_list_bottom_spacer", contentType = "spacer") {
+                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }
         }
 
-        // 底部常驻汇总与「开始恢复」主行动栏。
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(if (isMd3) MaterialTheme.colorScheme.surfaceContainer else CrateColors.KraftPaperSurface)
-                .then(if (isMd3) Modifier else Modifier.border(width = 2.dp, color = CrateColors.InkOutline))
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+        // 6. 底部常驻汇总与「开始恢复」主行动栏（完整适配四态主题）。
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = scheme.surfaceContainer,
+            border = if (isMd3) {
+                BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.5f))
+            } else {
+                BorderStroke(2.dp, semantics.borderColor)
+            }
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "已选 ${selectedArchives.size} / ${sessionArchives.size} 个应用",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                        text = "已选 ${selectedAllInSession.size} / ${scopedArchives.size} 项",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            color = scheme.onSurface,
+                            fontWeight = FontWeight.ExtraBold
+                        )
                     )
                     Text(
                         text = "共 ${formatBytes(selectedTotalBytes)}",
                         style = MaterialTheme.typography.labelLarge.copy(
-                            color = CrateColors.StampGreen,
+                            color = semantics.onSuccessContainer,
                             fontWeight = FontWeight.ExtraBold
                         )
                     )
                 }
 
                 CartoonButton(
-                    text = if (selectedArchives.isNotEmpty()) {
-                        "开始恢复 (${selectedArchives.size})"
+                    text = if (selectedAllInSession.isNotEmpty()) {
+                        "开始拆箱恢复 (${selectedAllInSession.size})"
                     } else {
                         "请先勾选至少一个归档"
                     },
                     leadingIcon = Icons.Rounded.Restore,
-                    enabled = selectedArchives.isNotEmpty(),
+                    enabled = selectedAllInSession.isNotEmpty(),
                     containerColor = CrateColors.AcrylicMint,
                     contentColor = CrateColors.InkOutline,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val hasRootPrivate = selectedArchives.any {
-                            it.backupMode == BackupMode.ROOT || it.includesPrivateData
+                        val hasRootPrivate = selectedAllInSession.any {
+                            !it.isExtendedData && (it.backupMode == BackupMode.ROOT || it.includesPrivateData)
                         }
                         if (hasRootPrivate) {
                             showRootRestoreHint = true
@@ -738,17 +1195,49 @@ fun RestoreSelectionScreen(
     }
 }
 
+/**
+ * 恢复明细列表的分组小标题。
+ *
+ * @param text 标题文案。
+ * @param color 标题文字颜色。
+ */
+@Composable
+private fun RestoreSectionTitle(
+    text: String,
+    color: Color
+) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleMedium.copy(
+            color = color,
+            fontWeight = FontWeight.ExtraBold
+        ),
+        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+    )
+}
+
+/**
+ * 展示单条备份失败记录的错误提示卡片。
+ *
+ * @param failure 备份失败记录元数据。
+ */
 @Composable
 private fun RestoreFailureCard(failure: BackupFailureRecord) {
-    CartoonCard(
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val shape = RoundedCornerShape(16.dp)
+
+    Surface(
         modifier = Modifier.fillMaxWidth(),
-        containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.42f),
-        cornerRadius = 16.dp,
-        shadowOffset = 2.dp,
-        contentPadding = PaddingValues(12.dp)
+        shape = shape,
+        color = scheme.errorContainer.copy(alpha = 0.52f),
+        border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(11.dp)
         ) {
@@ -761,23 +1250,23 @@ private fun RestoreFailureCard(failure: BackupFailureRecord) {
                 Text(
                     text = failure.appName,
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
-                    color = MaterialTheme.colorScheme.onErrorContainer
+                    color = scheme.onErrorContainer
                 )
                 Text(
                     text = "${failure.packageName} · ${failure.userLabel}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.82f)
+                    color = scheme.onErrorContainer.copy(alpha = 0.82f)
                 )
                 Text(
                     text = "失败原因：${failure.reason}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer
+                    color = scheme.onErrorContainer
                 )
                 if (failure.possibleCause.isNotBlank()) {
                     Text(
                         text = "可能原因：${failure.possibleCause}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.9f)
+                        color = scheme.onErrorContainer.copy(alpha = 0.9f)
                     )
                 }
             }
@@ -786,268 +1275,242 @@ private fun RestoreFailureCard(failure: BackupFailureRecord) {
 }
 
 /**
- * 竖版恢复选择列表中的单行归档卡片。
+ * 恢复明细列表的高性能单行归档卡片。
  *
- * @param archive 归档记录。
- * @param selected 是否已勾选待恢复。
+ * 性能优化设计：
+ * - 不使用带按压弹簧动画订阅的 `CartoonCard(onClick = ...)`，避免每次滚动回收重建动画状态；
+ * - 不使用多遍测量的 `FlowRow`，改为单行副标题 + 最多 3 枚扁平微徽章的单遍 `Row`；
+ * - 底部快捷操作栏采用轻量 `RestoreInlineActionChip`，减少嵌套 `Surface` 节点数量。
+ *
+ * @param rowModel 预计算的不可变行展示模型。
+ * @param selected 当前行是否已勾选待恢复。
  * @param onToggle 切换勾选状态回调。
+ * @param onBrowse 打开归档内部文件浏览器回调。
+ * @param onEditNote 打开备注编辑弹窗回调。
+ * @param onToggleLock 切换锁定防误删状态回调。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RestoreArchiveRowCard(
-    archive: ArchiveRecord,
+    rowModel: RestoreArchiveRowModel,
     selected: Boolean,
     onToggle: () -> Unit,
     onBrowse: () -> Unit,
     onEditNote: () -> Unit,
     onToggleLock: () -> Unit
 ) {
-    CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = if (selected) {
-            CrateColors.StampGreenLight.copy(alpha = 0.72f)
-        } else {
-            CrateColors.CreamCard
-        },
-        cornerRadius = 16.dp,
-        shadowOffset = 2.5.dp,
-        contentPadding = PaddingValues(11.dp),
-        onClick = onToggle
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val cardShape = RoundedCornerShape(if (isMd3) 18.dp else 16.dp)
+    val bgColor = if (selected) {
+        semantics.successContainer.copy(alpha = if (isMd3) 0.55f else 0.72f)
+    } else {
+        scheme.surfaceContainerLow
+    }
+    val borderStroke = when {
+        isMd3 && selected -> BorderStroke(1.5.dp, scheme.primary.copy(alpha = 0.65f))
+        isMd3 -> BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f))
+        else -> BorderStroke(1.8.dp, if (selected) scheme.primary else semantics.borderColor)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(bgColor, cardShape)
+            .border(borderStroke, cardShape)
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (archive.isExtendedData) {
-                    val extIcon = when (archive.extendedDataType) {
-                        ExtendedDataType.CONTACTS -> Icons.Rounded.Contacts
-                        ExtendedDataType.SMS -> Icons.Rounded.Sms
-                        ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
-                        ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
-                        ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
-                        ExtendedDataType.NOTES -> Icons.Rounded.EditNote
-                        ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
-                        ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
-                        null -> Icons.Rounded.FolderOpen
+                if (rowModel.isExtendedData) {
+                    val iconBg = if (rowModel.isMediaArchive) {
+                        semantics.cyanContainer
+                    } else {
+                        semantics.violetContainer
+                    }
+                    val iconFg = if (rowModel.isMediaArchive) {
+                        semantics.onCyanContainer
+                    } else {
+                        semantics.onVioletContainer
                     }
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
+                            .size(44.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.tertiaryContainer),
+                            .background(iconBg),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = extIcon,
-                            contentDescription = archive.appName,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(24.dp)
+                            imageVector = iconForExtendedType(rowModel.archive.extendedDataType),
+                            contentDescription = rowModel.title,
+                            tint = iconFg,
+                            modifier = Modifier.size(23.dp)
                         )
                     }
                 } else {
                     AppIconImage(
-                        packageName = archive.packageName,
-                        contentDescription = archive.appName,
-                        size = 46.dp
+                        packageName = rowModel.archive.packageName,
+                        contentDescription = rowModel.title,
+                        size = 44.dp
                     )
                 }
-                Spacer(modifier = Modifier.width(12.dp))
+
+                Spacer(modifier = Modifier.width(11.dp))
+
                 Column(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Text(
-                        text = archive.appName,
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                        text = rowModel.title,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            color = scheme.onSurface,
+                            fontWeight = FontWeight.ExtraBold
+                        ),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (archive.note.isNotBlank()) {
+                    Text(
+                        text = rowModel.subtitleLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (rowModel.noteText != null) {
                         Text(
-                            text = "备注：${archive.note}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            text = rowModel.noteText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = scheme.primary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (archive.versionName.isNotBlank()) {
-                            RestoreMicroTag(
-                                text = "v${archive.versionName}",
-                                bg = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxWidth = 136.dp
-                            )
-                        }
-                        if (!archive.isExtendedData) {
-                            RestoreMicroTag(
-                                text = if (archive.includesPrivateData) "本体 + 完整数据" else "本体 / 外部数据",
-                                bg = if (archive.includesPrivateData) {
-                                    CrateColors.StampGreenLight
-                                } else {
-                                    CrateColors.KraftPaperSurface
-                                },
-                                fg = if (archive.includesPrivateData) {
-                                    CrateColors.StampGreen
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                    if (rowModel.badges.isNotEmpty()) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            rowModel.badges.forEach { badge ->
+                                val (bg, fg) = when (badge.tone) {
+                                    RestoreBadgeTone.SUCCESS -> semantics.successContainer to semantics.onSuccessContainer
+                                    RestoreBadgeTone.ACCENT -> semantics.accentContainer to semantics.onAccentContainer
+                                    RestoreBadgeTone.CYAN -> semantics.cyanContainer to semantics.onCyanContainer
+                                    RestoreBadgeTone.VIOLET -> semantics.violetContainer to semantics.onVioletContainer
+                                    RestoreBadgeTone.DANGER -> scheme.errorContainer to scheme.onErrorContainer
+                                    RestoreBadgeTone.NEUTRAL -> scheme.surfaceContainerHigh to scheme.onSurfaceVariant
                                 }
-                            )
-                        }
-                        if (archive.packageName.isNotBlank() && !archive.isExtendedData) {
-                            RestoreMicroTag(
-                                text = archive.packageName,
-                                bg = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxWidth = 164.dp
-                            )
-                        }
-                        if (archive.isExtendedData) {
-                            RestoreMicroTag(
-                                text = "扩展数据",
-                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.35f),
-                                fg = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (archive.isLocked) {
-                            RestoreMicroTag(
-                                text = "已锁定",
-                                bg = CrateColors.TapeAmber,
-                                fg = CrateColors.InkOutline
-                            )
-                        }
-                        if (archive.isCdcSnapshot) {
-                            RestoreMicroTag(
-                                text = "省空间去重",
-                                bg = CrateColors.StampGreenLight,
-                                fg = CrateColors.StampGreen
-                            )
-                        }
-                        if (archive.userId != 0) {
-                            RestoreMicroTag(
-                                text = archive.userLabel,
-                                bg = CrateColors.AcrylicViolet.copy(alpha = 0.28f),
-                                fg = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (archive.isSystemApp) {
-                            RestoreMicroTag(
-                                text = "系统",
-                                bg = CrateColors.KraftPaperDeep,
-                                fg = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        if (archive.includesPrivateData && archive.preservesLoginMeta) {
-                            RestoreMicroTag(
-                                text = "含完整数据·保登录态",
-                                bg = CrateColors.StampGreenLight,
-                                fg = CrateColors.StampGreen
-                            )
-                        }
-                        if (archive.isIncremental) {
-                            RestoreMicroTag(
-                                text = if (archive.skippedFilesCount > 0) {
-                                    "增量 · 跳过 ${archive.skippedFilesCount} 项"
-                                } else {
-                                    "增量"
-                                },
-                                bg = CrateColors.TapeAmber.copy(alpha = 0.45f),
-                                fg = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (archive.encrypted) {
-                            RestoreMicroTag(
-                                text = "密码保护",
-                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
-                                fg = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        when (archive.verifiedState) {
-                            VerifyState.VALID -> RestoreMicroTag(
-                                text = "文件完好",
-                                bg = CrateColors.StampGreenLight,
-                                fg = CrateColors.StampGreen
-                            )
-
-                            VerifyState.CORRUPTED -> RestoreMicroTag(
-                                text = "校验异常",
-                                bg = CrateColors.DangerRedLight,
-                                fg = CrateColors.DangerRed
-                            )
-
-                            VerifyState.VERIFYING -> RestoreMicroTag(
-                                text = "校验中",
-                                bg = CrateColors.AcrylicCyan.copy(alpha = 0.30f),
-                                fg = MaterialTheme.colorScheme.onSurface
-                            )
-
-                            VerifyState.UNKNOWN -> Unit
+                                RestoreMicroTag(
+                                    text = badge.text,
+                                    bg = bg,
+                                    fg = fg,
+                                    maxWidth = 112.dp
+                                )
+                            }
                         }
                     }
                 }
-                Spacer(modifier = Modifier.width(10.dp))
+
+                Spacer(modifier = Modifier.width(8.dp))
+
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = formatBytes(archive.archiveSizeBytes),
+                        text = rowModel.sizeText,
                         style = MaterialTheme.typography.labelMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface,
+                            color = scheme.onSurface,
                             fontWeight = FontWeight.ExtraBold
                         )
                     )
-                    val boxShape = RoundedCornerShape(8.dp)
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(boxShape)
-                            .background(if (selected) CrateColors.AcrylicMint else MaterialTheme.colorScheme.background)
-                            .border(2.dp, MaterialTheme.colorScheme.outline, boxShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "已勾选恢复",
-                                tint = CrateColors.InkOutline,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
+                    RestoreSelectionCheckbox(checked = selected)
                 }
             }
 
-            // 快照快捷工具栏：浏览内容 / 备注 / 锁定防误删。
+            HorizontalDivider(
+                thickness = 0.8.dp,
+                color = scheme.outlineVariant.copy(alpha = 0.45f)
+            )
+
+            // 轻量快照快捷工具栏：浏览内容 / 备注 / 锁定防误删。
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                CartoonChip(
+                RestoreInlineActionChip(
                     text = "浏览内容",
                     icon = Icons.Rounded.FolderOpen,
-                    containerColor = CrateColors.KraftPaperSurface,
+                    highlighted = false,
                     onClick = onBrowse
                 )
-                CartoonChip(
-                    text = if (archive.note.isBlank()) "备注" else "改备注",
+                RestoreInlineActionChip(
+                    text = if (rowModel.hasNote) "改备注" else "备注",
                     icon = Icons.Rounded.EditNote,
-                    containerColor = CrateColors.KraftPaperSurface,
+                    highlighted = rowModel.hasNote,
                     onClick = onEditNote
                 )
-                CartoonChip(
-                    text = if (archive.isLocked) "已锁定" else "锁定",
-                    icon = if (archive.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                    containerColor = if (archive.isLocked) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                RestoreInlineActionChip(
+                    text = if (rowModel.isLocked) "已锁定" else "锁定",
+                    icon = if (rowModel.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                    highlighted = rowModel.isLocked,
                     onClick = onToggleLock
                 )
             }
         }
+    }
+}
+
+/**
+ * 列表行底部使用的零 `Surface` 轻量快捷操作胶囊，兼顾四态主题对比度与滑动帧率。
+ *
+ * @param text 按钮短文案。
+ * @param icon 前置矢量图标。
+ * @param highlighted 是否使用强调高亮底色。
+ * @param onClick 点击回调。
+ */
+@Composable
+private fun RestoreInlineActionChip(
+    text: String,
+    icon: ImageVector,
+    highlighted: Boolean,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val shape = RoundedCornerShape(9.dp)
+    val bg = if (highlighted) semantics.accentContainer else scheme.surfaceContainerHigh
+    val fg = if (highlighted) semantics.onAccentContainer else scheme.onSurface
+
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(bg, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(13.dp)
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                color = fg,
+                fontWeight = FontWeight.Bold
+            ),
+            maxLines = 1
+        )
     }
 }
 
@@ -1086,12 +1549,12 @@ private fun RestoreSelectionCheckbox(checked: Boolean) {
 }
 
 /**
- * 恢复选择行内的紧凑卡通微标签，支持限制最大宽度并在超长时省略。
+ * 恢复选择行内的紧凑微标签，支持限制最大宽度并在超长时省略。
  *
  * @param text 标签文本。
  * @param bg 背景填充色。
  * @param fg 前景文字色。
- * @param maxWidth 可选最大宽度上限（避免超长版本号或包名挤占后续胶囊）。
+ * @param maxWidth 可选最大宽度上限。
  */
 @Composable
 private fun RestoreMicroTag(
@@ -1110,8 +1573,7 @@ private fun RestoreMicroTag(
         modifier = sizeMod
             .clip(shape)
             .background(bg)
-            .border(1.dp, CrateColors.InkOutline.copy(alpha = 0.55f), shape)
-            .padding(horizontal = 5.dp, vertical = 1.5.dp),
+            .padding(horizontal = 6.dp, vertical = 2.dp),
         contentAlignment = Alignment.CenterStart
     ) {
         Text(
