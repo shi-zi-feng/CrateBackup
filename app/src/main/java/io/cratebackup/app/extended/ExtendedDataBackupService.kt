@@ -14,10 +14,15 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.ExtendedBackupResult
+import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -35,17 +40,83 @@ import org.json.JSONObject
  * - [ExtendedDataType.WIFI_CONFIG]：已保存 Wi-Fi 配置（需 Root，备份/还原 `WifiConfigStore.xml`）；
  * - [ExtendedDataType.LAUNCHER_LAYOUT]：默认桌面布局（需 Root，备份/还原默认启动器的 `databases` 与 `shared_prefs`）；
  * - [ExtendedDataType.NOTES] 与 [ExtendedDataType.RECORDINGS]：用户选择的笔记或录音文件夹；
- * - [ExtendedDataType.PHOTOS_VIDEOS]：系统媒体库中当前授权范围内的照片与视频。
+ * - [ExtendedDataType.PHOTOS] 与 [ExtendedDataType.VIDEOS]：按文件夹细选备份与恢复的相册照片、视频；
+ * - 历史兼容项 [ExtendedDataType.PHOTOS_VIDEOS]：旧版合并相册归档的向后兼容入口。
  *
  * 严格隐私约束：禁止在任何日志中输出联系人姓名、手机号、短信正文、通话记录或 Wi-Fi 密码。
  *
  * @property context 应用上下文，用于访问 ContentResolver 与包管理器。
  * @property rootShellHelper Root 特权命令执行助手。
+ * @property mediaFolderScanner 相册双引擎（Rust vs MediaStore）文件夹扫描器。
  */
+@Suppress("DEPRECATION")
 class ExtendedDataBackupService(
     private val context: Context,
-    private val rootShellHelper: RootShellHelper = RootShellHelper()
+    private val rootShellHelper: RootShellHelper = RootShellHelper(),
+    private val mediaFolderScanner: MediaFolderScanner = MediaFolderScanner(context)
 ) {
+
+    /**
+     * 异步并行估算全部（或指定集合）扩展数据类型的条目数量与预计备份体积。
+     *
+     * 单项估算失败或缺少权限时不会中断其他项，而是在对应 [ExtendedDataEstimate] 中标记状态与提示文案。
+     *
+     * @param rootAvailable 当前设备是否已检测到可用 Root 权限。
+     * @param types 需要统计的扩展数据类型列表，默认为 [ExtendedDataType.selectableEntries]。
+     * @return 按 [ExtendedDataType] 索引的预计统计映射表。
+     */
+    suspend fun estimateAllExtendedData(
+        rootAvailable: Boolean = false,
+        types: List<ExtendedDataType> = ExtendedDataType.selectableEntries
+    ): Map<ExtendedDataType, ExtendedDataEstimate> = withContext(Dispatchers.IO) {
+        coroutineScope {
+            types.map { type ->
+                async {
+                    type to estimateSingleExtendedData(type = type, rootAvailable = rootAvailable)
+                }
+            }.awaitAll().toMap(LinkedHashMap())
+        }
+    }
+
+    /**
+     * 异步估算单个扩展数据类型的条目数量与预计占用字节数。
+     *
+     * @param type 目标扩展数据类型。
+     * @param rootAvailable 当前设备是否具备 Root 权限。
+     * @return 结构化预计统计结果 [ExtendedDataEstimate]。
+     */
+    suspend fun estimateSingleExtendedData(
+        type: ExtendedDataType,
+        rootAvailable: Boolean = false
+    ): ExtendedDataEstimate = withContext(Dispatchers.IO) {
+        val startedMs = System.currentTimeMillis()
+        try {
+            when (type) {
+                ExtendedDataType.CONTACTS -> estimateContacts(startedMs)
+                ExtendedDataType.SMS -> estimateSms(startedMs)
+                ExtendedDataType.CALL_LOGS -> estimateCallLogs(startedMs)
+                ExtendedDataType.WIFI_CONFIG -> estimateWifiConfig(rootAvailable, startedMs)
+                ExtendedDataType.LAUNCHER_LAYOUT -> estimateLauncherLayout(rootAvailable, startedMs)
+                ExtendedDataType.NOTES,
+                ExtendedDataType.RECORDINGS -> estimateSelectedSafFolder(type, startedMs)
+
+                ExtendedDataType.PHOTOS -> estimateMediaKind(type, MediaKind.PHOTOS)
+                ExtendedDataType.VIDEOS -> estimateMediaKind(type, MediaKind.VIDEOS)
+                ExtendedDataType.PHOTOS_VIDEOS -> estimateLegacyPhotosVideos(startedMs)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (t: Throwable) {
+            Log.w(TAG, "估算扩展数据体积失败 type=${type.name}: ${t.javaClass.simpleName}")
+            ExtendedDataEstimate(
+                type = type,
+                available = false,
+                summaryText = "统计失败",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L),
+                errorMessage = t.message ?: t.javaClass.simpleName
+            )
+        }
+    }
 
     /**
      * 批量备份用户选中的全部扩展数据类型。
@@ -69,11 +140,15 @@ class ExtendedDataBackupService(
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
+     * @param selectedMediaFolders 可选的相册文件夹白名单（仅对 [ExtendedDataType.PHOTOS] / [ExtendedDataType.VIDEOS] 生效；
+     * 为 `null` 时自动遵循 [io.cratebackup.app.data.ExtendedDataSourceStore] 持久化勾选范围）。
+     * @param shouldCancel 取消状态检测回调。
      * @return 结构化备份结果 [ExtendedBackupResult]。
      */
     suspend fun backupSingle(
         type: ExtendedDataType,
         backupDirPath: String,
+        selectedMediaFolders: Set<String>? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
@@ -89,6 +164,18 @@ class ExtendedDataBackupService(
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.backupSelectedFolder(context, type, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS -> ExtendedArchiveContent.backupPhotos(
+                    context = context,
+                    extendedDir = extendedDir,
+                    selectedFolders = selectedMediaFolders,
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
+                ExtendedDataType.VIDEOS -> ExtendedArchiveContent.backupVideos(
+                    context = context,
+                    extendedDir = extendedDir,
+                    selectedFolders = selectedMediaFolders,
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
                 ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.backupGallery(context, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
             }
@@ -126,11 +213,15 @@ class ExtendedDataBackupService(
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
+     * @param selectedMediaFolders 可选的相册文件夹白名单（仅对 [ExtendedDataType.PHOTOS] / [ExtendedDataType.VIDEOS] 生效；
+     * 为 `null` 时恢复归档内该分类的全部文件夹）。
+     * @param shouldCancel 取消状态检测回调。
      * @return 结构化恢复结果 [ExtendedBackupResult]。
      */
     suspend fun restoreSingle(
         type: ExtendedDataType,
         backupDirPath: String,
+        selectedMediaFolders: Set<String>? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
@@ -146,6 +237,18 @@ class ExtendedDataBackupService(
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.restoreSelectedFolder(context, type, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS -> ExtendedArchiveContent.restorePhotos(
+                    context = context,
+                    extendedDir = extendedDir,
+                    selectedFolders = selectedMediaFolders,
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
+                ExtendedDataType.VIDEOS -> ExtendedArchiveContent.restoreVideos(
+                    context = context,
+                    extendedDir = extendedDir,
+                    selectedFolders = selectedMediaFolders,
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
                 ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.restoreGallery(context, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
             }
@@ -190,6 +293,10 @@ class ExtendedDataBackupService(
             ExtendedDataType.LAUNCHER_LAYOUT,
             ExtendedDataType.NOTES,
             ExtendedDataType.RECORDINGS -> return true
+            ExtendedDataType.PHOTOS -> return forWrite ||
+                ExtendedArchiveContent.canReadMediaKind(context, MediaKind.PHOTOS)
+            ExtendedDataType.VIDEOS -> return forWrite ||
+                ExtendedArchiveContent.canReadMediaKind(context, MediaKind.VIDEOS)
             ExtendedDataType.PHOTOS_VIDEOS -> return forWrite ||
                 ExtendedArchiveContent.hasVisualReadPermission(context)
         }
@@ -1025,6 +1132,273 @@ class ExtendedDataBackupService(
         val phones: MutableList<PhoneEntry> = ArrayList()
     )
 
+    /**
+     * 估算联系人条目数与导出 JSON 预计字节数。
+     *
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 联系人预计统计结果。
+     */
+    private fun estimateContacts(startedMs: Long): ExtendedDataEstimate {
+        if (!hasPermissionFor(ExtendedDataType.CONTACTS, forWrite = false)) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.CONTACTS,
+                available = false,
+                permissionRequired = true,
+                summaryText = "需授予通讯录读取权限",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val count = context.contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID),
+            null,
+            null,
+            null
+        )?.use { it.count } ?: 0
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.CONTACTS,
+            itemCount = count,
+            estimatedSizeBytes = count.toLong() * ESTIMATED_BYTES_PER_CONTACT,
+            available = true,
+            summaryText = "$count 位联系人",
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * 估算短信条数与导出 JSON 预计字节数。
+     *
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 短信预计统计结果。
+     */
+    private fun estimateSms(startedMs: Long): ExtendedDataEstimate {
+        if (!hasPermissionFor(ExtendedDataType.SMS, forWrite = false)) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.SMS,
+                available = false,
+                permissionRequired = true,
+                summaryText = "需授予短信读取权限",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val count = context.contentResolver.query(
+            Telephony.Sms.CONTENT_URI,
+            arrayOf(Telephony.Sms._ID),
+            null,
+            null,
+            null
+        )?.use { it.count } ?: 0
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.SMS,
+            itemCount = count,
+            estimatedSizeBytes = count.toLong() * ESTIMATED_BYTES_PER_SMS,
+            available = true,
+            summaryText = "$count 条短信",
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * 估算通话记录条数与导出 JSON 预计字节数。
+     *
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 通话记录预计统计结果。
+     */
+    private fun estimateCallLogs(startedMs: Long): ExtendedDataEstimate {
+        if (!hasPermissionFor(ExtendedDataType.CALL_LOGS, forWrite = false)) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.CALL_LOGS,
+                available = false,
+                permissionRequired = true,
+                summaryText = "需授予通话记录读取权限",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val count = context.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            arrayOf(CallLog.Calls._ID),
+            null,
+            null,
+            null
+        )?.use { it.count } ?: 0
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.CALL_LOGS,
+            itemCount = count,
+            estimatedSizeBytes = count.toLong() * ESTIMATED_BYTES_PER_CALL_LOG,
+            available = true,
+            summaryText = "$count 条通话记录",
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * 通过轻量 Root `stat` 命令估算系统 Wi-Fi 配置文件体积。
+     *
+     * @param rootAvailable 设备是否具备 Root 权限。
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return Wi-Fi 配置预计统计结果。
+     */
+    private suspend fun estimateWifiConfig(rootAvailable: Boolean, startedMs: Long): ExtendedDataEstimate {
+        if (!rootAvailable) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.WIFI_CONFIG,
+                available = false,
+                summaryText = "需要 Root 权限",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
+        val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
+        val script = "if [ -f $qApex ]; then stat -c '%s' $qApex 2>/dev/null || wc -c < $qApex; " +
+            "elif [ -f $qLegacy ]; then stat -c '%s' $qLegacy 2>/dev/null || wc -c < $qLegacy; else echo 0; fi"
+        val res = rootShellHelper.execSu(script, timeoutMs = 5_000L)
+        val bytes = res.stdout.trim().lines().firstOrNull()?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.WIFI_CONFIG,
+            itemCount = if (bytes > 0L) 1 else 0,
+            estimatedSizeBytes = bytes,
+            available = bytes > 0L,
+            summaryText = if (bytes > 0L) "配置文件已就绪" else "未检测到 Wi-Fi 配置文件",
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * 通过轻量 Root `du -sk` 命令估算默认桌面布局数据库与配置目录体积。
+     *
+     * @param rootAvailable 设备是否具备 Root 权限。
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 桌面布局预计统计结果。
+     */
+    private suspend fun estimateLauncherLayout(rootAvailable: Boolean, startedMs: Long): ExtendedDataEstimate {
+        if (!rootAvailable) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.LAUNCHER_LAYOUT,
+                available = false,
+                summaryText = "需要 Root 权限",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val launcherPkg = resolveDefaultLauncherPackage()
+            ?: return ExtendedDataEstimate(
+                type = ExtendedDataType.LAUNCHER_LAYOUT,
+                available = false,
+                summaryText = "未识别默认桌面",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        if (!RootShellHelper.isValidPackageName(launcherPkg)) {
+            return ExtendedDataEstimate(
+                type = ExtendedDataType.LAUNCHER_LAYOUT,
+                available = false,
+                summaryText = "默认桌面包名异常",
+                scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+            )
+        }
+        val qBase = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
+        val script = "du -sk $qBase/databases $qBase/shared_prefs 2>/dev/null | awk '{s+=\$1} END {print s+0}'"
+        val res = rootShellHelper.execSu(script, timeoutMs = 5_000L)
+        val kib = res.stdout.trim().lines().firstOrNull()?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val bytes = kib * 1024L
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.LAUNCHER_LAYOUT,
+            itemCount = if (bytes > 0L) 1 else 0,
+            estimatedSizeBytes = bytes,
+            available = true,
+            summaryText = "默认桌面配置",
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
+    /**
+     * 估算用户通过 SAF 选择的笔记或录音来源文件夹的文件数与体积。
+     *
+     * @param type 目标类型（[ExtendedDataType.NOTES] 或 [ExtendedDataType.RECORDINGS]）。
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 来源文件夹预计统计结果。
+     */
+    private fun estimateSelectedSafFolder(type: ExtendedDataType, startedMs: Long): ExtendedDataEstimate {
+        val estimate = ExtendedArchiveContent.estimateSelectedFolder(context, type)
+        val elapsed = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        if (!estimate.configured) {
+            return ExtendedDataEstimate(
+                type = type,
+                available = false,
+                summaryText = "未选择来源文件夹",
+                scanElapsedMs = elapsed
+            )
+        }
+        if (!estimate.readable) {
+            return ExtendedDataEstimate(
+                type = type,
+                available = false,
+                permissionRequired = true,
+                summaryText = "来源文件夹读取权限已失效，请重新选择",
+                scanElapsedMs = elapsed
+            )
+        }
+        return ExtendedDataEstimate(
+            type = type,
+            itemCount = estimate.fileCount,
+            estimatedSizeBytes = estimate.totalSizeBytes,
+            available = true,
+            summaryText = "${estimate.fileCount} 个文件",
+            scanElapsedMs = elapsed
+        )
+    }
+
+    /**
+     * 通过双引擎 [MediaFolderScanner] 扫描并估算相册照片或视频的文件夹分桶、条目数与总大小。
+     *
+     * @param type 对应的扩展数据类型（[ExtendedDataType.PHOTOS] 或 [ExtendedDataType.VIDEOS]）。
+     * @param kind 目标媒体分类。
+     * @return 包含全部文件夹分桶、扫描引擎与耗时的 [ExtendedDataEstimate]。
+     */
+    private suspend fun estimateMediaKind(type: ExtendedDataType, kind: MediaKind): ExtendedDataEstimate {
+        if (!hasPermissionFor(type, forWrite = false)) {
+            return ExtendedDataEstimate(
+                type = type,
+                available = false,
+                permissionRequired = true,
+                summaryText = "需授予${kind.label}访问权限"
+            )
+        }
+        val scanResult = mediaFolderScanner.scanFolders(kind = kind)
+        val unit = if (kind == MediaKind.PHOTOS) "张" else "个"
+        return ExtendedDataEstimate(
+            type = type,
+            itemCount = scanResult.totalFileCount,
+            estimatedSizeBytes = scanResult.totalSizeBytes,
+            available = true,
+            summaryText = "${scanResult.folders.size} 个文件夹 · ${scanResult.totalFileCount} $unit",
+            mediaFolders = scanResult.folders,
+            scanEngine = scanResult.engineUsed,
+            scanElapsedMs = scanResult.elapsedMs,
+            fallbackReason = scanResult.fallbackReason
+        )
+    }
+
+    /**
+     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的估算入口。
+     *
+     * @param startedMs 统计起始时间戳（毫秒）。
+     * @return 合并后的相册预计统计结果。
+     */
+    private suspend fun estimateLegacyPhotosVideos(startedMs: Long): ExtendedDataEstimate {
+        val photos = estimateMediaKind(ExtendedDataType.PHOTOS, MediaKind.PHOTOS)
+        val videos = estimateMediaKind(ExtendedDataType.VIDEOS, MediaKind.VIDEOS)
+        return ExtendedDataEstimate(
+            type = ExtendedDataType.PHOTOS_VIDEOS,
+            itemCount = photos.itemCount + videos.itemCount,
+            estimatedSizeBytes = photos.estimatedSizeBytes + videos.estimatedSizeBytes,
+            available = photos.available || videos.available,
+            permissionRequired = photos.permissionRequired && videos.permissionRequired,
+            summaryText = "照片 ${photos.itemCount} 张 · 视频 ${videos.itemCount} 个",
+            mediaFolders = photos.mediaFolders + videos.mediaFolders,
+            scanEngine = photos.scanEngine ?: videos.scanEngine,
+            scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        )
+    }
+
     companion object {
         private const val TAG = "CrateBackup.Extended"
         private const val CONTACTS_FILE_NAME = "contacts.json"
@@ -1034,6 +1408,9 @@ class ExtendedDataBackupService(
         private const val LAUNCHER_META_FILE_NAME = "launcher_meta.json"
         private const val WIFI_APEX_PATH = "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml"
         private const val WIFI_LEGACY_PATH = "/data/misc/wifi/WifiConfigStore.xml"
+        private const val ESTIMATED_BYTES_PER_CONTACT = 384L
+        private const val ESTIMATED_BYTES_PER_SMS = 280L
+        private const val ESTIMATED_BYTES_PER_CALL_LOG = 200L
         private val NETWORK_TAG_REGEX = Regex("""<Network\b""")
     }
 }
