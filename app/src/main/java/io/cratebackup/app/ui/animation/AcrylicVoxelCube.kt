@@ -151,6 +151,9 @@ object AcrylicVoxelCubeRenderer {
     /**
      * 按画家算法严格深度顺序绘制 4×4×4 实心卡通亚克力立方体。
      *
+     * 支持可选的 BLAKE3 X 光逐层质检高亮：当 [xrayLayerHighlight] 在 `0f..4f` 区间内时，
+     * 低于或正处于扫描平面的体素层将叠加坡度青色校验光晕（或损坏态红色警示光晕）。
+     *
      * @param drawScope Canvas 绘制作用域。
      * @param state 立方体体素状态。
      * @param originX 立方体底面后角 `(0,0,0)` 的屏幕投影 X。
@@ -159,6 +162,8 @@ object AcrylicVoxelCubeRenderer {
      * @param scratch 零分配绘制缓冲区。
      * @param drawFloorShadow 是否绘制地面投射阴影与底座参考框。
      * @param alphaScale 全局透明度缩放（`0f..1f`）。
+     * @param xrayLayerHighlight X 光质检扫描高度（`<0f` 关闭，`0f..4f` 表示从底层到顶层逐层扫过）。
+     * @param xrayCorrupted X 光质检是否检测到损坏（为 `true` 时高层触发珊瑚红警示脉冲）。
      */
     fun drawCube(
         drawScope: DrawScope,
@@ -168,7 +173,9 @@ object AcrylicVoxelCubeRenderer {
         voxelUnit: Float,
         scratch: IsoDrawScratch,
         drawFloorShadow: Boolean = true,
-        alphaScale: Float = 1f
+        alphaScale: Float = 1f,
+        xrayLayerHighlight: Float = -1f,
+        xrayCorrupted: Boolean = false
     ) {
         if (alphaScale <= 0.01f) return
         val dim = AcrylicVoxelCubeState.GRID_DIM
@@ -187,6 +194,19 @@ object AcrylicVoxelCubeRenderer {
 
         // 画家算法严格顺序：底到顶 (z: 0..3)，后到前 (x: 0..3, y: 0..3)。
         for (z in 0 until dim) {
+            // 计算 X 光逐层扫描对当前层颜色的调制色（零额外对象分配）。
+            val layerTint = if (xrayLayerHighlight >= 0f) {
+                val dist = xrayLayerHighlight - z.toFloat()
+                when {
+                    xrayCorrupted && z >= 2 && dist > 0f -> CrateColors.DangerRed
+                    dist in -0.25f..0.75f -> CrateColors.LaserCyan
+                    dist > 0.75f -> CrateColors.AcrylicMint
+                    else -> Color.Unspecified
+                }
+            } else {
+                Color.Unspecified
+            }
+
             for (x in 0 until dim) {
                 for (y in 0 until dim) {
                     val idx = z * 16 + y * 4 + x
@@ -194,13 +214,18 @@ object AcrylicVoxelCubeRenderer {
 
                     val pop = IsometricMath.easeOutBack(state.popProgress[idx], overshoot = 1.85f)
                         .coerceIn(0.18f, 1.15f)
+                    val voxelColor = if (layerTint != Color.Unspecified) {
+                        blendXrayTint(state.colors[idx], layerTint, if (xrayCorrupted && z >= 2) 0.62f else 0.45f)
+                    } else {
+                        state.colors[idx]
+                    }
                     drawSolidCartoonAcrylicVoxel(
                         drawScope = drawScope,
                         gx = x.toFloat(),
                         gy = y.toFloat(),
                         gz = z.toFloat(),
                         scale = pop,
-                        baseColor = state.colors[idx],
+                        baseColor = voxelColor,
                         originX = originX,
                         originY = originY,
                         voxelUnit = voxelUnit,
@@ -222,6 +247,25 @@ object AcrylicVoxelCubeRenderer {
                 alphaScale = alphaScale * ((state.landedCount - 48) / 16f).coerceIn(0.25f, 1f)
             )
         }
+    }
+
+    /**
+     * 将体素基础色与 X 光校验光晕色线性混合，用于在质检门架内凸显逐层 BLAKE3 校验进度。
+     *
+     * @param base 体素原始图标色。
+     * @param tint X 光青色/通过薄荷绿/损坏警示红。
+     * @param ratio 混合权重（`0f..1f`）。
+     * @return 混合后的体素颜色。
+     */
+    private fun blendXrayTint(base: Color, tint: Color, ratio: Float): Color {
+        val t = ratio.coerceIn(0f, 1f)
+        val inv = 1f - t
+        return Color(
+            red = base.red * inv + tint.red * t,
+            green = base.green * inv + tint.green * t,
+            blue = base.blue * inv + tint.blue * t,
+            alpha = base.alpha
+        )
     }
 
     /**

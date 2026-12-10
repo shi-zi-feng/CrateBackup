@@ -6,76 +6,148 @@ import io.cratebackup.app.ui.theme.CrateColors
 import kotlin.math.exp
 
 /**
- * 工坊 2.5D 舞台编排方向。
+ * 大小应用双轨分流阈值（100MB）：小于该体积的应用在打包舞台中走上方 3 路「并行快车道」，
+ * 大于等于该体积的应用走主线重型工位，与后台双轨并发调度器严格对齐。
+ */
+const val FAST_LANE_SIZE_THRESHOLD_BYTES: Long = 100L * 1024L * 1024L
+
+/**
+ * 工坊 2.5D 流水线工厂编排方向。
  */
 enum class ChoreographyDirection {
-    /** 正向打包模式：真实图标 4×4 切片 -> 实心亚克力立方体 -> 跃入纸箱 -> 封箱盖章 -> 发运。 */
+    /** 正向打包流水线：真实图标 4×4 切片 -> 实心亚克力立方体 -> 跃入纸箱 -> 封箱盖章 -> 出库。 */
     BACKUP,
 
-    /** 反向恢复模式：封箱入场 -> 撕胶开盖 -> 亚克力立方体跃出 -> 切片向上飞回重建 4×4 图标。 */
-    RESTORE
+    /** 反向恢复流水线：已封纸箱入场 -> 撕胶开盖 -> 亚克力立方体跃出 -> 切片向上飞回重建 4×4 图标 -> 空箱回收。 */
+    RESTORE,
+
+    /** 纸箱质检流水线：已封纸箱滑入 -> 穿过 BLAKE3 蓝青色 X 光扫描门架透视校验 -> 盖绿色 VERIFIED 或红色 CORRUPTED 章分流出库。 */
+    VERIFY
 }
 
 /**
  * 编排队列中的单个应用/归档视觉任务项。
  *
- * @property key 唯一键（打包时为 `app.appKey`，恢复时为 `archive.id`）。
+ * @property key 唯一键（打包时为 `app.appKey`，恢复或校验时为 `archive.id`）。
  * @property label 展示名称。
  * @property iconPixelGrid 真实应用图标提取的 4×4（16 色）ARGB 像素网格。
  * @property accentColors 备用应用高亮色板。
+ * @property isFastLane 是否归属于 `<100MB` 小应用并行快车道（默认 `false` 以保持向后兼容）。
  */
 data class ChoreographyItem(
     val key: String,
     val label: String,
     val iconPixelGrid: List<Int>,
-    val accentColors: List<Int>
+    val accentColors: List<Int>,
+    val isFastLane: Boolean = false
 )
 
 /**
- * 解耦连续编排机的细粒度视觉阶段。
+ * 多工位流水线工厂编排机的细粒度视觉阶段。
  */
 enum class ChoreographyPhase {
     /** 队列尚未开始。 */
     IDLE,
 
-    /** 打包：激光扫描顶部 4×4 真实图标并逐块抛入左下角实心亚克力立方体。 */
+    /** 打包：激光扫描顶部 4×4 真实图标并逐块抛入左下角实心亚克力立方体（切片台）。 */
     BACKUP_SLICE,
 
-    /** 打包：完整 4×4×4 实心亚克力立方体抛物线跃入纸箱并触发果冻挤压。 */
+    /** 打包：完整 4×4×4 实心亚克力立方体抛物线跃入纸箱并触发果冻挤压（装箱台）。 */
     BACKUP_PACK_LEAP,
 
-    /** 打包：四折耳合拢 -> 琥珀胶带拉合星光 -> BLAKE3 盖章。 */
+    /** 打包：四折耳合拢 -> 琥珀胶带拉合星光 -> BLAKE3 盖章（封箱盖章台）。 */
     BACKUP_SEAL,
 
-    /** 打包：传送带发运旧箱向右，同时新空箱自左侧无缝滑入。 */
+    /** 打包：传送带发运旧箱向右出库，同时下一只新空箱自左侧无缝滑入（出库口）。 */
     BACKUP_DISPATCH,
 
-    /** 恢复：封好箱的纸箱滑入 -> 撕开琥珀胶带并弹开四片折耳。 */
+    /** 恢复：封好箱的纸箱滑入 -> 撕开琥珀胶带并弹开四片折耳（撕胶开盖工位）。 */
     RESTORE_ARRIVE_UNSEAL,
 
-    /** 恢复：4×4×4 实心亚克力立方体从箱内弹跃而出落到左下角底座。 */
+    /** 恢复：4×4×4 实心亚克力立方体从箱内弹跃而出落到左下角底座（弹跃拆箱工位）。 */
     RESTORE_UNBOX_LEAP,
 
-    /** 恢复：体素从立方体逐块剥离并沿抛物线向上飞入 4×4 图标框重建应用图标。 */
+    /** 恢复：体素从立方体逐块剥离并沿抛物线向上飞入 4×4 图标框重建应用图标（图标拼回工位）。 */
     RESTORE_RECONSTRUCT,
 
-    /** 恢复：空箱滑出，下一只待恢复封箱从左侧无缝接续入场。 */
+    /** 恢复：空箱滑出回收，下一只待恢复封箱从左侧无缝接续入场（空箱回收口）。 */
     RESTORE_HANDOFF,
 
-    /** 队列全部视觉编排已完成并静止。 */
+    /** 质检：已封纸箱沿传送带滑入 BLAKE3 X 光扫描门架前方（待检入库工位）。 */
+    VERIFY_ARRIVE,
+
+    /** 质检：纸箱缓慢穿过 BLAKE3 蓝青色 X 光扫描门架，箱体半透明透视内部体素块逐层校验。 */
+    VERIFY_XRAY_SCAN,
+
+    /** 质检：校验通过盖绿色「VERIFIED」印章并沿主线滑出，损坏则盖红色「CORRUPTED」警示章并分流标记。 */
+    VERIFY_STAMP_DISPATCH,
+
+    /** 队列全部视觉编排已完成并静止收敛。 */
     ALL_DONE
 }
 
 /**
- * 生产-消费解耦连续编排状态机。
+ * 并行快车道单条通道的复用动画槽位（零逐帧堆分配）。
  *
- * 后端 Rust 引擎与批处理 `su` 以 100% 极限原生速度执行，无需任何 UI 休眠阻塞；
- * 本状态机在 `withFrameNanos` 中以指数平滑动态倍速（`1.0x..2.4x`）流畅消费队列中的每个应用：
- * - `backlog <= 1` 时保持优雅的 `1.0x`（约 1.85s/应用）。
- * - `backlog >= 4` 时平滑加速至 `2.4x`（约 0.77s/应用），绝不瞬移、不生硬跳帧。
- * - 支持一键「跳过动画」直达完成态，并在全部收敛后通过 [isSettled] 暂停 `withFrameNanos`。
+ * 用于在正向打包模式下同时展示最多 3 个 `<100MB` 小应用迷你纸箱并行封箱、盖章与出库。
  *
- * @property direction 编排方向（正向打包或反向恢复）。
+ * @property laneIndex 通道编号（`0..2`）。
+ * @property active 当前通道是否正在执行动画。
+ * @property itemKey 当前绑定应用的唯一键。
+ * @property label 当前绑定应用的显示名称。
+ * @property progress 当前动画归一化进度（`0f..1f`）。
+ * @property durationSec 完整走完快车道所需基础时长（秒）。
+ * @property isFailed 后端是否已判定该项失败。
+ * @property accentColor 迷你纸箱内微缩体素的主色调。
+ * @property secondaryColor 迷你纸箱内微缩体素的次色调。
+ */
+class FastLaneSlot(
+    val laneIndex: Int,
+    var active: Boolean = false,
+    var itemKey: String = "",
+    var label: String = "",
+    var progress: Float = 0f,
+    var durationSec: Float = 0.72f,
+    var isFailed: Boolean = false,
+    var accentColor: Color = CrateColors.AcrylicCyan,
+    var secondaryColor: Color = CrateColors.TapeAmber
+)
+
+/**
+ * 主线出库口正在滑出的已处理纸箱复用槽位（零逐帧堆分配）。
+ *
+ * 实现多工位同屏视觉连续性：当上一只纸箱交接给本槽位继续滑向右端出库口时，
+ * 主工位已立即切入下一只纸箱的切片/拆箱/扫描流程，呈现真正的工业流水线工厂。
+ *
+ * @property active 当前是否有纸箱正在滑出出库口。
+ * @property progress 出库滑行进度（`0f..1f`）。
+ * @property sealed 纸箱是否处于封箱态（打包/质检为 `true`，恢复空箱回收为 `false`）。
+ * @property stampIsCorrupted 是否盖有红色「CORRUPTED」警示章（仅质检损坏分流时为 `true`）。
+ * @property divertDown 损坏件是否沿分流斜坡向下偏移。
+ */
+class OutgoingBoxSlot(
+    var active: Boolean = false,
+    var progress: Float = 0f,
+    var sealed: Boolean = true,
+    var stampIsCorrupted: Boolean = false,
+    var divertDown: Boolean = false
+)
+
+/**
+ * 生产-消费解耦的多工位流水线工厂编排状态机。
+ *
+ * 设计要点：
+ * - 后端 Rust 引擎与双轨并发调度器以 100% 原生满速执行，前端状态机在 `withFrameNanos` 中
+ *   以指数平滑动态倍速（`1.0x..2.6x`）消费队列，避免生硬跳帧或卡死。
+ * - **多工位同屏流水线**：通过 [outgoingBox] 承接上一只出库纸箱，同时主工位处理当前纸箱、
+ *   左侧入口工位提前预显下一只待入场纸箱，实现多箱同屏连续推进。
+ * - **大小应用双轨映射**：打包模式下，`isFastLane = true` 的小应用自动分配至最多 3 条并行快车道
+ *   [fastLaneSlots]，`isFastLane = false` 的大应用走主线重型工位；纯小应用批次也会流畅走完并收敛。
+ * - **三模式统一复用**：同时支持 [ChoreographyDirection.BACKUP]、[ChoreographyDirection.RESTORE]
+ *   与 [ChoreographyDirection.VERIFY]（BLAKE3 X 光透视质检）。
+ * - **零空闲功耗**：全部主线、快车道、出库纸箱与粒子收敛后，[isSettled] 返回 `true` 通知舞台退出帧循环。
+ *
+ * @property direction 编排方向（正向打包、反向恢复或完整性校验）。
  */
 class ChoreographyQueueState(
     val direction: ChoreographyDirection
@@ -92,15 +164,21 @@ class ChoreographyQueueState(
     /** 顶部 4×4 真实图标网格当前展示的 16 色像素数组。 */
     val iconCellColors: Array<Color> = Array(16) { AcrylicVoxelCubeState.DEFAULT_PALETTE[it % 5] }
 
-    /** 当前正在视觉演示的队列索引。 */
+    /** `<100MB` 小应用 3 路并行快车道预分配槽位数组。 */
+    val fastLaneSlots: Array<FastLaneSlot> = Array(FAST_LANE_CAPACITY) { FastLaneSlot(laneIndex = it) }
+
+    /** 右侧出库口正在滑出的上一只主线纸箱槽位（实现多箱同屏连续推进）。 */
+    val outgoingBox: OutgoingBoxSlot = OutgoingBoxSlot()
+
+    /** 当前正在主线视觉演示的原始队列索引（无主线项时指向最后一个索引或越界）。 */
     var currentIndex: Int = 0
         private set
 
-    /** 已完成全部视觉编排的应用数量。 */
+    /** 已完成全部视觉编排的应用/归档总数（主线完成数 + 快车道完成数）。 */
     var visuallyCompletedCount: Int = 0
         private set
 
-    /** 当前视觉编排阶段。 */
+    /** 当前主线视觉编排阶段。 */
     var phase: ChoreographyPhase = ChoreographyPhase.IDLE
         private set
 
@@ -108,7 +186,7 @@ class ChoreographyQueueState(
     var phaseT: Float = 0f
         private set
 
-    /** 当前经过指数阻尼平滑后的播放倍速（`1.0f..2.4f`）。 */
+    /** 当前经过指数阻尼平滑后的播放倍速（`1.0f..2.6f`）。 */
     var speedMultiplier: Float = 1f
         private set
 
@@ -116,36 +194,108 @@ class ChoreographyQueueState(
     var elapsedSec: Float = 0f
         private set
 
-    /** 传送带累计滚动像素位移。 */
+    /** 主传送带累计滚动像素位移。 */
     var beltScrollPx: Float = 0f
+        private set
+
+    /** 快车道顶部轨道累计滚动像素位移。 */
+    var fastBeltScrollPx: Float = 0f
         private set
 
     /** 纸箱接住/弹射立方体后的果冻挤压余震计时（`0f..1f`）。 */
     var boxImpactT: Float = 0f
         private set
 
+    /** 当前批次是否包含快车道小应用项（用于舞台决定是否展示顶部并行快车道轨道）。 */
+    var hasFastLaneItems: Boolean = false
+        private set
+
+    /** 左侧入库工位是否还有下一只等待滑入的主线纸箱。 */
+    var hasNextMainItem: Boolean = false
+        private set
+
+    /** 质检模式下当前主线纸箱是否被后端判定为损坏（`true` 时触发红色 CORRUPTED 章与分流）。 */
+    var currentItemCorrupted: Boolean = false
+        private set
+
+    /** 质检模式下 X 光扫描当前归一化进度（`0f..1f`，用于透视门架与体素逐层高亮）。 */
+    var xrayScanProgress: Float = 0f
+        private set
+
+    /** 主线待处理项在 `items` 中的索引序列。 */
+    private var mainItemIndices: IntArray = IntArray(0)
+
+    /** 当前主线处理到 [mainItemIndices] 的游标位置。 */
+    private var mainCursor: Int = 0
+
+    /** 主线已视觉完成的数量。 */
+    private var mainCompletedCount: Int = 0
+
+    /** 快车道待处理项在 `items` 中的索引序列。 */
+    private var fastItemIndices: IntArray = IntArray(0)
+
+    /** 已派发进快车道槽位的游标位置。 */
+    private var fastDispatchCursor: Int = 0
+
+    /** 快车道已视觉完成的数量。 */
+    private var fastCompletedCount: Int = 0
+
+    /** 已完成分组缓存对应的队列规模与首尾键签名，避免逐帧重复分配分组数组。 */
+    private var cachedPartitionSize: Int = -1
+    private var cachedFirstKey: String? = null
+    private var cachedLastKey: String? = null
+
     /** 当前应用已发射的正向/反向切片计数（`0..64`）。 */
     private var emittedCount: Int = 0
 
-    /** 当前已绑定的视觉应用键。 */
+    /** 当前主线已绑定的视觉应用键。 */
     private var boundItemKey: String? = null
 
     /** 是否处于跳过动画完成态。 */
     private var skipped: Boolean = false
 
     /**
-     * 获取当前视觉活跃的应用唯一键（用于顶部应用轮播自动滚动与激光高亮）。
+     * 获取当前视觉活跃的应用/归档唯一键（用于顶部队列轮播自动滚动与高亮）。
+     *
+     * 优先返回主线活跃项；若当前仅快车道在运行，则返回首条活跃快车道项的键。
+     *
+     * @param items 本批次全部视觉任务项。
+     * @return 当前活跃项唯一键；空闲或全部完成时返回 `null`。
      */
     fun currentVisualKey(items: List<ChoreographyItem>): String? {
-        if (phase == ChoreographyPhase.ALL_DONE || phase == ChoreographyPhase.IDLE) return null
-        return items.getOrNull(currentIndex)?.key
+        if (phase == ChoreographyPhase.ALL_DONE) return null
+        if (phase != ChoreographyPhase.IDLE && mainCursor < mainItemIndices.size) {
+            return items.getOrNull(mainItemIndices[mainCursor])?.key
+        }
+        for (i in 0 until FAST_LANE_CAPACITY) {
+            val slot = fastLaneSlots[i]
+            if (slot.active) return slot.itemKey
+        }
+        return null
     }
 
     /**
-     * 判断当前编排机是否已全部静止收敛（用于暂停 `withFrameNanos` 实现零空闲唤醒）。
+     * 查询当前快车道中正在同步运行的迷你纸箱数量（`0..3`）。
+     *
+     * @return 当前活跃快车道数量。
+     */
+    fun activeFastLaneCount(): Int {
+        var count = 0
+        for (i in 0 until FAST_LANE_CAPACITY) {
+            if (fastLaneSlots[i].active) count++
+        }
+        return count
+    }
+
+    /**
+     * 判断当前编排机是否已全部静止收敛（用于暂停 `withFrameNanos` 实现零空闲唤醒功耗）。
+     *
+     * @return 若主线、快车道、出库纸箱、切片粒子与体素弹跳均已静止返回 `true`。
      */
     fun isSettled(): Boolean {
         if (phase != ChoreographyPhase.IDLE && phase != ChoreographyPhase.ALL_DONE) return false
+        if (activeFastLaneCount() > 0) return false
+        if (outgoingBox.active) return false
         if (sliceSystem.hasActiveParticles()) return false
         if (cubeState.hasSettlingPop()) return false
         if (boxImpactT in 0.001f..0.999f) return false
@@ -153,36 +303,57 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 立即跳过剩余视觉编排队列，直达平稳完成态。
+     * 立即跳过剩余视觉编排队列，清空在途快车道与出库纸箱并直达平稳完成态。
      *
      * @param totalItems 队列总项数。
      */
     fun skipToComplete(totalItems: Int) {
         skipped = true
         visuallyCompletedCount = totalItems
+        mainCompletedCount = mainItemIndices.size
+        fastCompletedCount = fastItemIndices.size
+        mainCursor = mainItemIndices.size
+        fastDispatchCursor = fastItemIndices.size
         currentIndex = totalItems
+        hasNextMainItem = false
         phase = ChoreographyPhase.ALL_DONE
         phaseT = 1f
         boxImpactT = 1f
+        xrayScanProgress = 1f
+        outgoingBox.active = false
+        outgoingBox.progress = 1f
+        for (i in 0 until FAST_LANE_CAPACITY) {
+            fastLaneSlots[i].active = false
+            fastLaneSlots[i].progress = 1f
+        }
         sliceSystem.reset()
-        if (direction == ChoreographyDirection.RESTORE) {
-            for (i in 0 until 16) iconCellAlpha[i] = 1f
-            cubeState.reset()
-        } else {
-            for (i in 0 until 16) iconCellAlpha[i] = 0.2f
-            cubeState.reset()
+        when (direction) {
+            ChoreographyDirection.RESTORE -> {
+                for (i in 0 until 16) iconCellAlpha[i] = 1f
+                cubeState.reset()
+            }
+
+            ChoreographyDirection.VERIFY -> {
+                for (i in 0 until 16) iconCellAlpha[i] = 1f
+                cubeState.reset()
+            }
+
+            ChoreographyDirection.BACKUP -> {
+                for (i in 0 until 16) iconCellAlpha[i] = 0.2f
+                cubeState.reset()
+            }
         }
     }
 
     /**
-     * 推进一帧连续物理与队列编排。
+     * 推进一帧多工位流水线工厂与双轨快车道物理编排。
      *
      * @param dtSec 帧间隔（秒）。
-     * @param items 本批次全部待演示应用项。
-     * @param completedKeys 后端已完成的应用键集合。
-     * @param failedKeys 后端已失败的应用键集合（用于避免失败项导致编排队列卡死在扫描阶段）。
-     * @param liveChunkIndex 后端正在处理的实时切片进度（`0..64`，仅打包且当前项未完成时参考）。
-     * @param liveActiveKey 后端当前正在处理的活跃应用键。
+     * @param items 本批次全部待演示视觉项。
+     * @param completedKeys 后端已完成的任务键集合（质检模式下为校验通过集合）。
+     * @param failedKeys 后端已失败的任务键集合（质检模式下为损坏归档集合，避免队列卡死）。
+     * @param liveChunkIndex 后端正在处理的实时切片进度（`0..64`）。
+     * @param liveActiveKey 后端当前正在处理的活跃任务键。
      * @param isEngineFinished 后端是否已全部执行完毕。
      * @param skipRequested 用户是否触发了「跳过动画」。
      */
@@ -198,14 +369,20 @@ class ChoreographyQueueState(
     ) {
         if (items.isEmpty()) {
             phase = if (isEngineFinished) ChoreographyPhase.ALL_DONE else ChoreographyPhase.IDLE
+            hasFastLaneItems = false
+            hasNextMainItem = false
             return
         }
+
+        ensurePartitionCached(items)
+
         if (skipRequested && !skipped) {
             skipToComplete(items.size)
             return
         }
-        if (phase == ChoreographyPhase.ALL_DONE) {
-            // 仅让残余弹跳收尾。
+
+        if (phase == ChoreographyPhase.ALL_DONE && activeFastLaneCount() == 0 && !outgoingBox.active) {
+            // 仅让残余弹跳收尾，收尾完毕后 isSettled() 返回 true 退出帧循环。
             if (boxImpactT in 0.001f..0.999f) {
                 boxImpactT = (boxImpactT + dtSec * 3.2f).coerceAtMost(1f)
             }
@@ -215,61 +392,95 @@ class ChoreographyQueueState(
 
         elapsedSec += dtSec
 
-        // 首次启动队列。
-        if (phase == ChoreographyPhase.IDLE) {
-            currentIndex = 0
-            visuallyCompletedCount = 0
-            startItem(items[0])
+        // 首次启动时，若存在主线项则启动首项主线编排。
+        if (phase == ChoreographyPhase.IDLE && mainItemIndices.isNotEmpty() && mainCursor < mainItemIndices.size) {
+            val firstIdx = mainItemIndices[mainCursor]
+            currentIndex = firstIdx
+            startMainItem(items[firstIdx], failedKeys)
         }
 
-        // 计算后端积压数量（含已完成与已失败终态项）并指数平滑调整播放倍速（1.0x -> 2.4x）。
-        val terminalCount = (completedKeys + failedKeys).size
+        // 计算后端积压数量（含已完成与已失败终态项）并指数平滑调整播放倍速（1.0x -> 2.6x）。
+        val terminalCount = countTerminalItems(items, completedKeys, failedKeys)
         val effectiveCompleted = if (isEngineFinished) items.size else terminalCount
         val backlog = (effectiveCompleted - visuallyCompletedCount).coerceAtLeast(0)
         val targetSpeed = when {
-            backlog >= 4 -> 2.4f
-            backlog == 3 -> 1.95f
-            backlog == 2 -> 1.48f
+            backlog >= 6 -> 2.6f
+            backlog >= 4 -> 2.25f
+            backlog == 3 -> 1.85f
+            backlog == 2 -> 1.45f
             else -> 1.0f
         }
-        val smoothAlpha = 1f - exp(-6.0f * dtSec)
+        val smoothAlpha = if (dtSec > 0f) 1f - exp(-6.0f * dtSec) else 1f
         speedMultiplier += (targetSpeed - speedMultiplier) * smoothAlpha
 
-        val item = items.getOrNull(currentIndex)
-        if (item == null) {
-            phase = ChoreographyPhase.ALL_DONE
-            return
-        }
-        if (boundItemKey != item.key) {
-            startItem(item)
-        }
+        // 1. 推进右侧出库口正在滑出的上一只主线纸箱（与当前主工位同屏并发推进）。
+        stepOutgoingBox(dtSec)
 
-        val itemCompletedByBackend = isEngineFinished || item.key in completedKeys || item.key in failedKeys
-
-        when (phase) {
-            ChoreographyPhase.BACKUP_SLICE -> stepBackupSlice(
+        // 2. 推进 `<100MB` 小应用 3 路并行快车道（仅正向打包模式激活）。
+        if (direction == ChoreographyDirection.BACKUP && fastItemIndices.isNotEmpty()) {
+            stepFastLanes(
                 dtSec = dtSec,
-                itemCompleted = itemCompletedByBackend,
-                liveChunk = if (liveActiveKey == item.key) liveChunkIndex else 0
+                items = items,
+                completedKeys = completedKeys,
+                failedKeys = failedKeys,
+                liveActiveKey = liveActiveKey,
+                isEngineFinished = isEngineFinished
             )
-
-            ChoreographyPhase.BACKUP_PACK_LEAP -> stepBackupPackLeap(dtSec)
-            ChoreographyPhase.BACKUP_SEAL -> stepBackupSeal(dtSec)
-            ChoreographyPhase.BACKUP_DISPATCH -> stepBackupDispatch(dtSec, items)
-
-            ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> stepRestoreArriveUnseal(dtSec)
-            ChoreographyPhase.RESTORE_UNBOX_LEAP -> stepRestoreUnboxLeap(dtSec)
-            ChoreographyPhase.RESTORE_RECONSTRUCT -> stepRestoreReconstruct(
-                dtSec = dtSec,
-                itemCompleted = itemCompletedByBackend
-            )
-
-            ChoreographyPhase.RESTORE_HANDOFF -> stepRestoreHandoff(dtSec, items)
-
-            ChoreographyPhase.IDLE, ChoreographyPhase.ALL_DONE -> Unit
         }
 
-        // 推进双向飞行切片与体素弹跳。
+        // 3. 推进主线重型工位（大应用打包 / 全量恢复 / 全量 X 光质检）。
+        val mainFinished = mainCursor >= mainItemIndices.size
+        if (!mainFinished) {
+            val itemIdx = mainItemIndices[mainCursor]
+            currentIndex = itemIdx
+            val item = items[itemIdx]
+            if (boundItemKey != item.key) {
+                startMainItem(item, failedKeys)
+            }
+            hasNextMainItem = mainCursor + 1 < mainItemIndices.size
+
+            val itemCompletedByBackend = isEngineFinished ||
+                item.key in completedKeys ||
+                item.key in failedKeys
+            if (item.key in failedKeys) {
+                currentItemCorrupted = true
+            }
+
+            when (phase) {
+                ChoreographyPhase.BACKUP_SLICE -> stepBackupSlice(
+                    dtSec = dtSec,
+                    itemCompleted = itemCompletedByBackend,
+                    liveChunk = if (liveActiveKey == item.key) liveChunkIndex else 0
+                )
+
+                ChoreographyPhase.BACKUP_PACK_LEAP -> stepBackupPackLeap(dtSec)
+                ChoreographyPhase.BACKUP_SEAL -> stepBackupSeal(dtSec)
+                ChoreographyPhase.BACKUP_DISPATCH -> stepBackupDispatch(dtSec, items, failedKeys)
+
+                ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> stepRestoreArriveUnseal(dtSec)
+                ChoreographyPhase.RESTORE_UNBOX_LEAP -> stepRestoreUnboxLeap(dtSec)
+                ChoreographyPhase.RESTORE_RECONSTRUCT -> stepRestoreReconstruct(
+                    dtSec = dtSec,
+                    itemCompleted = itemCompletedByBackend
+                )
+
+                ChoreographyPhase.RESTORE_HANDOFF -> stepRestoreHandoff(dtSec, items, failedKeys)
+
+                ChoreographyPhase.VERIFY_ARRIVE -> stepVerifyArrive(dtSec)
+                ChoreographyPhase.VERIFY_XRAY_SCAN -> stepVerifyXrayScan(
+                    dtSec = dtSec,
+                    itemCompleted = itemCompletedByBackend
+                )
+
+                ChoreographyPhase.VERIFY_STAMP_DISPATCH -> stepVerifyStampDispatch(dtSec, items, failedKeys)
+
+                ChoreographyPhase.IDLE, ChoreographyPhase.ALL_DONE -> Unit
+            }
+        } else {
+            hasNextMainItem = false
+        }
+
+        // 4. 推进双向飞行切片与体素弹跳。
         sliceSystem.step(dtSec) { reverse, voxelIdx, iconCellIdx, color ->
             if (!reverse) {
                 cubeState.landVoxel(voxelIdx, color)
@@ -278,16 +489,182 @@ class ChoreographyQueueState(
             }
         }
         cubeState.step(dtSec)
+
+        // 5. 汇总双轨视觉完成计数，并判断是否全部收敛进入 ALL_DONE。
+        visuallyCompletedCount = (mainCompletedCount + fastCompletedCount).coerceAtMost(items.size)
+        val allMainDone = mainCompletedCount >= mainItemIndices.size
+        val allFastDone = fastCompletedCount >= fastItemIndices.size && activeFastLaneCount() == 0
+        if (allMainDone && allFastDone) {
+            phase = ChoreographyPhase.ALL_DONE
+            phaseT = 1f
+        }
     }
 
     /**
-     * 初始化队列中单个应用的视觉状态与真实 4×4 图标颜色矩阵。
+     * 缓存本批次任务项的主线/快车道分组索引，避免在 60/120fps 帧循环中重复分配数组。
+     *
+     * @param items 本批次全部视觉任务项。
      */
-    private fun startItem(item: ChoreographyItem) {
+    private fun ensurePartitionCached(items: List<ChoreographyItem>) {
+        val firstKey = items.firstOrNull()?.key
+        val lastKey = items.lastOrNull()?.key
+        if (cachedPartitionSize == items.size && cachedFirstKey == firstKey && cachedLastKey == lastKey) {
+            return
+        }
+        cachedPartitionSize = items.size
+        cachedFirstKey = firstKey
+        cachedLastKey = lastKey
+
+        if (direction != ChoreographyDirection.BACKUP) {
+            // 恢复与完整性校验模式下，所有归档均走主线重型工位。
+            mainItemIndices = IntArray(items.size) { it }
+            fastItemIndices = IntArray(0)
+            hasFastLaneItems = false
+        } else {
+            var mainCount = 0
+            var fastCount = 0
+            for (i in items.indices) {
+                if (items[i].isFastLane) fastCount++ else mainCount++
+            }
+            val mainArr = IntArray(mainCount)
+            val fastArr = IntArray(fastCount)
+            var m = 0
+            var f = 0
+            for (i in items.indices) {
+                if (items[i].isFastLane) {
+                    fastArr[f++] = i
+                } else {
+                    mainArr[m++] = i
+                }
+            }
+            mainItemIndices = mainArr
+            fastItemIndices = fastArr
+            hasFastLaneItems = fastCount > 0
+        }
+    }
+
+    /**
+     * 统计本批次中已被后端标记为终态（成功或失败）的任务项数量。
+     */
+    private fun countTerminalItems(
+        items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
+        failedKeys: Set<String>
+    ): Int {
+        var count = 0
+        for (i in items.indices) {
+            val k = items[i].key
+            if (k in completedKeys || k in failedKeys) count++
+        }
+        return count
+    }
+
+    /**
+     * 推进右侧出库口正在滑出的上一只主线纸箱动画。
+     *
+     * @param dtSec 帧间隔（秒）。
+     */
+    private fun stepOutgoingBox(dtSec: Float) {
+        if (!outgoingBox.active) return
+        outgoingBox.progress += dtSec * speedMultiplier / 0.42f
+        if (outgoingBox.progress >= 1f) {
+            outgoingBox.active = false
+            outgoingBox.progress = 1f
+        }
+    }
+
+    /**
+     * 推进 `<100MB` 小应用 3 路并行快车道：自动从待派发队列填充空闲通道，
+     * 并根据后端完成状态平滑加速封箱滑出。
+     *
+     * @param dtSec 帧间隔（秒）。
+     * @param items 本批次全部视觉任务项。
+     * @param completedKeys 后端已完成任务键集合。
+     * @param failedKeys 后端已失败任务键集合。
+     * @param liveActiveKey 后端当前活跃任务键。
+     * @param isEngineFinished 后端是否已全部结束。
+     */
+    private fun stepFastLanes(
+        dtSec: Float,
+        items: List<ChoreographyItem>,
+        completedKeys: Set<String>,
+        failedKeys: Set<String>,
+        liveActiveKey: String?,
+        isEngineFinished: Boolean
+    ) {
+        // 1. 尝试为所有空闲快车道分配新的待处理小应用。
+        for (lane in 0 until FAST_LANE_CAPACITY) {
+            val slot = fastLaneSlots[lane]
+            if (slot.active) continue
+            if (fastDispatchCursor >= fastItemIndices.size) break
+
+            val item = items[fastItemIndices[fastDispatchCursor]]
+            val readyToLaunch = isEngineFinished ||
+                item.key in completedKeys ||
+                item.key in failedKeys ||
+                item.key == liveActiveKey ||
+                activeFastLaneCount() < FAST_LANE_CAPACITY
+
+            if (readyToLaunch) {
+                fastDispatchCursor++
+                slot.active = true
+                slot.itemKey = item.key
+                slot.label = item.label
+                slot.progress = 0f
+                // 错开 3 条快车道的基础耗时，避免 3 只迷你箱完全机械同步显得僵硬。
+                slot.durationSec = 0.64f + lane * 0.08f
+                slot.isFailed = item.key in failedKeys
+                val palette = resolveIconGridColors(item.iconPixelGrid, item.accentColors)
+                slot.accentColor = palette[0]
+                slot.secondaryColor = palette[5]
+            }
+        }
+
+        // 2. 推进所有活跃快车道槽位。
+        var anyActive = false
+        for (lane in 0 until FAST_LANE_CAPACITY) {
+            val slot = fastLaneSlots[lane]
+            if (!slot.active) continue
+            anyActive = true
+
+            val itemDone = isEngineFinished ||
+                slot.itemKey in completedKeys ||
+                slot.itemKey in failedKeys
+            if (slot.itemKey in failedKeys) {
+                slot.isFailed = true
+            }
+
+            if (itemDone) {
+                slot.progress += dtSec * speedMultiplier / slot.durationSec
+                if (slot.progress >= 1f) {
+                    slot.active = false
+                    slot.progress = 1f
+                    fastCompletedCount++
+                }
+            } else {
+                // 后端仍在压缩该小应用时，迷你箱先滑至封箱位前保持等待（最多 0.56）。
+                slot.progress = (slot.progress + dtSec * 0.9f).coerceAtMost(0.56f)
+            }
+        }
+
+        if (anyActive) {
+            fastBeltScrollPx += dtSec * 195f * speedMultiplier
+        }
+    }
+
+    /**
+     * 初始化主线队列中单个应用/归档的视觉状态与真实 4×4 图标颜色矩阵。
+     *
+     * @param item 待启动的主线视觉项。
+     * @param failedKeys 后端已失败/已损坏键集合。
+     */
+    private fun startMainItem(item: ChoreographyItem, failedKeys: Set<String>) {
         boundItemKey = item.key
         emittedCount = 0
         phaseT = 0f
         boxImpactT = 0f
+        xrayScanProgress = 0f
+        currentItemCorrupted = item.key in failedKeys
         sliceSystem.reset()
 
         val palette = resolveIconGridColors(item.iconPixelGrid, item.accentColors)
@@ -295,24 +672,69 @@ class ChoreographyQueueState(
             iconCellColors[i] = palette[i]
         }
 
-        if (direction == ChoreographyDirection.BACKUP) {
-            phase = ChoreographyPhase.BACKUP_SLICE
-            cubeState.reset()
-            for (i in 0 until 16) iconCellAlpha[i] = 1f
-        } else {
-            phase = ChoreographyPhase.RESTORE_ARRIVE_UNSEAL
-            cubeState.fillFromIconGrid(palette, palette)
-            for (i in 0 until 16) iconCellAlpha[i] = 0.10f
+        when (direction) {
+            ChoreographyDirection.BACKUP -> {
+                phase = ChoreographyPhase.BACKUP_SLICE
+                cubeState.reset()
+                for (i in 0 until 16) iconCellAlpha[i] = 1f
+            }
+
+            ChoreographyDirection.RESTORE -> {
+                phase = ChoreographyPhase.RESTORE_ARRIVE_UNSEAL
+                cubeState.fillFromIconGrid(palette, palette)
+                for (i in 0 until 16) iconCellAlpha[i] = 0.10f
+            }
+
+            ChoreographyDirection.VERIFY -> {
+                phase = ChoreographyPhase.VERIFY_ARRIVE
+                // 质检透视时直接预填满箱内 4×4×4 体素矩阵，供 X 光扫描门架逐层透视高亮。
+                cubeState.fillFromIconGrid(palette, palette)
+                for (i in 0 until 16) iconCellAlpha[i] = 1f
+            }
         }
     }
 
     /**
-     * 推进正向打包「图标切片 -> 亚克力立方体」阶段。
+     * 将当前刚完成主工位处理的纸箱交接至右侧出库口槽位，并无缝启动下一只主线纸箱。
+     *
+     * @param items 本批次全部视觉项。
+     * @param failedKeys 后端已失败/已损坏键集合。
+     * @param sealed 出库纸箱是否处于封箱态。
+     * @param corrupted 出库纸箱是否带有红色损坏警示章。
+     */
+    private fun advanceMainItemWithOutgoing(
+        items: List<ChoreographyItem>,
+        failedKeys: Set<String>,
+        sealed: Boolean,
+        corrupted: Boolean
+    ) {
+        mainCompletedCount++
+        mainCursor++
+        if (mainCursor < mainItemIndices.size) {
+            // 将旧箱交接给右侧出库口槽位继续滑出，实现前后箱体同屏连续流水线感。
+            outgoingBox.active = true
+            outgoingBox.progress = 0.25f
+            outgoingBox.sealed = sealed
+            outgoingBox.stampIsCorrupted = corrupted
+            outgoingBox.divertDown = corrupted
+            val nextIdx = mainItemIndices[mainCursor]
+            currentIndex = nextIdx
+            startMainItem(items[nextIdx], failedKeys)
+        } else {
+            hasNextMainItem = false
+            // 若快车道也已全部结束，将在 step 尾部进入 ALL_DONE。
+            phase = ChoreographyPhase.ALL_DONE
+            phaseT = 1f
+        }
+    }
+
+    /**
+     * 推进正向打包「图标切片 -> 亚克力立方体」阶段（切片台）。
      */
     private fun stepBackupSlice(dtSec: Float, itemCompleted: Boolean, liveChunk: Int) {
-        beltScrollPx += dtSec * 24f * speedMultiplier
+        beltScrollPx += dtSec * 32f * speedMultiplier
         val targetChunks = if (itemCompleted) {
-            phaseT = (phaseT + dtSec * speedMultiplier / 0.62f).coerceAtMost(1f)
+            phaseT = (phaseT + dtSec * speedMultiplier / 0.58f).coerceAtMost(1f)
             (phaseT * 64f).toInt().coerceIn(0, 64)
         } else {
             // 实时跟踪 Rust 切片进度（未完成前最多到 60 块，留出收尾感）。
@@ -349,11 +771,11 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进正向打包「实心亚克力立方体抛物线跃入纸箱 + 果冻挤压」阶段。
+     * 推进正向打包「实心亚克力立方体抛物线跃入纸箱 + 果冻挤压」阶段（装箱台）。
      */
     private fun stepBackupPackLeap(dtSec: Float) {
-        beltScrollPx += dtSec * 26f * speedMultiplier
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.44f).coerceAtMost(1f)
+        beltScrollPx += dtSec * 36f * speedMultiplier
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.42f).coerceAtMost(1f)
         if (phaseT >= 0.72f && boxImpactT < 1f) {
             boxImpactT = (boxImpactT + dtSec * 3.0f * speedMultiplier).coerceAtMost(1f)
         }
@@ -364,14 +786,14 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进正向打包「四折耳闭合 -> 琥珀胶带星光 -> BLAKE3 盖章」阶段。
+     * 推进正向打包「四折耳闭合 -> 琥珀胶带星光 -> BLAKE3 盖章」阶段（封箱盖章台）。
      */
     private fun stepBackupSeal(dtSec: Float) {
-        beltScrollPx += dtSec * 20f * speedMultiplier
+        beltScrollPx += dtSec * 28f * speedMultiplier
         if (boxImpactT in 0.001f..0.999f) {
             boxImpactT = (boxImpactT + dtSec * 3.0f * speedMultiplier).coerceAtMost(1f)
         }
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.46f).coerceAtMost(1f)
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.44f).coerceAtMost(1f)
         if (phaseT >= 1f) {
             phase = ChoreographyPhase.BACKUP_DISPATCH
             phaseT = 0f
@@ -379,29 +801,31 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进正向打包「传送带发运 + 下只新空箱无缝重叠入场」阶段。
+     * 推进正向打包「传送带发运 + 下只新空箱无缝重叠入场」阶段（出库口）。
      */
-    private fun stepBackupDispatch(dtSec: Float, items: List<ChoreographyItem>) {
+    private fun stepBackupDispatch(
+        dtSec: Float,
+        items: List<ChoreographyItem>,
+        failedKeys: Set<String>
+    ) {
         beltScrollPx += dtSec * 260f * speedMultiplier
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.36f).coerceAtMost(1f)
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.30f).coerceAtMost(1f)
         if (phaseT >= 1f) {
-            visuallyCompletedCount++
-            currentIndex++
-            if (currentIndex < items.size) {
-                startItem(items[currentIndex])
-            } else {
-                phase = ChoreographyPhase.ALL_DONE
-                phaseT = 1f
-            }
+            advanceMainItemWithOutgoing(
+                items = items,
+                failedKeys = failedKeys,
+                sealed = true,
+                corrupted = false
+            )
         }
     }
 
     /**
-     * 推进反向恢复「封箱入场 -> 撕胶带 -> 四折耳弹开」阶段。
+     * 推进反向恢复「封箱入场 -> 撕胶带 -> 四折耳弹开」阶段（撕胶开盖工位）。
      */
     private fun stepRestoreArriveUnseal(dtSec: Float) {
-        beltScrollPx += dtSec * 140f * speedMultiplier * (1f - phaseT * 0.75f)
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.44f).coerceAtMost(1f)
+        beltScrollPx += dtSec * 145f * speedMultiplier * (1f - phaseT * 0.75f)
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.42f).coerceAtMost(1f)
         if (phaseT >= 1f) {
             phase = ChoreographyPhase.RESTORE_UNBOX_LEAP
             phaseT = 0f
@@ -410,14 +834,14 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进反向恢复「4×4×4 实心亚克力立方体从箱内弹跃落到左下角底座」阶段。
+     * 推进反向恢复「4×4×4 实心亚克力立方体从箱内弹跃落到左下角底座」阶段（弹跃拆箱工位）。
      */
     private fun stepRestoreUnboxLeap(dtSec: Float) {
-        beltScrollPx += dtSec * 20f * speedMultiplier
+        beltScrollPx += dtSec * 24f * speedMultiplier
         if (boxImpactT in 0.001f..0.999f) {
             boxImpactT = (boxImpactT + dtSec * 2.8f * speedMultiplier).coerceAtMost(1f)
         }
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.42f).coerceAtMost(1f)
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.40f).coerceAtMost(1f)
         if (phaseT >= 1f) {
             phase = ChoreographyPhase.RESTORE_RECONSTRUCT
             phaseT = 0f
@@ -426,15 +850,15 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进反向恢复「立方体体素逐块剥离并沿抛物线向上重建 4×4 应用图标」阶段。
+     * 推进反向恢复「立方体体素逐块剥离并沿抛物线向上重建 4×4 应用图标」阶段（图标拼回工位）。
      */
     private fun stepRestoreReconstruct(dtSec: Float, itemCompleted: Boolean) {
-        beltScrollPx += dtSec * 18f * speedMultiplier
+        beltScrollPx += dtSec * 22f * speedMultiplier
         val targetUnpacked = if (itemCompleted) {
-            phaseT = (phaseT + dtSec * speedMultiplier / 0.68f).coerceAtMost(1f)
+            phaseT = (phaseT + dtSec * speedMultiplier / 0.64f).coerceAtMost(1f)
             (phaseT * 64f).toInt().coerceIn(0, 64)
         } else {
-            // 后台仍在还原当前应用时，先拆解前 48 块并保持呼吸等待。
+            // 后台仍在还原当前归档时，先拆解前 48 块并保持呼吸等待。
             phaseT = (phaseT + dtSec * 0.45f).coerceAtMost(0.75f)
             (phaseT * 64f).toInt().coerceIn(0, 48)
         }
@@ -442,7 +866,7 @@ class ChoreographyQueueState(
         val maxPerFrame = (4 * speedMultiplier).toInt().coerceIn(3, 10)
         var launched = 0
         while (emittedCount < targetUnpacked && launched < maxPerFrame) {
-            // 从顶层到低层倒序剥离体素，视觉上像一层层抽出还原。
+            // 从顶层到底层倒序剥离体素，视觉上像一层层抽出还原。
             val voxelIdx = 63 - emittedCount
             val cellIdx = voxelIdx % 16
             val color = cubeState.unlandVoxel(voxelIdx)
@@ -466,33 +890,93 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 推进反向恢复「空箱滑出 + 下一只封箱接续」阶段。
+     * 推进反向恢复「空箱滑出回收 + 下一只封箱接续」阶段（空箱回收口）。
      */
-    private fun stepRestoreHandoff(dtSec: Float, items: List<ChoreographyItem>) {
-        beltScrollPx += dtSec * 220f * speedMultiplier
-        phaseT = (phaseT + dtSec * speedMultiplier / 0.30f).coerceAtMost(1f)
+    private fun stepRestoreHandoff(
+        dtSec: Float,
+        items: List<ChoreographyItem>,
+        failedKeys: Set<String>
+    ) {
+        beltScrollPx += dtSec * 225f * speedMultiplier
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.28f).coerceAtMost(1f)
         if (phaseT >= 1f) {
-            visuallyCompletedCount++
-            currentIndex++
-            if (currentIndex < items.size) {
-                startItem(items[currentIndex])
-            } else {
-                phase = ChoreographyPhase.ALL_DONE
-                phaseT = 1f
-            }
+            advanceMainItemWithOutgoing(
+                items = items,
+                failedKeys = failedKeys,
+                sealed = false,
+                corrupted = false
+            )
         }
     }
 
     /**
-     * 计算顶部居中 4×4 图标网格中第 [cellIdx] 个像素格在舞台中的归一化坐标。
+     * 推进质检模式「已封纸箱沿传送带滑入 X 光扫描门架」阶段。
+     */
+    private fun stepVerifyArrive(dtSec: Float) {
+        beltScrollPx += dtSec * 155f * speedMultiplier * (1f - phaseT * 0.55f)
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.30f).coerceAtMost(1f)
+        xrayScanProgress = 0f
+        if (phaseT >= 1f) {
+            phase = ChoreographyPhase.VERIFY_XRAY_SCAN
+            phaseT = 0f
+        }
+    }
+
+    /**
+     * 推进质检模式「穿过 BLAKE3 蓝青色 X 光扫描门架，透视内部体素逐层校验」阶段。
+     */
+    private fun stepVerifyXrayScan(dtSec: Float, itemCompleted: Boolean) {
+        beltScrollPx += dtSec * 42f * speedMultiplier
+        if (itemCompleted) {
+            phaseT = (phaseT + dtSec * speedMultiplier / 0.68f).coerceAtMost(1f)
+        } else {
+            // 后台仍在流式计算 BLAKE3 摘要时，扫描进度推进至 0.78 并维持 X 光扫频呼吸感。
+            phaseT = (phaseT + dtSec * 0.55f).coerceAtMost(0.78f)
+        }
+        xrayScanProgress = phaseT
+        if (itemCompleted && phaseT >= 1f) {
+            phase = ChoreographyPhase.VERIFY_STAMP_DISPATCH
+            phaseT = 0f
+            boxImpactT = 0.01f
+        }
+    }
+
+    /**
+     * 推进质检模式「盖绿色 VERIFIED 或红色 CORRUPTED 章并沿主线/分流滑出」阶段。
+     */
+    private fun stepVerifyStampDispatch(
+        dtSec: Float,
+        items: List<ChoreographyItem>,
+        failedKeys: Set<String>
+    ) {
+        if (boxImpactT in 0.001f..0.999f) {
+            boxImpactT = (boxImpactT + dtSec * 3.0f * speedMultiplier).coerceAtMost(1f)
+        }
+        beltScrollPx += dtSec * (if (phaseT < 0.42f) 32f else 255f) * speedMultiplier
+        phaseT = (phaseT + dtSec * speedMultiplier / 0.48f).coerceAtMost(1f)
+        if (phaseT >= 1f) {
+            advanceMainItemWithOutgoing(
+                items = items,
+                failedKeys = failedKeys,
+                sealed = true,
+                corrupted = currentItemCorrupted
+            )
+        }
+    }
+
+    /**
+     * 计算顶部 4×4 图标网格中第 [cellIdx] 个像素格在舞台中的归一化坐标。
+     *
+     * @param cellIdx 4×4 图标格索引（`0..15`）。
+     * @return 对应图标格中心在舞台中的归一化偏移坐标。
      */
     private fun iconCellNormPosition(cellIdx: Int): Offset {
         val col = cellIdx % 4
         val row = cellIdx / 4
-        val gridCenterX = 0.50f
-        val gridCenterY = 0.17f
-        val cellStepX = 0.036f
-        val cellStepY = 0.048f
+        val gridCenterX = if (hasFastLaneItems && direction == ChoreographyDirection.BACKUP) 0.24f else 0.46f
+        val gridCenterY = 0.23f
+        val cellStepX = 0.034f
+        val cellStepY = 0.046f
         return Offset(
             x = gridCenterX + (col - 1.5f) * cellStepX,
             y = gridCenterY + (row - 1.5f) * cellStepY
@@ -501,12 +985,15 @@ class ChoreographyQueueState(
 
     /**
      * 将真实 4×4 图标 ARGB 列表转为 16 色 Compose [Color] 列表；缺失时回退至应用高亮色板。
+     *
+     * @param grid 16 格 ARGB 整数数组。
+     * @param accents 备用高亮色板。
+     * @return 长度为 16 的不透明 [Color] 列表。
      */
     private fun resolveIconGridColors(grid: List<Int>, accents: List<Int>): List<Color> {
         if (grid.size >= 16) {
             return List(16) { idx ->
-                val c = Color(grid[idx])
-                c.copy(alpha = 1f)
+                Color(grid[idx]).copy(alpha = 1f)
             }
         }
         val fallback = if (accents.isNotEmpty()) {
@@ -515,5 +1002,10 @@ class ChoreographyQueueState(
             AcrylicVoxelCubeState.DEFAULT_PALETTE
         }
         return List(16) { idx -> fallback[idx % fallback.size] }
+    }
+
+    companion object {
+        /** 并行快车道最大同屏通道数（与后台 3 路小应用线程池一一对应）。 */
+        const val FAST_LANE_CAPACITY: Int = 3
     }
 }
