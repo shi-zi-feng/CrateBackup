@@ -43,6 +43,16 @@ object RustBackupBridge {
     external fun nativeVersion(): String
 
     /**
+     * 调用 Rust 原生统计引擎聚合多源应用体积数据（`StorageStatsManager`、`diskstats_cache.json`、
+     * 定点分身 `du` 与非 Root 多线程目录遍历），返回结构化 UTF-8 JSON 结果串。
+     *
+     * @param requestJson UTF-8 编码的多源统计请求 JSON。
+     * @return Rust 返回的 UTF-8 JSON 聚合结果串。
+     */
+    @JvmStatic
+    external fun nativeAggregateAppDataStats(requestJson: String): String
+
+    /**
      * 调用 Rust 引擎创建单个应用的压缩/加密归档包。
      *
      * 底层采用临时文件写入 + 原子重命名策略，并周期性轮询 [cancelFlagPath] 以支持中途取消。

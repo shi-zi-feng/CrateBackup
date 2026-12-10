@@ -230,4 +230,32 @@ class RootShellHelperTest {
         assertTrue(script.contains("restorecon -RF '/data/user/999/com.example.demo'"))
         assertTrue(script.contains("restorecon -RF '/data/user_de/999/com.example.demo'"))
     }
+
+    /**
+     * 验证系统 `diskstats_cache.json` 读取与 `GET_USAGE_STATS` 授权脚本及定点分身 `du -sk` 脚本构造的安全性。
+     */
+    @Test
+    fun buildDiskStatsAndScopedDuScripts_validateInputsAndScopeStrictly() {
+        val withGrant = RootShellHelper.buildDiskStatsAndUsageStatsScript(
+            selfPackageName = "io.cratebackup.app",
+            grantUsageStats = true
+        )
+        assertTrue(withGrant.contains("appops set 'io.cratebackup.app' GET_USAGE_STATS allow"))
+        assertTrue(withGrant.contains("cat /data/system/diskstats_cache.json"))
+
+        val withoutGrant = RootShellHelper.buildDiskStatsAndUsageStatsScript(
+            selfPackageName = "io.cratebackup.app",
+            grantUsageStats = false
+        )
+        assertFalse(withoutGrant.contains("appops set"))
+        assertTrue(withoutGrant.contains("cat /data/system/diskstats_cache.json"))
+
+        val scopedDu = RootShellHelper.buildScopedDuScript(
+            mapOf(999 to listOf("com.tencent.mm", "bad;rm -rf /"))
+        )
+        assertTrue(scopedDu.contains("'/data/user/999/com.tencent.mm'"))
+        assertTrue(scopedDu.contains("'/data/media/999/Android/data/com.tencent.mm'"))
+        assertFalse(scopedDu.contains("rm -rf"))
+        assertFalse(scopedDu.contains("/*"))
+    }
 }
