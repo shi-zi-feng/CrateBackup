@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.VerifyState
@@ -56,18 +57,78 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** 预览条溢出角标复用圆角形状，避免列表滚动重组时反复分配。 */
+private val OverflowBadgeShape = RoundedCornerShape(10.dp)
+
+/**
+ * 线程局部按日分组格式化器缓存（按当前 [Locale] 自动重建），避免列表分组与重组时反复创建 [SimpleDateFormat]。
+ */
+private object DateSectionFormatterCache {
+    private val localFormatter = ThreadLocal<Pair<Locale, SimpleDateFormat>>()
+
+    /**
+     * 获取当前线程对应 [Locale] 的 `yyyy-MM-dd` 日期格式化器。
+     *
+     * @return 线程局部复用的 [SimpleDateFormat]。
+     */
+    fun get(): SimpleDateFormat {
+        val locale = Locale.getDefault()
+        val cached = localFormatter.get()
+        return if (cached != null && cached.first == locale) {
+            cached.second
+        } else {
+            SimpleDateFormat("yyyy-MM-dd", locale).also {
+                localFormatter.set(locale to it)
+            }
+        }
+    }
+}
+
 /**
  * 将时间戳格式化为按日期分组的区块标题（当天自动附加「今天 · 」前缀）。
  *
+ * 内部复用线程局部 [DateSectionFormatterCache]，支持传入预计算好的 [todayDayStr] 以在批量分组时避免重复计算当天日期。
+ *
  * @param epochMs 毫秒级时间戳。
+ * @param todayDayStr 可选预计算好的今日日期字符串（`yyyy-MM-dd`）；为 `null` 时现场格式化。
  * @return 例如 `"今天 · 2026-12-09"` 或 `"2026-12-08"`。
  */
-internal fun formatDateSectionHeader(epochMs: Long): String {
-    val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+internal fun formatDateSectionHeader(
+    epochMs: Long,
+    todayDayStr: String? = null
+): String {
+    val fmt = DateSectionFormatterCache.get()
     val dayStr = if (epochMs > 0L) fmt.format(Date(epochMs)) else "未知日期"
-    val todayStr = fmt.format(Date())
-    return if (dayStr == todayStr) "今天 · $dayStr" else dayStr
+    val today = todayDayStr ?: fmt.format(Date())
+    return if (dayStr == today) "今天 · $dayStr" else dayStr
 }
+
+/**
+ * 单个备份批次卡片的预计算展示摘要，将多次集合遍历与时间/体积格式化收敛到单次 `remember(session)`。
+ *
+ * @property titleText 卡片主标题文本。
+ * @property subtitleText 归档数量、体积与时间的汇总副标题文本。
+ * @property verifiedValidCount 已校验完好的归档数量。
+ * @property verifyingAny 是否存在正在校验中的归档。
+ * @property hasLockedArchive 是否包含已锁定防误删的归档。
+ * @property firstNote 批次内首条非空备注文本。
+ * @property incrementalCount 增量归档数量。
+ * @property totalSkipped 增量归档累计跳过文件数。
+ * @property previewApps 图标预览条最多展示的前 5 条归档记录。
+ * @property overflowCount 超出 5 个预览图标后的剩余归档数量。
+ */
+private data class SessionCardSummary(
+    val titleText: String,
+    val subtitleText: String,
+    val verifiedValidCount: Int,
+    val verifyingAny: Boolean,
+    val hasLockedArchive: Boolean,
+    val firstNote: String,
+    val incrementalCount: Int,
+    val totalSkipped: Int,
+    val previewApps: List<ArchiveRecord>,
+    val overflowCount: Int
+)
 
 /**
  * 纸箱仓库（按备份批次分组）界面。
@@ -219,8 +280,11 @@ fun ArchiveVaultScreen(
                 }
             }
         } else {
+            // 仅捕获是否配置了默认口令的布尔值，避免 LazyColumn 项闭包捕获整个 uiState 引发无谓重组。
+            val hasDefaultPassphrase = uiState.settings.defaultPassphrase.isNotBlank()
             val sessionsByDate = remember(uiState.backupSessions) {
-                uiState.backupSessions.groupBy { formatDateSectionHeader(it.createdAtEpochMs) }
+                val todayStr = DateSectionFormatterCache.get().format(Date())
+                uiState.backupSessions.groupBy { formatDateSectionHeader(it.createdAtEpochMs, todayStr) }
             }
             LazyColumn(
                 modifier = Modifier
@@ -230,7 +294,10 @@ fun ArchiveVaultScreen(
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
                 sessionsByDate.forEach { (dateHeader, daySessions) ->
-                    item(key = "date_hdr_$dateHeader") {
+                    item(
+                        key = "date_hdr_$dateHeader",
+                        contentType = "date_header"
+                    ) {
                         Text(
                             text = dateHeader,
                             style = MaterialTheme.typography.titleMedium.copy(
@@ -242,13 +309,14 @@ fun ArchiveVaultScreen(
                     }
                     items(
                         items = daySessions,
-                        key = { it.sessionId }
+                        key = { it.sessionId },
+                        contentType = { "session_card" }
                     ) { session ->
                         BackupSessionCard(
                             session = session,
                             onOpenClick = { onOpenSession(session.sessionId) },
                             onVerifyClick = {
-                                if (session.encryptedCount > 0 && uiState.settings.defaultPassphrase.isBlank()) {
+                                if (session.encryptedCount > 0 && !hasDefaultPassphrase) {
                                     pendingVerifySession = session
                                 } else {
                                     onVerifySession(session.sessionId, null)
@@ -279,17 +347,40 @@ private fun BackupSessionCard(
     onVerifyClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
-    val verifiedValidCount = remember(session.archives) {
-        session.archives.count { it.verifiedState == VerifyState.VALID }
-    }
-    val verifyingAny = remember(session.archives) {
-        session.archives.any { it.verifiedState == VerifyState.VERIFYING }
-    }
-    val hasLockedArchive = remember(session.archives) {
-        session.archives.any { it.isLocked }
-    }
-    val firstNote = remember(session.archives) {
-        session.archives.firstOrNull { it.note.isNotBlank() }?.note.orEmpty()
+    // 单次遍历完成所有统计指标、预览切片与时间/容量文本格式化，彻底消除滑动重组期间的重复计算。
+    val summary = remember(session) {
+        var validCount = 0
+        var anyVerifying = false
+        var locked = false
+        var note = ""
+        var incCount = 0
+        var skippedSum = 0
+        for (rec in session.archives) {
+            if (rec.verifiedState == VerifyState.VALID) validCount++
+            if (rec.verifiedState == VerifyState.VERIFYING) anyVerifying = true
+            if (rec.isLocked) locked = true
+            if (note.isEmpty() && rec.note.isNotBlank()) note = rec.note
+            if (rec.isIncremental) incCount++
+            skippedSum += rec.skippedFilesCount
+        }
+        val formattedTime = formatTimestamp(session.createdAtEpochMs)
+        val preview = if (session.archives.size <= 5) session.archives else session.archives.subList(0, 5)
+        SessionCardSummary(
+            titleText = session.label.ifBlank { formattedTime },
+            subtitleText = buildString {
+                append("${session.archives.size} 个归档")
+                if (session.failedApps.isNotEmpty()) append(" · ${session.failedApps.size} 个失败")
+                append(" · 共 ${formatBytes(session.totalSizeBytes)} · $formattedTime")
+            },
+            verifiedValidCount = validCount,
+            verifyingAny = anyVerifying,
+            hasLockedArchive = locked,
+            firstNote = note,
+            incrementalCount = incCount,
+            totalSkipped = skippedSum,
+            previewApps = preview,
+            overflowCount = (session.archives.size - preview.size).coerceAtLeast(0)
+        )
     }
 
     CartoonCard(
@@ -307,17 +398,13 @@ private fun BackupSessionCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = session.label.ifBlank { formatTimestamp(session.createdAtEpochMs) },
+                        text = summary.titleText,
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = buildString {
-                            append("${session.archives.size} 个归档")
-                            if (session.failedApps.isNotEmpty()) append(" · ${session.failedApps.size} 个失败")
-                            append(" · 共 ${formatBytes(session.totalSizeBytes)} · ${formatTimestamp(session.createdAtEpochMs)}")
-                        },
+                        text = summary.subtitleText,
                         style = MaterialTheme.typography.bodyMedium,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -325,19 +412,19 @@ private fun BackupSessionCard(
                 }
                 IconButton(
                     onClick = onDeleteClick,
-                    enabled = !hasLockedArchive
+                    enabled = !summary.hasLockedArchive
                 ) {
                     Icon(
-                        imageVector = if (hasLockedArchive) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
-                        contentDescription = if (hasLockedArchive) "包含已锁定快照，不可删除" else "删除此备份批次",
-                        tint = if (hasLockedArchive) MaterialTheme.colorScheme.primary else CrateColors.DangerRed
+                        imageVector = if (summary.hasLockedArchive) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
+                        contentDescription = if (summary.hasLockedArchive) "包含已锁定快照，不可删除" else "删除此备份批次",
+                        tint = if (summary.hasLockedArchive) MaterialTheme.colorScheme.primary else CrateColors.DangerRed
                     )
                 }
             }
 
-            if (firstNote.isNotBlank()) {
+            if (summary.firstNote.isNotBlank()) {
                 Text(
-                    text = "备注：$firstNote",
+                    text = "备注：${summary.firstNote}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
@@ -350,27 +437,24 @@ private fun BackupSessionCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val previewApps = session.archives.take(5)
-                previewApps.forEach { rec ->
+                summary.previewApps.forEach { rec ->
                     AppIconImage(
                         packageName = rec.packageName,
                         contentDescription = rec.appName,
                         size = 38.dp
                     )
                 }
-                val overflow = session.archives.size - previewApps.size
-                if (overflow > 0) {
-                    val shape = RoundedCornerShape(10.dp)
+                if (summary.overflowCount > 0) {
                     Box(
                         modifier = Modifier
                             .size(38.dp)
-                            .clip(shape)
+                            .clip(OverflowBadgeShape)
                             .background(CrateColors.KraftPaperDeep)
-                            .border(1.5.dp, CrateColors.InkOutline, shape),
+                            .border(1.5.dp, CrateColors.InkOutline, OverflowBadgeShape),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "+$overflow",
+                            text = "+${summary.overflowCount}",
                             style = MaterialTheme.typography.labelMedium.copy(
                                 color = CrateColors.InkOutline,
                                 fontWeight = FontWeight.ExtraBold
@@ -378,7 +462,7 @@ private fun BackupSessionCard(
                         )
                     }
                 }
-                if (previewApps.isEmpty() && session.failedApps.isNotEmpty()) {
+                if (summary.previewApps.isEmpty() && session.failedApps.isNotEmpty()) {
                     Text(
                         text = "${session.failedApps.size} 个应用备份失败",
                         style = MaterialTheme.typography.labelMedium.copy(
@@ -403,7 +487,7 @@ private fun BackupSessionCard(
                         CrateColors.TapeAmber.copy(alpha = 0.4f)
                     }
                 )
-                if (hasLockedArchive) {
+                if (summary.hasLockedArchive) {
                     CartoonChip(
                         text = "已锁定防误删",
                         icon = Icons.Rounded.Lock,
@@ -417,15 +501,13 @@ private fun BackupSessionCard(
                         containerColor = CrateColors.AcrylicCyan.copy(alpha = 0.32f)
                     )
                 }
-                val incrementalCount = session.archives.count { it.isIncremental }
-                val totalSkipped = session.archives.sumOf { it.skippedFilesCount }
-                if (incrementalCount > 0) {
+                if (summary.incrementalCount > 0) {
                     CartoonChip(
-                        text = if (totalSkipped > 0) "增量 · 跳过 $totalSkipped 项" else "增量",
+                        text = if (summary.totalSkipped > 0) "增量 · 跳过 ${summary.totalSkipped} 项" else "增量",
                         containerColor = CrateColors.TapeAmber
                     )
                 }
-                if (verifiedValidCount == session.archives.size && session.archives.isNotEmpty() && session.failedApps.isEmpty()) {
+                if (summary.verifiedValidCount == session.archives.size && session.archives.isNotEmpty() && session.failedApps.isEmpty()) {
                     CartoonChip(
                         text = "全部文件完好",
                         icon = Icons.Rounded.Verified,
@@ -441,9 +523,9 @@ private fun BackupSessionCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 CartoonButton(
-                    text = if (verifyingAny) "校验中..." else "完整性校验",
+                    text = if (summary.verifyingAny) "校验中..." else "完整性校验",
                     leadingIcon = Icons.Rounded.Verified,
-                    enabled = !verifyingAny && session.archives.isNotEmpty(),
+                    enabled = !summary.verifyingAny && session.archives.isNotEmpty(),
                     containerColor = CrateColors.KraftPaperSurface,
                     modifier = Modifier.weight(1f),
                     onClick = onVerifyClick

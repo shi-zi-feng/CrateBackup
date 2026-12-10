@@ -23,6 +23,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -212,6 +214,116 @@ class BackupPipelineRepository(
         }
 
     /**
+     * 多线程并发备份下用于生成全局唯一暂存目录、请求文件与防冲突归档后缀的原子自增序号。
+     */
+    private val uniqueSequence = AtomicLong(0L)
+
+    /**
+     * 单调递增毫秒时间戳生成器，避免高并发场景下同一毫秒内产生重复的 [ArchiveRecord.id]。
+     */
+    private val monotonicTimestampMs = AtomicLong(0L)
+
+    /**
+     * 保护输出目录创建与并发输出归档路径预占集合的互斥锁，防止多线程同时写入同一 `.cbak` 文件。
+     */
+    private val fileAllocationLock = Any()
+
+    /**
+     * 当前正在写入中的输出归档绝对路径集合（受 [fileAllocationLock] 保护），用于消除并发同名冲突。
+     */
+    private val activeOutputPaths = HashSet<String>()
+
+    /**
+     * 线程安全地确保目标目录存在。
+     *
+     * @param dir 待确保存在的目录对象。
+     * @return 已创建或已存在的目录对象本身。
+     */
+    private fun ensureDirExists(dir: File): File {
+        if (!dir.exists()) {
+            synchronized(fileAllocationLock) {
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+            }
+        }
+        return dir
+    }
+
+    /**
+     * 生成单调递增的毫秒级时间戳，确保并发备份产出的记录 ID 绝对唯一。
+     *
+     * @return 严格递增的毫秒级时间戳。
+     */
+    private fun nextMonotonicTimestampMs(): Long {
+        while (true) {
+            val prev = monotonicTimestampMs.get()
+            val candidate = maxOf(System.currentTimeMillis(), prev + 1L)
+            if (monotonicTimestampMs.compareAndSet(prev, candidate)) {
+                return candidate
+            }
+        }
+    }
+
+    /**
+     * 在应用私有缓存目录下线程安全地创建全局唯一的临时暂存目录。
+     *
+     * 结合纳秒时间戳与原子自增序号 [uniqueSequence]，杜绝多路并发备份时出现 `stagingRoot` 目录名冲突。
+     *
+     * @param prefix 目录名前缀（已自动过滤路径分隔符等非法字符）。
+     * @return 新建并已确保存在的独立暂存根目录。
+     */
+    private fun createUniqueStagingDir(prefix: String): File {
+        val cacheRoot = ensureDirExists(workCacheDir)
+        val safePrefix = prefix.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val seq = uniqueSequence.incrementAndGet()
+        val dir = File(cacheRoot, "${safePrefix}_${System.nanoTime()}_$seq")
+        dir.mkdirs()
+        return dir
+    }
+
+    /**
+     * 线程安全地为本次打包预占唯一的目标归档文件路径。
+     *
+     * 当并发线程在同一秒内对同一包名发起打包或目标文件已存在时，自动追加原子序号后缀以避免互相覆盖；
+     * 调用方必须在打包结束的 `finally` 块中调用 [releaseOutputFileReservation] 释放预占。
+     *
+     * @param outputDir 归档输出目录。
+     * @param preferredFileName 首选归档文件名（如 `pkg_v1.0_20261210_120000.cbak`）。
+     * @return 已完成预占、无并发冲突的输出 [File]。
+     */
+    private fun reserveUniqueOutputFile(outputDir: File, preferredFileName: String): File {
+        ensureDirExists(outputDir)
+        synchronized(fileAllocationLock) {
+            var candidate = File(outputDir, preferredFileName)
+            while (candidate.exists() || activeOutputPaths.contains(candidate.absolutePath)) {
+                val dotIndex = preferredFileName.lastIndexOf('.')
+                val seq = uniqueSequence.incrementAndGet()
+                val nextName = if (dotIndex > 0) {
+                    "${preferredFileName.substring(0, dotIndex)}_$seq${preferredFileName.substring(dotIndex)}"
+                } else {
+                    "${preferredFileName}_$seq"
+                }
+                candidate = File(outputDir, nextName)
+            }
+            activeOutputPaths.add(candidate.absolutePath)
+            return candidate
+        }
+    }
+
+    /**
+     * 释放 [reserveUniqueOutputFile] 登记的输出路径预占标记。
+     *
+     * @param outputFile 已完成写入或中止的输出文件对象。
+     */
+    private fun releaseOutputFileReservation(outputFile: File?) {
+        val path = outputFile?.absolutePath ?: return
+        synchronized(fileAllocationLock) {
+            activeOutputPaths.remove(path)
+        }
+    }
+
+    /**
      * 解析随 APK 解压到 `nativeLibraryDir` 的 Rust Root 零暂存直读 CLI 可执行文件。
      *
      * @return 当 `libcratebackup_cli.so` 存在且可执行时返回其 [File]，否则返回 `null` 回落至传统暂存链路。
@@ -242,11 +354,7 @@ class BackupPipelineRepository(
         cancelFlagFile: File? = null,
         onStageUpdate: ((String) -> Unit)? = null
     ): PreparedAppStaging = withContext(Dispatchers.IO) {
-        workCacheDir.mkdirs()
-        val stagingRoot = File(
-            workCacheDir,
-            "stage_u${app.userId}_${app.packageName}_${System.nanoTime()}"
-        ).apply { mkdirs() }
+        val stagingRoot = createUniqueStagingDir("stage_u${app.userId}_${app.packageName}")
 
         val sourcePaths = ArrayList<String>()
         val archiveEntries = ArrayList<String>()
@@ -446,10 +554,11 @@ class BackupPipelineRepository(
         onPackingComplete: (() -> Unit)? = null,
         onStateUpdate: (ActiveBackupState) -> Unit
     ): SingleBackupOutcome = withContext(Dispatchers.IO) {
-        val outputDir = File(settings.backupDirPath).apply { if (!exists()) mkdirs() }
+        val outputDir = ensureDirExists(File(settings.backupDirPath))
         val totalChunks = DEFAULT_TOTAL_CHUNKS
         val displayTag = if (app.isClonedApp) "${app.appName} (${app.userLabel})" else app.appName
         var staging: PreparedAppStaging? = preStaged
+        var reservedOutputFile: File? = null
 
         fun emit(
             stage: BackupStage,
@@ -493,18 +602,18 @@ class BackupPipelineRepository(
                 statusMessage = "正在扫描 $displayTag..."
             )
 
-            var scanStep = 0
+            val scanStep = AtomicInteger(0)
             val prepared = staging ?: prepareAppStaging(
                 app = app,
                 settings = settings,
                 scope = scope,
                 cancelFlagFile = cancelFlagFile,
                 onStageUpdate = { subStage ->
-                    scanStep = (scanStep + 1).coerceAtMost(6)
+                    val currentStep = scanStep.incrementAndGet().coerceAtMost(6)
                     emit(
                         stage = BackupStage.SCANNING,
                         chunkIndex = 0,
-                        progressFraction = 0.02f + scanStep * 0.01f,
+                        progressFraction = 0.02f + currentStep * 0.01f,
                         statusMessage = "$subStage · $displayTag"
                     )
                 }
@@ -516,7 +625,7 @@ class BackupPipelineRepository(
                 return@withContext SingleBackupOutcome(error = prepared.error)
             }
 
-            val createdAt = System.currentTimeMillis()
+            val createdAt = nextMonotonicTimestampMs()
             val encrypted = settings.encryptionEnabled && !effectivePassphrase.isNullOrEmpty()
             val includesApk = scope.includeApk && prepared.apkEntryNames.isNotEmpty()
             val manifest = ArchiveManifest(
@@ -542,15 +651,16 @@ class BackupPipelineRepository(
             )
 
             val fileName = buildArchiveFileName(app.userId, app.packageName, app.versionName, createdAt)
-            val outputFile = File(outputDir, fileName)
+            val outputFile = reserveUniqueOutputFile(outputDir, fileName).also { reservedOutputFile = it }
 
             // 2. SLICING：根据是否启用增量备份选择全量打包或 Rust BLAKE3 文件指纹差异打包
             val scopeEstimateBytes = (
                 (if (scope.includeApk) app.apkSizeBytes else 0L) +
                     (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
                 ).coerceAtLeast(1L)
-            var lastTotalBytes = scopeEstimateBytes
-            var lastSpeed = 0L
+            // 使用原子变量保证 Rust/JNI 回调线程与调用协程线程之间的内存可见性。
+            val lastTotalBytes = AtomicLong(scopeEstimateBytes)
+            val lastSpeed = AtomicLong(0L)
 
             emit(
                 stage = BackupStage.SLICING,
@@ -573,14 +683,15 @@ class BackupPipelineRepository(
                 ) {
                     val safeTotal = totalChunks.coerceAtLeast(1)
                     val clampedChunk = chunkIndex.coerceIn(0, safeTotal)
-                    lastTotalBytes = totalBytes.coerceAtLeast(bytesProcessed).coerceAtLeast(1L)
-                    lastSpeed = speedBytesPerSec
+                    val resolvedTotal = totalBytes.coerceAtLeast(bytesProcessed).coerceAtLeast(1L)
+                    lastTotalBytes.set(resolvedTotal)
+                    lastSpeed.set(speedBytesPerSec)
                     emit(
                         stage = BackupStage.SLICING,
                         chunkIndex = clampedChunk,
                         progressFraction = clampedChunk.toFloat() / safeTotal.toFloat(),
                         bytesProcessed = bytesProcessed,
-                        totalBytes = lastTotalBytes,
+                        totalBytes = resolvedTotal,
                         speedBytesPerSec = speedBytesPerSec,
                         statusMessage = "正在高速打包 $clampedChunk/$safeTotal · $displayTag"
                     )
@@ -601,7 +712,7 @@ class BackupPipelineRepository(
             val callerUid = if (rootCliExec != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
 
             if (settings.cdcDedupeEnabled && !encrypted) {
-                val vaultDir = File(outputDir, CDC_VAULT_DIR_NAME).apply { mkdirs() }
+                val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcResult = if (rootCliExec != null) {
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = rootCliExec,
@@ -779,13 +890,14 @@ class BackupPipelineRepository(
             // 打包已落盘：立即触发下一应用并发预热，并直接提交记录（零睡眠等待动画）
             onPackingComplete?.invoke()
 
+            val finalBytesSnapshot = lastTotalBytes.get()
             emit(
                 stage = BackupStage.SLICING,
                 chunkIndex = totalChunks,
                 progressFraction = 1f,
-                bytesProcessed = lastTotalBytes,
-                totalBytes = lastTotalBytes,
-                speedBytesPerSec = lastSpeed,
+                bytesProcessed = finalBytesSnapshot,
+                totalBytes = finalBytesSnapshot,
+                speedBytesPerSec = lastSpeed.get(),
                 statusMessage = "已完成归档写入 · $displayTag"
             )
 
@@ -852,11 +964,14 @@ class BackupPipelineRepository(
 
             SingleBackupOutcome(
                 record = record,
-                sourceBytesProcessed = lastTotalBytes.coerceAtLeast(scopeEstimateBytes)
+                sourceBytesProcessed = finalBytesSnapshot.coerceAtLeast(scopeEstimateBytes)
             )
+        } catch (cancelled: CancellationException) {
+            if (cancelFlagFile.exists()) SingleBackupOutcome(cancelled = true) else throw cancelled
         } catch (t: Throwable) {
             SingleBackupOutcome(error = t.message ?: "备份过程中出现未知错误")
         } finally {
+            releaseOutputFileReservation(reservedOutputFile)
             staging?.cleanup()
         }
     }
@@ -897,12 +1012,8 @@ class BackupPipelineRepository(
         val service = extendedDataBackupService
             ?: return@withContext SingleBackupOutcome(error = "扩展数据备份服务未初始化")
 
-        val outputDir = File(settings.backupDirPath).apply { if (!exists()) mkdirs() }
-        workCacheDir.mkdirs()
-        val stagingRoot = File(
-            workCacheDir,
-            "stage_ext_${type.name.lowercase()}_${System.nanoTime()}"
-        ).apply { mkdirs() }
+        val outputDir = ensureDirExists(File(settings.backupDirPath))
+        val stagingRoot = createUniqueStagingDir("stage_ext_${type.name.lowercase()}")
 
         val syntheticPkg = "ext.${type.name.lowercase()}"
         val syntheticApp = AppItem(
@@ -1027,7 +1138,7 @@ class BackupPipelineRepository(
             var isCdcSnapshot = false
 
             if (settings.cdcDedupeEnabled && !encrypted) {
-                val vaultDir = File(outputDir, CDC_VAULT_DIR_NAME).apply { mkdirs() }
+                val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcRes = nativeEngine.cdcCreateSnapshot(
                     vaultDir = vaultDir.absolutePath,
                     manifestJson = manifest.toJsonString(),
@@ -1526,7 +1637,10 @@ class BackupPipelineRepository(
         callback: BackupProgressCallback
     ): String? {
         stagingRoot.mkdirs()
-        val requestFile = File(stagingRoot, "root_cli_req_${System.nanoTime()}.json")
+        val requestFile = File(
+            stagingRoot,
+            "root_cli_req_${System.nanoTime()}_${uniqueSequence.incrementAndGet()}.json"
+        )
         return try {
             val payload = JSONObject().apply {
                 put("mode", mode)
@@ -1632,6 +1746,18 @@ class BackupPipelineRepository(
         }
 
         /**
+         * 线程局部归档文件名时间戳格式化器，避免并发备份时重复构造 [SimpleDateFormat]。
+         */
+        private val archiveFileDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+            /**
+             * 为当前工作线程初始化固定的美式紧凑时间戳格式器。
+             *
+             * @return 线程独占的 `yyyyMMdd_HHmmss` 格式化器实例。
+             */
+            override fun initialValue(): SimpleDateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+        }
+
+        /**
          * 根据用户空间 ID、包名、版本名与时间戳生成文件系统安全的 `.cbak` 归档文件名。
          *
          * @param userId 用户空间 ID（非零时附加 `u<uid>_` 前缀避免与主空间重名）。
@@ -1648,7 +1774,8 @@ class BackupPipelineRepository(
         ): String {
             val safePkg = packageName.replace(Regex("[^A-Za-z0-9._-]"), "_")
             val safeVer = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "1.0" }
-            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(createdAtEpochMs))
+            val formatter = archiveFileDateFormat.get() ?: SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+            val timestamp = formatter.format(Date(createdAtEpochMs))
             val userPrefix = if (userId == 0) "" else "u${userId}_"
             return "${userPrefix}${safePkg}_v${safeVer}_${timestamp}.cbak"
         }
