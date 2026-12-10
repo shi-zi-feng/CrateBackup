@@ -173,6 +173,11 @@ class RootShellHelperTest {
         val restoreconIdx = script.indexOf("restorecon -RF '/data/user/0/io.cratebackup.app/cache/stage_u999'")
         assertTrue(chconIdx >= 0)
         assertTrue(restoreconIdx > chconIdx)
+        assertTrue(script.contains("@@STAGE:data_ce"))
+        assertTrue(script.contains("ls -A '/data/user/999/com.tencent.mm'"))
+        assertTrue(script.contains("case \"\$b\" in cache|code_cache|lib) continue ;; esac"))
+        assertEquals("正在暂存应用私有数据 (CE)", RootShellHelper.mapStageMarkerToLabel("@@STAGE:data_ce"))
+        assertNull(RootShellHelper.mapStageMarkerToLabel("普通日志输出"))
     }
 
     /**

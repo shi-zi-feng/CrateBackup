@@ -20,7 +20,7 @@ import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.RestoreUiState
 import io.cratebackup.app.domain.SortDirection
 
-/** Progress and results for foreground or background archive integrity verification. */
+/** 前台或后台归档完整性校验的实时进度与汇总结果状态。 */
 data class VerificationUiState(
     val isRunning: Boolean = false,
     val dialogVisible: Boolean = false,

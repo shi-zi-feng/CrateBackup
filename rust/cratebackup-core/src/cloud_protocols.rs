@@ -1076,7 +1076,7 @@ fn sftp_download(
         }
     }
 
-    // OPEN (READ = 0x01)
+    // 打开远端文件用于只读下载（READ = 0x01）
     let mut open_req = Vec::new();
     open_req.extend_from_slice(&2u32.to_be_bytes());
     sftp_put_bytes(&mut open_req, full_remote.as_bytes());
@@ -1252,10 +1252,10 @@ fn smb_connect_tree(
     let mut stream = connect_tcp(host, effective_port)?;
     let mut msg_id: u64 = 1;
 
-    // 1. NEGOTIATE (SMB 2.1 / 3.0 / 3.1.1 dialects)
+    // 1. 协议协商（支持 SMB 2.1 / 3.0 / 3.1.1 方言）
     let mut neg_body = vec![0u8; 36 + 6];
     neg_body[0..2].copy_from_slice(&36u16.to_le_bytes());
-    neg_body[2..4].copy_from_slice(&3u16.to_le_bytes()); // DialectCount = 3
+    neg_body[2..4].copy_from_slice(&3u16.to_le_bytes()); // 方言数量 = 3
     neg_body[36..38].copy_from_slice(&0x0210u16.to_le_bytes());
     neg_body[38..40].copy_from_slice(&0x0300u16.to_le_bytes());
     neg_body[40..42].copy_from_slice(&0x0311u16.to_le_bytes());
@@ -1266,7 +1266,7 @@ fn smb_connect_tree(
         return Err(CoreError::Io(format!("SMB2 NEGOTIATE failed: 0x{:08x}", st)));
     }
 
-    // 2. SESSION_SETUP
+    // 2. 建立 SMB 会话（SESSION_SETUP）
     let mut sess_body = vec![0u8; 24];
     sess_body[0..2].copy_from_slice(&25u16.to_le_bytes());
     smb2_send(&mut stream, SMB2_CMD_SESSION_SETUP, msg_id, 0, 0, &sess_body)?;
@@ -1279,7 +1279,7 @@ fn smb_connect_tree(
         )));
     }
 
-    // 3. TREE_CONNECT
+    // 3. 连接共享目录树（TREE_CONNECT）
     let share_norm = share_path.trim().trim_matches('/').trim_matches('\\');
     let unc = if share_norm.is_empty() {
         format!("\\\\{}\\CrateBackup", host)
@@ -1290,7 +1290,7 @@ fn smb_connect_tree(
     let mut tree_body = Vec::with_capacity(8 + unc_bytes.len());
     tree_body.extend_from_slice(&9u16.to_le_bytes());
     tree_body.extend_from_slice(&0u16.to_le_bytes());
-    tree_body.extend_from_slice(&72u16.to_le_bytes()); // PathOffset
+    tree_body.extend_from_slice(&72u16.to_le_bytes()); // 路径偏移量（PathOffset）
     tree_body.extend_from_slice(&(unc_bytes.len() as u16).to_le_bytes());
     tree_body.extend_from_slice(unc_bytes);
     smb2_send(
@@ -1340,13 +1340,13 @@ fn smb_upload(
 
     let (mut stream, tree_id, session_id, mut msg_id) = smb_connect_tree(host, port, remote_path)?;
 
-    // CREATE (disposition: 0x03 = OPEN_IF for resume, 0x05 = OVERWRITE_IF for fresh)
+    // 打开或创建远端文件（0x03 = OPEN_IF 用于断点续传，0x05 = OVERWRITE_IF 用于全新写入）
     let want_resume = load_resume_checkpoint(resume_state_path)
         .filter(|cp| cp.transfer_id == transfer_id && cp.file_size == file_size && cp.offset_bytes < file_size);
     let mut create_body = Vec::with_capacity(12 + clean_name.len());
     create_body.extend_from_slice(&57u16.to_le_bytes());
-    create_body.push(if want_resume.is_some() { 1 } else { 0 }); // open_if vs overwrite
-    create_body.push(1); // write mode
+    create_body.push(if want_resume.is_some() { 1 } else { 0 }); // 1 表示续传打开，0 表示覆盖新建
+    create_body.push(1); // 写入模式
     create_body.extend_from_slice(&(clean_name.len() as u32).to_le_bytes());
     create_body.extend_from_slice(clean_name.as_bytes());
     smb2_send(&mut stream, SMB2_CMD_CREATE, msg_id, tree_id, session_id, &create_body)?;

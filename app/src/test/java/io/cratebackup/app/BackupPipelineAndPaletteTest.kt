@@ -931,12 +931,18 @@ class BackupPipelineAndPaletteTest {
          */
         val regrantedPermissions = mutableListOf<String>()
 
+        /**
+         * 模拟单次批处理暂存，直接写入测试用 CE/DE 样本文件并返回预置元信息。
+         */
         override suspend fun stageAllBackupDataBatched(
             userId: Int,
             packageName: String,
             stagingRootDir: File,
-            callerUid: Int
+            callerUid: Int,
+            cancelCheck: (() -> Boolean)?,
+            onStageUpdate: ((String) -> Unit)?
         ): BatchedRootStageResult {
+            onStageUpdate?.invoke("正在暂存应用私有数据 (CE)")
             batchedStagedUsers.add(userId to packageName)
             val ceDir = File(stagingRootDir, "data_ce").apply { mkdirs() }
             File(ceDir, "shared_prefs.xml").writeText("<map/>", Charsets.UTF_8)

@@ -118,6 +118,7 @@ private fun Modifier.workshopStaticBackdrop(
  * @param direction 舞台运行方向（[ChoreographyDirection.BACKUP] 或 [ChoreographyDirection.RESTORE]）。
  * @param items 本批次待编排的全部视觉任务项。
  * @param completedKeys 后端已完成的任务键集合。
+ * @param failedKeys 后端已失败的任务键集合，用于推进编排队列避免卡死在扫描阶段。
  * @param liveChunkIndex 后端实时切片进度（`0..64`）。
  * @param liveActiveKey 后端当前正在处理的任务键。
  * @param isEngineFinished 后端是否已全部完成。
@@ -131,6 +132,7 @@ fun BackupStageCanvas(
     direction: ChoreographyDirection,
     items: List<ChoreographyItem>,
     completedKeys: Set<String>,
+    failedKeys: Set<String> = emptySet(),
     liveChunkIndex: Int,
     liveActiveKey: String?,
     isEngineFinished: Boolean,
@@ -141,6 +143,7 @@ fun BackupStageCanvas(
 ) {
     val latestItems by rememberUpdatedState(items)
     val latestCompleted by rememberUpdatedState(completedKeys)
+    val latestFailed by rememberUpdatedState(failedKeys)
     val latestChunk by rememberUpdatedState(liveChunkIndex)
     val latestLiveKey by rememberUpdatedState(liveActiveKey)
     val latestEngineDone by rememberUpdatedState(isEngineFinished)
@@ -156,6 +159,7 @@ fun BackupStageCanvas(
         direction,
         items.size,
         completedKeys.size,
+        failedKeys.size,
         liveChunkIndex,
         isEngineFinished,
         skipAnimation
@@ -164,6 +168,7 @@ fun BackupStageCanvas(
             dtSec = 0f,
             items = latestItems,
             completedKeys = latestCompleted,
+            failedKeys = latestFailed,
             liveChunkIndex = latestChunk,
             liveActiveKey = latestLiveKey,
             isEngineFinished = latestEngineDone,
@@ -191,6 +196,7 @@ fun BackupStageCanvas(
                         dtSec = dt,
                         items = latestItems,
                         completedKeys = latestCompleted,
+                        failedKeys = latestFailed,
                         liveChunkIndex = latestChunk,
                         liveActiveKey = latestLiveKey,
                         isEngineFinished = latestEngineDone,

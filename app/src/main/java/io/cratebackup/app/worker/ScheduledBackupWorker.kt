@@ -78,7 +78,8 @@ class ScheduledBackupWorker(
             nativeEngine = nativeEngine,
             rootShellHelper = rootShellHelper,
             catalogStore = catalogStore,
-            safMirrorHelper = safMirrorHelper
+            safMirrorHelper = safMirrorHelper,
+            nativeLibraryDir = applicationContext.applicationInfo.nativeLibraryDir?.let(::File)
         )
 
         val cancelFlagFile = File(

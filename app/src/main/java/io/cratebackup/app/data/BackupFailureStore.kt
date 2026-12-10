@@ -13,7 +13,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Stores failed backup items separately from archive records, including batches with no successful archives. */
+/** 独立于归档记录存储备份失败项，支持保留没有任何成功归档的批次失败记录。 */
 class BackupFailureStore(private val indexFile: File) {
     private val mutex = Mutex()
 

@@ -26,18 +26,18 @@ import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayCircle
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.ui.animation.CardboardPullToRefreshContainer
 import io.cratebackup.app.ui.animation.CartoonBoxMascot
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -62,6 +63,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /**
@@ -118,10 +120,23 @@ fun HomeDashboardScreen(
 ) {
     val context = LocalContext.current
     var usableSpaceBytes by remember { mutableLongStateOf(0L) }
+    var refreshTriggerToken by remember { mutableIntStateOf(0) }
+    var isPullRefreshing by remember { mutableStateOf(false) }
 
-    LaunchedEffect(uiState.settings.backupDirPath, uiState.archives.size) {
+    LaunchedEffect(uiState.settings.backupDirPath, uiState.archives.size, refreshTriggerToken) {
         usableSpaceBytes = queryBackupUsableSpaceBytes(context, uiState.settings.backupDirPath)
     }
+
+    // 协调下拉刷新最小动画展示时长，避免极速扫描时纸箱动画一闪而过。
+    LaunchedEffect(refreshTriggerToken) {
+        if (refreshTriggerToken > 0) {
+            isPullRefreshing = true
+            delay(750L)
+            isPullRefreshing = false
+        }
+    }
+
+    val isHomeRefreshing = isPullRefreshing || (refreshTriggerToken > 0 && uiState.isLoadingApps)
 
     val totalBackedUpBytes = remember(uiState.archives) {
         uiState.archives.sumOf { it.archiveSizeBytes }
@@ -142,14 +157,23 @@ fun HomeDashboardScreen(
         uiState.apps.count { it.isSystemApp }
     }
 
-    Column(
+    CardboardPullToRefreshContainer(
+        isRefreshing = isHomeRefreshing,
+        onRefresh = {
+            refreshTriggerToken += 1
+            onRefreshStats()
+        },
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
         // 1. 顶部品牌工坊横幅（标题 + 模式标签 + 迷你卡通纸箱吉祥物）。
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
@@ -254,8 +278,7 @@ fun HomeDashboardScreen(
             systemAppCount = systemAppCount,
             usableSpaceBytes = usableSpaceBytes,
             isLoadingApps = uiState.isLoadingApps,
-            isMeasuringAppData = isMeasuringAppData,
-            onRefresh = onRefreshStats
+            isMeasuringAppData = isMeasuringAppData
         )
 
         // 3. 两大核心入口卡片：开始备份 & 恢复备份。
@@ -350,11 +373,14 @@ fun HomeDashboardScreen(
         }
 
         Spacer(modifier = Modifier.height(6.dp))
+        }
     }
 }
 
 /**
  * 首页存储与备份体积统计卡片。
+ *
+ * 刷新入口已升级为首页整页下拉刷新，卡片头部仅保留标题与状态提示。
  *
  * @param totalBackedUpBytes 已备份归档总字节数。
  * @param archiveCount 已有纸箱归档数量。
@@ -364,7 +390,7 @@ fun HomeDashboardScreen(
  * @param systemAppCount 系统应用数。
  * @param usableSpaceBytes 备份目录剩余可用字节数。
  * @param isLoadingApps 是否正在扫描应用。
- * @param onRefresh 刷新统计回调。
+ * @param isMeasuringAppData 是否正在后台统计应用数据体积。
  */
 @Composable
 private fun StorageStatsCard(
@@ -376,8 +402,7 @@ private fun StorageStatsCard(
     systemAppCount: Int,
     usableSpaceBytes: Long,
     isLoadingApps: Boolean,
-    isMeasuringAppData: Boolean,
-    onRefresh: () -> Unit
+    isMeasuringAppData: Boolean
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
@@ -412,17 +437,6 @@ private fun StorageStatsCard(
                             color = scheme.onSurface,
                             fontWeight = FontWeight.ExtraBold
                         )
-                    )
-                }
-                IconButton(
-                    onClick = onRefresh,
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "刷新统计",
-                        tint = scheme.onSurface,
-                        modifier = Modifier.size(18.dp)
                     )
                 }
             }

@@ -113,7 +113,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         safMirrorHelper = safMirrorHelper,
         shizukuShellHelper = shizukuShellHelper,
         extendedDataBackupService = extendedDataBackupService,
-        apkInstallerLauncher = BackupPipelineRepository.createSystemApkInstaller(application)
+        apkInstallerLauncher = BackupPipelineRepository.createSystemApkInstaller(application),
+        nativeLibraryDir = application.applicationInfo.nativeLibraryDir?.let(::File)
     )
 
     private val _uiState = MutableStateFlow(
@@ -606,7 +607,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val sessionLabel = SimpleDateFormat("yyyy-MM-dd HH:mm 备份", Locale.getDefault())
             .format(Date(batchStartMs))
         val totalItemsCount = selectedApps.size + selectedExtended.size
-        // Set this synchronously so duplicate taps cannot start a second batch while icons are enriched.
+        // 同步置位运行态，防止加载图标期间重复点击触发第二个并发批次。
         _uiState.update {
             it.copy(
                 activeBackup = ActiveBackupState(
@@ -669,8 +670,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 val batchEstimatedTotalBytes = appEstimatedTotal
 
                 fun currentBatchProgressFraction(): Float {
-                    // Read active items first: an item that becomes terminal during this snapshot
-                    // is then excluded, so its contribution can never be counted twice.
+                    // 先读取进行中项快照，再排除已终结项，确保刚完成的项目不会被重复计入进度。
                     val activeSnapshot = inProgressFractions.toMap()
                     val terminalKeys = completed.toSet() + failed.keys.toSet()
                     val activeFraction = activeSnapshot.entries
@@ -808,7 +808,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
 
-                // Only known-small items are grouped; unknown sizes and apps at/above 100 MiB stay serial.
+                // 仅将已知小体积应用编组并行打包；未知体积或 >= 100 MiB 的大应用保持串行。
                 val appBatches = buildBackupBatches(enrichedApps, resolvedScopes)
                 for (batch in appBatches) {
                     if (cancelFlag.exists()) {
@@ -844,7 +844,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     if (cancelled.get()) break
                 }
 
-                // Extended personal data items remain sequential and share this batch's failure group.
+                // 扩展个人数据项保持串行执行，并归入当前批次的失败分组。
                 if (!cancelled.get()) {
                     for ((extIndex, extType) in selectedExtended.withIndex()) {
                         if (cancelFlag.exists()) {
@@ -1040,7 +1040,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         startVerification(listOf(archive), passphrase)
     }
 
-    /** Start one verification job for a batch, reporting byte-weighted progress to the dialog. */
+    /** 为指定批次启动单次完整性校验任务，并按字节加权向弹窗上报进度。 */
     private fun startVerification(archives: List<ArchiveRecord>, passphrase: String?) {
         if (archives.isEmpty() || verificationJob?.isActive == true) return
         val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
@@ -3041,7 +3041,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }.sortedByDescending { it.createdAtEpochMs }
         }
 
-        /** Group consecutive small apps into bounded batches; a large or unknown item is always isolated. */
+        /** 将连续的小体积应用按上限编组并行；大应用或未知体积项始终单独成组串行。 */
         fun buildBackupBatches(
             apps: List<AppItem>,
             scopes: Map<String, AppBackupScope>,

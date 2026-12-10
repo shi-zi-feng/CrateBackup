@@ -26,16 +26,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -65,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -141,20 +148,14 @@ fun CartoonCard(
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val semantics = LocalCrateSemanticColors.current
-    val resolvedBg by animateColorAsState(
-        targetValue = resolveAdaptiveSurfaceColor(containerColor),
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "cardBg"
-    )
+    val resolvedBg = resolveAdaptiveSurfaceColor(containerColor)
 
     if (isMd3) {
         val md3Shape = RoundedCornerShape(20.dp)
         if (onClick != null) {
             Card(
                 onClick = onClick,
-                modifier = modifier.animateContentSize(
-                    animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                ),
+                modifier = modifier,
                 shape = md3Shape,
                 colors = CardDefaults.cardColors(
                     containerColor = resolvedBg,
@@ -191,20 +192,36 @@ fun CartoonCard(
         shadowColor
     }
 
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val animatedOffset by animateDpAsState(
-        targetValue = if (isPressed && onClick != null) shadowOffset * 0.65f else 0.dp,
-        animationSpec = spring(dampingRatio = 0.65f, stiffness = 700f),
-        label = "cartoonCardOffset"
-    )
     val shape = RoundedCornerShape(cornerRadius)
+
+    // 仅可点击卡片才订阅按压状态与位移动画，静态卡片走零动画轻量路径以提升长页面滑动帧率。
+    val interactionModifier = if (onClick != null) {
+        val interactionSource = remember { MutableInteractionSource() }
+        val isPressed by interactionSource.collectIsPressedAsState()
+        val animatedOffset by animateDpAsState(
+            targetValue = if (isPressed) shadowOffset * 0.65f else 0.dp,
+            animationSpec = spring(dampingRatio = 0.65f, stiffness = 700f),
+            label = "cartoonCardOffset"
+        )
+        Modifier
+            .offset(x = animatedOffset, y = animatedOffset)
+            .clip(shape)
+            .background(resolvedBg, shape)
+            .border(BorderStroke(borderWidth, effectiveBorder), shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+    } else {
+        Modifier
+            .clip(shape)
+            .background(resolvedBg, shape)
+            .border(BorderStroke(borderWidth, effectiveBorder), shape)
+    }
 
     Box(
         modifier = modifier
-            .animateContentSize(
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-            )
             .padding(end = shadowOffset, bottom = shadowOffset)
             .drawBehind {
                 val offsetPx = shadowOffset.toPx()
@@ -216,21 +233,7 @@ fun CartoonCard(
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
                 )
             }
-            .offset(x = animatedOffset, y = animatedOffset)
-            .clip(shape)
-            .background(resolvedBg, shape)
-            .border(BorderStroke(borderWidth, effectiveBorder), shape)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        onClick = onClick
-                    )
-                } else {
-                    Modifier
-                }
-            )
+            .then(interactionModifier)
             .padding(contentPadding)
     ) {
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
@@ -478,6 +481,141 @@ fun CartoonChip(
                 )
             )
         }
+    }
+}
+
+/**
+ * 紧凑图标胶囊按钮，与 [CartoonChip] 保持一致的圆角、边框与四态主题配色。
+ *
+ * @param icon 居中展示的矢量图标。
+ * @param contentDescription 无障碍语义描述。
+ * @param containerColor 语义背景色。
+ * @param modifier 外部修饰符。
+ * @param onClick 点击回调。
+ */
+@Composable
+fun CartoonIconChip(
+    icon: ImageVector,
+    contentDescription: String,
+    containerColor: Color = CrateColors.KraftPaperSurface,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val shape = RoundedCornerShape(if (isMd3) 12.dp else 10.dp)
+
+    val (bg, fg) = when (containerColor) {
+        CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
+        CrateColors.StampGreenLight, CrateColors.AcrylicMint -> semantics.successContainer to semantics.onSuccessContainer
+        CrateColors.DangerRedLight -> scheme.errorContainer to scheme.onErrorContainer
+        else -> scheme.surfaceContainerHigh to scheme.onSurface
+    }
+
+    Surface(
+        modifier = modifier
+            .clip(shape)
+            .clickable(onClick = onClick),
+        shape = shape,
+        color = bg,
+        border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = fg,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 顶部紧凑工具栏：左侧可横向滑动的分类/状态胶囊区，右侧固定「筛选」与紧凑「刷新」图标胶囊。
+ *
+ * 左侧滑动区右端附带与页面背景融合的柔和渐隐遮罩，直观提示可横向滑动，
+ * 同时确保高频的「筛选」与「刷新」入口始终固定可见、无需滑动寻找。
+ *
+ * @param filterLabel 筛选按钮展示文案（例如 `"筛选 大小↓"`）。
+ * @param filterHighlighted 筛选按钮是否使用高亮底色（例如开启增量备份或非默认筛选时）。
+ * @param onFilterClick 点击「筛选」按钮回调。
+ * @param onRefreshClick 点击「刷新」按钮回调。
+ * @param modifier 外部修饰符。
+ * @param scrollableItems 左侧 `LazyRow` 内部可横向滚动的胶囊项定义。
+ */
+@Composable
+fun StickyFilterToolbar(
+    filterLabel: String,
+    filterHighlighted: Boolean,
+    onFilterClick: () -> Unit,
+    onRefreshClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    scrollableItems: LazyListScope.() -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                contentPadding = PaddingValues(end = 12.dp),
+                content = scrollableItems
+            )
+            // 左侧可滑动条右边缘柔和渐隐，暗示后续仍有可滑动分类按钮。
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(16.dp)
+                    .height(28.dp)
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, scheme.background)
+                        )
+                    )
+            )
+        }
+
+        // 细分隔线，将可滑分类区与右侧固定动作区清晰隔离。
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(18.dp)
+                .background(scheme.outlineVariant.copy(alpha = 0.7f))
+        )
+
+        CartoonChip(
+            text = filterLabel,
+            icon = Icons.Rounded.Tune,
+            containerColor = if (filterHighlighted) {
+                CrateColors.StampGreenLight
+            } else {
+                CrateColors.KraftPaperSurface
+            },
+            onClick = onFilterClick
+        )
+
+        CartoonIconChip(
+            icon = Icons.Rounded.Refresh,
+            contentDescription = "刷新列表",
+            containerColor = CrateColors.KraftPaperSurface,
+            onClick = onRefreshClick
+        )
     }
 }
 

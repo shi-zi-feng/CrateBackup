@@ -545,9 +545,9 @@ fn write_backup_to_temp(
 
     let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, zstd_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
-    // 启用多线程 zstd 压缩（2..=4 线程），若运行环境不支持则静默降级为单线程
+    // 启用多线程 zstd 压缩（2..=6 线程），充分利用旗舰机多核性能；不支持时静默降级单线程
     let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 4) as u32)
+        .map(|n| n.get().clamp(2, 6) as u32)
         .unwrap_or(2);
     let _ = zstd_encoder.multithread(worker_threads);
 
@@ -607,7 +607,13 @@ pub(crate) fn append_file_with_progress<W: Write>(
     copy_buf: &mut [u8],
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<()> {
-    let src_file = File::open(source_path)?;
+    let src_file = match File::open(source_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let actual_size = src_file.metadata()?.len().min(expected_size);
     let mut reader = FileProgressReader {
         inner: BufReader::with_capacity(copy_buf.len(), src_file).take(actual_size),
@@ -973,7 +979,25 @@ pub(crate) fn plan_backup_entries(
     Ok(planned)
 }
 
+/// 判断归档内路径是否属于无需备份的可重建缓存/动态库目录（同时严格保留 `no_backup`）。
+fn should_skip_archive_dir(archive_path: &str) -> bool {
+    matches!(
+        archive_path,
+        "data_ce/cache"
+            | "data_ce/code_cache"
+            | "data_ce/lib"
+            | "data_de/cache"
+            | "data_de/code_cache"
+            | "external_data/cache"
+            | "external_data/Cache"
+    )
+}
+
 /// 递归收集目录内的所有子文件与空子目录，并按名称排序以保证归档确定性。
+///
+/// 针对 Android 应用真实运行目录做了安全容错：
+/// - 自动跳过 `data_ce/{cache,code_cache,lib}`、`data_de/{cache,code_cache}` 与 `external_data/{cache,Cache}`；
+/// - 自动忽略符号链接、Unix Socket/FIFO、瞬时消失文件以及非 UTF-8 文件名，避免单个异常项中断整包备份。
 fn collect_directory_recursive(
     dir_path: &Path,
     archive_prefix: &str,
@@ -981,9 +1005,18 @@ fn collect_directory_recursive(
     planned: &mut Vec<PlannedEntry>,
 ) -> CoreResult<()> {
     cancel_checker.check()?;
+    let read_dir = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     let mut children: Vec<PathBuf> = Vec::new();
-    for item in fs::read_dir(dir_path)? {
-        children.push(item?.path());
+    for item in read_dir {
+        if let Ok(entry) = item {
+            children.push(entry.path());
+        }
     }
     children.sort();
 
@@ -999,19 +1032,27 @@ fn collect_directory_recursive(
 
     for child in children {
         cancel_checker.check()?;
-        let meta = fs::symlink_metadata(&child)?;
+        let meta = match fs::symlink_metadata(&child) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
-        let file_name = child
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| CoreError::Utf8("non-UTF-8 file name encountered".to_string()))?;
+        let Some(file_name) = child.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         let next_entry = if archive_prefix.is_empty() {
             file_name.to_string()
         } else {
             format!("{}/{}", archive_prefix, file_name)
         };
+        if meta.is_dir() && should_skip_archive_dir(&next_entry) {
+            continue;
+        }
         if meta.is_file() {
             if next_entry == MANIFEST_ENTRY_PATH {
                 return Err(CoreError::InvalidArgument(

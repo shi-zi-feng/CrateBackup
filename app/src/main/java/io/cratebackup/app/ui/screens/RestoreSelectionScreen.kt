@@ -1,5 +1,14 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -12,14 +21,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -35,15 +45,19 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Restore
-import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,35 +68,75 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
-import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupFailureRecord
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.PassphraseDialog
+import io.cratebackup.app.ui.components.StickyFilterToolbar
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+
+/**
+ * 恢复应用选择页的顶部分类筛选枚举。
+ */
+private enum class RestoreCategory(val label: String) {
+    /** 全部归档（含应用与扩展数据）。 */
+    ALL("全部"),
+
+    /** 仅应用归档。 */
+    APPS("应用"),
+
+    /** 仅扩展数据归档。 */
+    EXTENDED("扩展"),
+
+    /** 仅分身/多用户归档。 */
+    CLONED("分身"),
+
+    /** 仅系统应用归档。 */
+    SYSTEM("系统")
+}
+
+/**
+ * 判断单个归档记录是否命中恢复页分类筛选条件。
+ *
+ * @param archive 归档记录。
+ * @param category 当前选中的恢复分类。
+ * @return 命中返回 `true`。
+ */
+private fun matchesRestoreCategory(archive: ArchiveRecord, category: RestoreCategory): Boolean = when (category) {
+    RestoreCategory.ALL -> true
+    RestoreCategory.APPS -> !archive.isExtendedData
+    RestoreCategory.EXTENDED -> archive.isExtendedData
+    RestoreCategory.CLONED -> archive.userId != 0
+    RestoreCategory.SYSTEM -> archive.isSystemApp
+}
 
 /**
  * 竖版恢复应用选择页（进入时默认全选所选备份批次中的全部应用）。
  *
- * 展示该备份批次内的所有 [ArchiveRecord]，支持：
- * - 快捷「全选」与「清空」按钮，逐项自由增减待恢复应用。
- * - 每行清晰呈现真实图标、版本、归档大小、分身空间（`userLabel`）、系统标识（`系统`）、
- *   保登录态标记（`含完整数据·保登录态`）、加密锁与单项 BLAKE3 校验状态。
- * - 底部常驻汇总条（`已选 X / N 个应用 · 共 XX MB`）与「开始恢复 (X)」主按钮；
- *   若选中项包含 Root 私有数据则弹出简洁说明确认，若含加密归档且无默认口令则弹出 [PassphraseDialog]。
+ * 与备份应用选择页保持统一交互语言：
+ * - 顶部导航栏集成返回、批次标题、可展开搜索框与全选勾选框。
+ * - 顶栏工具条左侧为可横向滑动的分类胶囊，右侧固定「筛选排序」与紧凑「刷新」按钮。
+ * - 每行归档卡片将版本号、包名、本体/数据状态及校验标签全部以胶囊排布在 [FlowRow] 中，防止超长版本号挤占数据。
  *
  * @param uiState 全局 UI 状态快照。
  * @param onNavigateBack 返回纸箱仓库批次列表回调。
@@ -92,8 +146,10 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
  * @param onToggleArchiveLock 切换单个归档锁定防误删状态回调。
  * @param onSelectAll 全选当前批次所有归档回调。
  * @param onClearSelection 清空当前批次勾选回调。
+ * @param onRefreshArchives 刷新当前仓库与批次归档回调。
  * @param onConfirmStartRestore 确认启动批量恢复并跳转反向拆箱动画舞台回调。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RestoreSelectionScreen(
     uiState: CrateBackupUiState,
@@ -104,6 +160,7 @@ fun RestoreSelectionScreen(
     onToggleArchiveLock: (archiveId: String) -> Unit,
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
+    onRefreshArchives: () -> Unit,
     onConfirmStartRestore: (passphraseOverride: String?) -> Unit
 ) {
     val activeSession = remember(uiState.backupSessions, uiState.activeRestoreSessionId) {
@@ -111,21 +168,58 @@ fun RestoreSelectionScreen(
     }
     val sessionArchives = activeSession?.archives.orEmpty()
     val failedApps = activeSession?.failedApps.orEmpty()
+
     var restoreSearchQuery by rememberSaveable(activeSession?.sessionId) { mutableStateOf("") }
+    var searchExpanded by rememberSaveable(activeSession?.sessionId) { mutableStateOf(false) }
+    var selectedCategory by rememberSaveable(activeSession?.sessionId) { mutableStateOf(RestoreCategory.ALL) }
+    var sortField by rememberSaveable(activeSession?.sessionId) { mutableStateOf(AppSortField.SIZE) }
+    var sortDirection by rememberSaveable(activeSession?.sessionId) { mutableStateOf(SortDirection.DESC) }
+    var showFilterSheet by remember { mutableStateOf(false) }
+
     val searchTerm = restoreSearchQuery.trim().lowercase()
-    val visibleArchives = remember(sessionArchives, searchTerm) {
-        if (searchTerm.isBlank()) sessionArchives else sessionArchives.filter {
-            it.appName.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm)
+    val categoryCounts = remember(sessionArchives) {
+        RestoreCategory.entries.associateWith { category ->
+            sessionArchives.count { matchesRestoreCategory(it, category) }
         }
     }
-    val visibleFailedApps = remember(failedApps, searchTerm) {
-        if (searchTerm.isBlank()) failedApps else failedApps.filter {
-            it.appName.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm)
+    val visibleArchives = remember(sessionArchives, searchTerm, selectedCategory, sortField, sortDirection) {
+        val filtered = sessionArchives.filter { archive ->
+            matchesRestoreCategory(archive, selectedCategory) && (
+                searchTerm.isBlank() ||
+                    archive.appName.lowercase().contains(searchTerm) ||
+                    archive.packageName.lowercase().contains(searchTerm) ||
+                    archive.versionName.lowercase().contains(searchTerm)
+                )
+        }
+        when (sortField) {
+            AppSortField.SIZE -> if (sortDirection == SortDirection.DESC) {
+                filtered.sortedByDescending { it.archiveSizeBytes }
+            } else {
+                filtered.sortedBy { it.archiveSizeBytes }
+            }
+
+            AppSortField.NAME -> if (sortDirection == SortDirection.DESC) {
+                filtered.sortedByDescending { it.appName.lowercase() }
+            } else {
+                filtered.sortedBy { it.appName.lowercase() }
+            }
+        }
+    }
+    val visibleFailedApps = remember(failedApps, searchTerm, selectedCategory) {
+        if (selectedCategory != RestoreCategory.ALL) {
+            emptyList()
+        } else if (searchTerm.isBlank()) {
+            failedApps
+        } else {
+            failedApps.filter {
+                it.appName.lowercase().contains(searchTerm) || it.packageName.lowercase().contains(searchTerm)
+            }
         }
     }
     val selectedArchives = remember(sessionArchives, uiState.selectedRestoreIds) {
         sessionArchives.filter { it.id in uiState.selectedRestoreIds }
     }
+    val allSessionSelected = sessionArchives.isNotEmpty() && selectedArchives.size == sessionArchives.size
     val selectedTotalBytes = remember(selectedArchives) {
         selectedArchives.sumOf { it.archiveSizeBytes }
     }
@@ -241,14 +335,107 @@ fun RestoreSelectionScreen(
         )
     }
 
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+
+    // 恢复页筛选与排序底部弹窗。
+    if (showFilterSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showFilterSheet = false },
+            sheetState = sheetState,
+            containerColor = scheme.surfaceContainerLow
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "筛选与排序",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        color = scheme.onSurface,
+                        fontWeight = FontWeight.Black
+                    )
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("排序方式", style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppSortField.entries.forEach { field ->
+                            CartoonButton(
+                                text = field.label,
+                                containerColor = if (sortField == field) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { sortField = field }
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SortDirection.entries.forEach { dir ->
+                            val label = if (dir == SortDirection.DESC) "降序 ↓" else "升序 ↑"
+                            CartoonButton(
+                                text = label,
+                                containerColor = if (sortDirection == dir) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { sortDirection = dir }
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("批量勾选", style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CartoonButton(
+                            text = "全选本批次",
+                            containerColor = CrateColors.StampGreenLight,
+                            modifier = Modifier.weight(1f),
+                            shadowOffset = 2.dp,
+                            onClick = {
+                                onSelectAll()
+                                showFilterSheet = false
+                            }
+                        )
+                        CartoonButton(
+                            text = "清空已选",
+                            containerColor = CrateColors.KraftPaperSurface,
+                            enabled = selectedArchives.isNotEmpty(),
+                            modifier = Modifier.weight(1f),
+                            shadowOffset = 2.dp,
+                            onClick = {
+                                onClearSelection()
+                                showFilterSheet = false
+                            }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(scheme.background)
             .statusBarsPadding()
     ) {
-        // 顶部栏：返回 + 批次标题 + 全选/清空操作。
+        // 1. 顶部导航栏：返回 + 批次标题 + 搜索切换 + 全选勾选框（与备份页对齐）。
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -259,64 +446,123 @@ fun RestoreSelectionScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "返回仓库",
-                    tint = MaterialTheme.colorScheme.onBackground
+                    tint = scheme.onBackground
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = activeSession?.label ?: "选择要恢复的应用",
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        color = scheme.onBackground,
+                        fontWeight = FontWeight.Black
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "默认全选可恢复应用；失败项目可查看原因",
-                    style = MaterialTheme.typography.labelMedium
+                    text = "本批次共 ${sessionArchives.size} 个归档 · 已选 ${selectedArchives.size} 个",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant
                 )
+            }
+            IconButton(onClick = { searchExpanded = !searchExpanded }) {
+                Icon(
+                    imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = "搜索归档",
+                    tint = scheme.onBackground
+                )
+            }
+            IconButton(
+                modifier = Modifier.semantics {
+                    contentDescription = if (allSessionSelected) "取消全选本批次" else "全选本批次"
+                },
+                enabled = sessionArchives.isNotEmpty(),
+                onClick = {
+                    if (allSessionSelected) onClearSelection() else onSelectAll()
+                }
+            ) {
+                RestoreSelectionCheckbox(checked = allSessionSelected)
             }
         }
 
-        OutlinedTextField(
-            value = restoreSearchQuery,
-            onValueChange = { restoreSearchQuery = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            singleLine = true,
-            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = {
-                if (restoreSearchQuery.isNotEmpty()) {
-                    IconButton(onClick = { restoreSearchQuery = "" }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "清除搜索")
-                    }
-                }
-            },
-            placeholder = { Text("搜索应用名或包名") },
-            shape = RoundedCornerShape(14.dp)
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        // 2. 平滑展开/收起搜索输入框。
+        AnimatedVisibility(
+            visible = searchExpanded,
+            enter = fadeIn(tween(200)) + expandVertically(spring(dampingRatio = 0.85f)),
+            exit = fadeOut(tween(150)) + shrinkVertically(spring())
         ) {
-            Text(
-                text = "本批次共 ${sessionArchives.size} 个归档",
-                style = MaterialTheme.typography.labelMedium
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CartoonChip(
-                    text = "全选",
-                    icon = Icons.Rounded.SelectAll,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = onSelectAll
+            OutlinedTextField(
+                value = restoreSearchQuery,
+                onValueChange = { restoreSearchQuery = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = scheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                trailingIcon = {
+                    AnimatedVisibility(
+                        visible = restoreSearchQuery.isNotEmpty(),
+                        enter = scaleIn() + fadeIn(),
+                        exit = scaleOut() + fadeOut()
+                    ) {
+                        IconButton(onClick = { restoreSearchQuery = "" }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清除搜索",
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                },
+                placeholder = {
+                    Text(
+                        text = "搜索应用名、包名或版本号",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant
+                    )
+                },
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = scheme.primary,
+                    unfocusedBorderColor = scheme.outlineVariant,
+                    focusedContainerColor = scheme.surfaceContainerLow,
+                    unfocusedContainerColor = scheme.surfaceContainerLow,
+                    focusedTextColor = scheme.onSurface,
+                    unfocusedTextColor = scheme.onSurface
                 )
+            )
+        }
+
+        // 3. 顶部工具栏：左侧分类胶囊可横向滑动，右侧「筛选」与紧凑「刷新」按钮固定不动。
+        val sortTag = buildString {
+            append(if (sortField == AppSortField.SIZE) "大小" else "名称")
+            append(if (sortDirection == SortDirection.DESC) "↓" else "↑")
+        }
+        StickyFilterToolbar(
+            filterLabel = "筛选 $sortTag",
+            filterHighlighted = sortField != AppSortField.SIZE || sortDirection != SortDirection.DESC,
+            onFilterClick = { showFilterSheet = true },
+            onRefreshClick = onRefreshArchives
+        ) {
+            items(
+                items = RestoreCategory.entries,
+                key = { it.name }
+            ) { category ->
+                val count = categoryCounts[category] ?: 0
+                val selected = selectedCategory == category
+                val chipLabel = if (count > 0) "${category.label} $count" else category.label
                 CartoonChip(
-                    text = "清空",
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = if (selectedArchives.isNotEmpty()) onClearSelection else null
+                    text = chipLabel,
+                    containerColor = if (selected) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                    onClick = { selectedCategory = category }
                 )
             }
         }
@@ -617,12 +863,6 @@ private fun RestoreArchiveRowCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "v${archive.versionName} · ${archive.packageName}",
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
                     if (archive.note.isNotBlank()) {
                         Text(
                             text = "备注：${archive.note}",
@@ -636,6 +876,37 @@ private fun RestoreArchiveRowCard(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        if (archive.versionName.isNotBlank()) {
+                            RestoreMicroTag(
+                                text = "v${archive.versionName}",
+                                bg = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxWidth = 136.dp
+                            )
+                        }
+                        if (!archive.isExtendedData) {
+                            RestoreMicroTag(
+                                text = if (archive.includesPrivateData) "本体 + 完整数据" else "本体 / 外部数据",
+                                bg = if (archive.includesPrivateData) {
+                                    CrateColors.StampGreenLight
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                fg = if (archive.includesPrivateData) {
+                                    CrateColors.StampGreen
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (archive.packageName.isNotBlank() && !archive.isExtendedData) {
+                            RestoreMicroTag(
+                                text = archive.packageName,
+                                bg = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                fg = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxWidth = 164.dp
+                            )
+                        }
                         if (archive.isExtendedData) {
                             RestoreMicroTag(
                                 text = "扩展数据",
@@ -781,22 +1052,67 @@ private fun RestoreArchiveRowCard(
 }
 
 /**
- * 恢复选择行内的紧凑卡通微标签。
+ * 恢复页顶部全选按钮与列表行共用的勾选方框。
+ *
+ * @param checked 是否已选中。
+ */
+@Composable
+private fun RestoreSelectionCheckbox(checked: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val boxShape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(boxShape)
+            .background(if (checked) CrateColors.AcrylicMint else scheme.background)
+            .border(
+                width = if (isMd3) 1.5.dp else 2.dp,
+                color = if (checked) scheme.primary else semantics.borderColor,
+                shape = boxShape
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (checked) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "已勾选恢复",
+                tint = CrateColors.InkOutline,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 恢复选择行内的紧凑卡通微标签，支持限制最大宽度并在超长时省略。
+ *
+ * @param text 标签文本。
+ * @param bg 背景填充色。
+ * @param fg 前景文字色。
+ * @param maxWidth 可选最大宽度上限（避免超长版本号或包名挤占后续胶囊）。
  */
 @Composable
 private fun RestoreMicroTag(
     text: String,
     bg: Color,
-    fg: Color
+    fg: Color,
+    maxWidth: Dp = Dp.Unspecified
 ) {
     val shape = RoundedCornerShape(6.dp)
+    val sizeMod = if (maxWidth != Dp.Unspecified) {
+        Modifier.widthIn(max = maxWidth)
+    } else {
+        Modifier
+    }
     Box(
-        modifier = Modifier
+        modifier = sizeMod
             .clip(shape)
             .background(bg)
             .border(1.dp, CrateColors.InkOutline.copy(alpha = 0.55f), shape)
             .padding(horizontal = 5.dp, vertical = 1.5.dp),
-        contentAlignment = Alignment.Center
+        contentAlignment = Alignment.CenterStart
     ) {
         Text(
             text = text,
@@ -806,7 +1122,8 @@ private fun RestoreMicroTag(
                 color = fg,
                 fontWeight = FontWeight.ExtraBold
             ),
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
