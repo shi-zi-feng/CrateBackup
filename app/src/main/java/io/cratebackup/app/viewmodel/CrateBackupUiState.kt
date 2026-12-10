@@ -17,8 +17,10 @@ import io.cratebackup.app.domain.ExtendedBackupUiState
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.FtpUiState
 import io.cratebackup.app.domain.LanTransferState
+import io.cratebackup.app.domain.RestoreScope
 import io.cratebackup.app.domain.RestoreUiState
 import io.cratebackup.app.domain.SortDirection
+import io.cratebackup.app.domain.VerifyUiState
 
 /** 前台或后台归档完整性校验的实时进度与汇总结果状态。 */
 data class VerificationUiState(
@@ -57,8 +59,10 @@ data class VerificationUiState(
  * @property archives 纸箱仓库中的所有归档记录（按创建时间倒序）。
  * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序）。
  * @property activeRestoreSessionId 当前已点开准备批量还原的批次会话 ID。
- * @property selectedRestoreIds 当前还原批次内已勾选待还原的归档 ID 集合（打开批次时默认全选）。
+ * @property activeRestoreScope 三步式专项恢复向导第 2 步选定的恢复范围（全部 / 仅应用 / 仅相册照片与视频 / 仅其他扩展数据）。
+ * @property selectedRestoreIds 当前还原批次内已勾选待还原的归档 ID 集合（打开批次时默认全选，选择范围后按范围自动预选）。
  * @property restoreState 纸箱仓库单条或批量还原任务的实时进度状态。
+ * @property verifyState 纸箱仓库 BLAKE3 完整性校验（2.5D X 光质检舞台）实时状态快照。
  * @property lanState 局域网自动发现与一键换机互传状态。
  * @property ftpState 远程 FTP 连接测试与上传/下载状态。
  * @property cloudState 云端 / NAS（WebDAV / SFTP / SMB）远程备份与断点续传状态。
@@ -90,8 +94,10 @@ data class CrateBackupUiState(
     val backupSessions: List<BackupSession> = emptyList(),
     val backupFailures: List<BackupFailureRecord> = emptyList(),
     val activeRestoreSessionId: String? = null,
+    val activeRestoreScope: RestoreScope = RestoreScope.ALL,
     val selectedRestoreIds: Set<String> = emptySet(),
     val restoreState: RestoreUiState = RestoreUiState(),
+    val verifyState: VerifyUiState = VerifyUiState(),
     val lanState: LanTransferState = LanTransferState(),
     val ftpState: FtpUiState = FtpUiState(),
     val cloudState: CloudUiState = CloudUiState(),
