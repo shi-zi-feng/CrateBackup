@@ -21,7 +21,7 @@ internal data class ExtendedContentResult(
     val message: String
 )
 
-/** Copies user-selected documents and gallery media into or out of an extended-data archive. */
+/** 将用户选择的文档文件夹与相册媒体拷入或还原出扩展数据归档。 */
 internal object ExtendedArchiveContent {
     fun backupSelectedFolder(
         context: Context,

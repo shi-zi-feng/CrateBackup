@@ -13,11 +13,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
@@ -55,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.ScheduleBackupConfig
 import io.cratebackup.app.service.BatteryOptimizationHelper
@@ -62,34 +61,42 @@ import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
-import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
  * 工坊设置界面（完整适配卡通纸箱工坊与 Material Design 3 浅/深色主题）。
  *
- * 提供以下完整配置项：
- * - 界面主题风格实时切换（`卡通纸箱工坊` / `Material Design 3`）。
- * - 随时切换 Root 全量模式 / 无 Root 轻享模式 + 实时重新检测 Root 按钮。
- * - zstd 压缩等级切换（极速 / 均衡 / 高压缩）。
- * - ChaCha20-Poly1305 归档加密开关与默认口令掩码输入。
- * - SAF 备份目录查看与重新选择。
- * - 显示系统应用开关。
- * - 底部展示 CrateBackup 版本与 Rust 原生引擎版本号。
+ * 性能与结构约定：
+ * - 采用 [LazyColumn] 按需组合各配置卡片，避免一次性测量整页所有表单与动画节点。
+ * - 仅接收设置页直接依赖的细粒度状态字段，隔离后台应用扫描与归档进度变化引发的无效重组。
  *
- * @param uiState 全局 UI 状态快照。
+ * @param settings 当前持久化的全局备份设置。
+ * @param rootAvailable 当前设备是否检测到可用 Root 权限。
+ * @param shizukuAvailable 当前设备是否检测到运行中的 Shizuku 服务。
+ * @param shizukuGranted 当前应用是否已获得 Shizuku 授权。
+ * @param batteryOptimizationIgnored 当前应用是否已加入系统电池优化白名单。
  * @param onUpdateThemeStyle 切换界面主题风格回调。
  * @param onCheckRoot 重新检测 Root 权限回调。
+ * @param onCheckShizuku 重新检测 Shizuku 服务状态回调。
+ * @param onRequestShizukuPermission 请求 Shizuku 授权回调。
  * @param onUpdateBackupMode 切换备份模式回调。
  * @param onUpdateCompressionLevel 切换压缩等级回调。
  * @param onUpdateEncryption 更新加密开关与默认口令回调。
  * @param onUpdateIncrementalEnabled 切换 Rust BLAKE3 增量备份开关回调。
+ * @param onUpdateCdcDedupeEnabled 切换省空间块级去重仓开关回调。
+ * @param onPruneCdcVault 触发冗余数据块清理回调。
+ * @param onUpdateScheduleConfig 更新定时自动增量备份策略回调。
+ * @param onUpdateKeepAliveEnabled 切换后台保活守护通知回调。
  * @param onUpdateIncludeSystemApps 切换是否显示系统应用回调。
  * @param onUpdateBackupDirectory 更新备份目录与 SAF Tree URI 回调。
  * @param onOpenTransferHub 打开局域网互传 / FTP / 性能压测实验室回调。
  */
 @Composable
 fun SettingsScreen(
-    uiState: CrateBackupUiState,
+    settings: BackupSettings,
+    rootAvailable: Boolean,
+    shizukuAvailable: Boolean,
+    shizukuGranted: Boolean,
+    batteryOptimizationIgnored: Boolean,
     onUpdateThemeStyle: (AppThemeStyle) -> Unit,
     onCheckRoot: () -> Unit,
     onCheckShizuku: () -> Unit,
@@ -107,7 +114,6 @@ fun SettingsScreen(
     onOpenTransferHub: () -> Unit
 ) {
     val context = LocalContext.current
-    val settings = uiState.settings
 
     var passphraseDraft by remember(settings.defaultPassphrase) {
         mutableStateOf(settings.defaultPassphrase)
@@ -128,21 +134,23 @@ fun SettingsScreen(
         }
     }
 
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .background(MaterialTheme.colorScheme.background),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "工坊设置",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onBackground
-        )
+        item(key = "settings_header") {
+            Text(
+                text = "工坊设置",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+        }
 
         // 0. 界面主题风格设置（实时热切换 卡通纸箱工坊 / Material Design 3）。
+        item(key = "settings_theme_style") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -194,8 +202,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 1. 备份模式设置（Root / Shizuku / 无 Root 三模式 + 授权检测）。
+        item(key = "settings_backup_mode") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -213,13 +223,13 @@ fun SettingsScreen(
                     )
                     CartoonChip(
                         text = when {
-                            uiState.rootAvailable -> "Root 可用"
-                            uiState.shizukuGranted -> "Shizuku 已授权"
-                            uiState.shizukuAvailable -> "Shizuku 待授权"
+                            rootAvailable -> "Root 可用"
+                            shizukuGranted -> "Shizuku 已授权"
+                            shizukuAvailable -> "Shizuku 待授权"
                             else -> "刷新权限"
                         },
                         icon = Icons.Rounded.Refresh,
-                        containerColor = if (uiState.rootAvailable || uiState.shizukuGranted) {
+                        containerColor = if (rootAvailable || shizukuGranted) {
                             CrateColors.StampGreenLight
                         } else {
                             CrateColors.KraftPaperSurface
@@ -255,7 +265,7 @@ fun SettingsScreen(
                     )
                 }
 
-                if (settings.mode == BackupMode.SHIZUKU && uiState.shizukuAvailable && !uiState.shizukuGranted) {
+                if (settings.mode == BackupMode.SHIZUKU && shizukuAvailable && !shizukuGranted) {
                     CartoonButton(
                         text = "请求 Shizuku 授权",
                         leadingIcon = Icons.Rounded.Bolt,
@@ -276,8 +286,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 2. 压缩模式选择（极速 / 均衡 / 省空间）。
+        item(key = "settings_compression") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -313,8 +325,10 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
         // 3. 密码保护设置。
+        item(key = "settings_encryption") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -396,8 +410,10 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
         // 4. 备份存放目录与 SAF 目录选择器。
+        item(key = "settings_backup_dir") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -425,8 +441,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 4.5. 智能增量备份开关与局域网/FTP 传输入口。
+        item(key = "settings_incremental") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -454,7 +472,9 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
+        item(key = "settings_transfer_hub") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -491,8 +511,10 @@ fun SettingsScreen(
                 CartoonChip(text = "进入", containerColor = CrateColors.TapeAmber)
             }
         }
+        }
 
         // 4.6. 省空间块级去重仓设置。
+        item(key = "settings_cdc_dedupe") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -528,8 +550,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 4.7. 定时自动增量备份策略卡片。
+        item(key = "settings_schedule") {
         val sched = settings.scheduleConfig
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
@@ -604,8 +628,10 @@ fun SettingsScreen(
                 }
             }
         }
+        }
 
         // 4.8. 后台保活与电池优化设置卡片。
+        item(key = "settings_keep_alive") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -641,9 +667,9 @@ fun SettingsScreen(
                     )
                 }
                 CartoonButton(
-                    text = if (uiState.batteryOptimizationIgnored) "已加入电池优化白名单" else "申请忽略电池优化白名单",
+                    text = if (batteryOptimizationIgnored) "已加入电池优化白名单" else "申请忽略电池优化白名单",
                     leadingIcon = Icons.Rounded.BatteryChargingFull,
-                    enabled = !uiState.batteryOptimizationIgnored,
+                    enabled = !batteryOptimizationIgnored,
                     containerColor = CrateColors.KraftPaperSurface,
                     onClick = {
                         runCatching {
@@ -655,8 +681,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 5. 应用扫描过滤开关。
+        item(key = "settings_system_apps") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.CreamCard,
@@ -684,8 +712,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // 6. 底部简洁版本信息页脚。
+        item(key = "settings_footer") {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.KraftPaperSurface,
@@ -703,7 +733,10 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        item(key = "settings_bottom_spacer") {
+            Spacer(modifier = Modifier.height(8.dp))
+        }
     }
 }

@@ -17,6 +17,7 @@ import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
+import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.shizuku.ShizukuShellHelper
 import java.io.File
 import java.text.SimpleDateFormat
@@ -70,6 +71,7 @@ data class StagePacingConfig(
  * @property preservesLoginMeta 是否采集并写入了登录态恢复元信息。
  * @property grantedPermissions 已授予运行时权限列表。
  * @property plaintextSsaid 可读明文 SSAID（或 `null`）。
+ * @property useRootDirectCli 是否启用 Rust Root 零暂存直读 CLI（跳过 GB 级暂存拷贝直接以 `uid=0` 流式压缩）。
  * @property error 预采集阶段出现致命错误时的提示文案（正常为 `null`）。
  */
 data class PreparedAppStaging(
@@ -83,6 +85,7 @@ data class PreparedAppStaging(
     val preservesLoginMeta: Boolean = false,
     val grantedPermissions: List<String> = emptyList(),
     val plaintextSsaid: String? = null,
+    val useRootDirectCli: Boolean = false,
     val error: String? = null
 ) {
     /**
@@ -139,23 +142,40 @@ class BackupPipelineRepository(
     private val shizukuShellHelper: ShizukuShellHelper? = null,
     private val extendedDataBackupService: ExtendedDataBackupService? = null,
     private val apkInstallerLauncher: ((File) -> Boolean)? = null,
-    private val pacing: StagePacingConfig = StagePacingConfig()
+    private val pacing: StagePacingConfig = StagePacingConfig(),
+    private val nativeLibraryDir: File? = null
 ) {
+
+    /**
+     * 解析随 APK 解压到 `nativeLibraryDir` 的 Rust Root 零暂存直读 CLI 可执行文件。
+     *
+     * @return 当 `libcratebackup_cli.so` 存在且可执行时返回其 [File]，否则返回 `null` 回落至传统暂存链路。
+     */
+    private fun resolveRootCliExecutable(): File? {
+        val dir = nativeLibraryDir ?: return null
+        val cli = File(dir, ROOT_CLI_BIN_NAME)
+        return cli.takeIf { it.exists() && it.isFile && it.canExecute() }
+    }
 
     /**
      * 为指定应用执行前置文件采集与 Root 单脚本批处理暂存，严格遵循该应用的 [AppBackupScope]（本体 / 数据开关）。
      *
      * 可直接由 [backupSingleApp] 调用，也可在上一应用打包完成时由上层提前在 `Dispatchers.IO` 并发触发以掩盖暂存耗时。
+     * 支持通过 [cancelFlagFile] 实时中断耗时较长的 Root 暂存子进程，并通过 [onStageUpdate] 回传子阶段状态文案。
      *
      * @param app 待采集的应用元数据。
      * @param settings 当前全局备份设置。
      * @param scope 该应用的细粒度备份内容配置（是否包含 APK 本体、是否包含应用数据）。
+     * @param cancelFlagFile 可选取消标志文件；存在时立即中止 Root 暂存。
+     * @param onStageUpdate 可选暂存子阶段中文提示回调。
      * @return 封装了暂存路径与元信息的 [PreparedAppStaging]。
      */
     suspend fun prepareAppStaging(
         app: AppItem,
         settings: BackupSettings,
-        scope: AppBackupScope = AppBackupScope()
+        scope: AppBackupScope = AppBackupScope(),
+        cancelFlagFile: File? = null,
+        onStageUpdate: ((String) -> Unit)? = null
     ): PreparedAppStaging = withContext(Dispatchers.IO) {
         workCacheDir.mkdirs()
         val stagingRoot = File(
@@ -185,38 +205,71 @@ class BackupPipelineRepository(
         var preservesLoginMeta = false
         var grantedPermissions: List<String> = emptyList()
         var plaintextSsaid: String? = null
+        var useRootDirectCli = false
 
         if (scope.includeData) {
             if (settings.mode == BackupMode.ROOT) {
                 val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-                // 单次 su --mount-master 批处理脚本一次性完成 force-stop、CE/DE/外部目录拷贝与权限/SSAID 采集
-                val batched = rootShellHelper.stageAllBackupDataBatched(
-                    userId = app.userId,
-                    packageName = app.packageName,
-                    stagingRootDir = stagingRoot,
-                    callerUid = callerUid
-                )
+                val rootCli = resolveRootCliExecutable()
+                val batched = if (rootCli != null) {
+                    // 优先启用 Rust Root 零暂存直读模式：仅做毫秒级目录探测与元信息导出，省去 GB 级临时拷贝。
+                    useRootDirectCli = true
+                    onStageUpdate?.invoke("正在探测应用数据目录（零暂存直读）")
+                    val metaDir = File(stagingRoot, "meta").apply { mkdirs() }
+                    rootShellHelper.prepareRootDirectMetadata(
+                        userId = app.userId,
+                        packageName = app.packageName,
+                        metaDir = metaDir,
+                        callerUid = callerUid,
+                        cancelCheck = cancelFlagFile?.let { flag -> { flag.exists() } }
+                    )
+                } else {
+                    // 兼容降级：若未打包 CLI 或处于 JVM 单元测试环境，回落至批处理暂存模式。
+                    rootShellHelper.stageAllBackupDataBatched(
+                        userId = app.userId,
+                        packageName = app.packageName,
+                        stagingRootDir = stagingRoot,
+                        callerUid = callerUid,
+                        cancelCheck = cancelFlagFile?.let { flag -> { flag.exists() } },
+                        onStageUpdate = onStageUpdate
+                    )
+                }
 
                 if (batched.hasCe) {
-                    sourcePaths.add(File(stagingRoot, "data_ce").absolutePath)
+                    sourcePaths.add(
+                        if (useRootDirectCli) "/data/user/${app.userId}/${app.packageName}"
+                        else File(stagingRoot, "data_ce").absolutePath
+                    )
                     archiveEntries.add("data_ce")
                     includesPrivateData = true
                 }
                 if (batched.hasDe) {
-                    sourcePaths.add(File(stagingRoot, "data_de").absolutePath)
+                    sourcePaths.add(
+                        if (useRootDirectCli) "/data/user_de/${app.userId}/${app.packageName}"
+                        else File(stagingRoot, "data_de").absolutePath
+                    )
                     archiveEntries.add("data_de")
                     includesDeviceEncryptedData = true
                 }
                 if (batched.external.hasData) {
-                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
+                    sourcePaths.add(
+                        if (useRootDirectCli) "/data/media/${app.userId}/Android/data/${app.packageName}"
+                        else File(stagingRoot, "external_data").absolutePath
+                    )
                     archiveEntries.add("external_data")
                 }
                 if (batched.external.hasObb) {
-                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
+                    sourcePaths.add(
+                        if (useRootDirectCli) "/data/media/${app.userId}/Android/obb/${app.packageName}"
+                        else File(stagingRoot, "external_obb").absolutePath
+                    )
                     archiveEntries.add("external_obb")
                 }
                 if (batched.external.hasMedia) {
-                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
+                    sourcePaths.add(
+                        if (useRootDirectCli) "/data/media/${app.userId}/Android/media/${app.packageName}"
+                        else File(stagingRoot, "external_media").absolutePath
+                    )
                     archiveEntries.add("external_media")
                 }
                 includesExternalData = batched.external.hasAny
@@ -286,7 +339,8 @@ class BackupPipelineRepository(
             includesExternalData = includesExternalData,
             preservesLoginMeta = preservesLoginMeta,
             grantedPermissions = grantedPermissions,
-            plaintextSsaid = plaintextSsaid
+            plaintextSsaid = plaintextSsaid,
+            useRootDirectCli = useRootDirectCli
         )
     }
 
@@ -366,7 +420,7 @@ class BackupPipelineRepository(
                 return@withContext SingleBackupOutcome(cancelled = true)
             }
 
-            // 1. SCANNING：采集 APK 与 Root 批处理暂存（无人工 delay）
+            // 1. SCANNING：采集 APK 与 Root 批处理暂存（实时汇报暂存子阶段并响应取消标志）
             emit(
                 stage = BackupStage.SCANNING,
                 chunkIndex = 0,
@@ -374,12 +428,27 @@ class BackupPipelineRepository(
                 statusMessage = "正在扫描 $displayTag..."
             )
 
-            val prepared = staging ?: prepareAppStaging(app, settings, scope).also { staging = it }
-            if (prepared.error != null) {
-                return@withContext SingleBackupOutcome(error = prepared.error)
-            }
+            var scanStep = 0
+            val prepared = staging ?: prepareAppStaging(
+                app = app,
+                settings = settings,
+                scope = scope,
+                cancelFlagFile = cancelFlagFile,
+                onStageUpdate = { subStage ->
+                    scanStep = (scanStep + 1).coerceAtMost(6)
+                    emit(
+                        stage = BackupStage.SCANNING,
+                        chunkIndex = 0,
+                        progressFraction = 0.02f + scanStep * 0.01f,
+                        statusMessage = "$subStage · $displayTag"
+                    )
+                }
+            ).also { staging = it }
             if (cancelFlagFile.exists()) {
                 return@withContext SingleBackupOutcome(cancelled = true)
+            }
+            if (prepared.error != null) {
+                return@withContext SingleBackupOutcome(error = prepared.error)
             }
 
             val createdAt = System.currentTimeMillis()
@@ -463,17 +532,49 @@ class BackupPipelineRepository(
             var skippedFilesCount = 0
             var isCdcSnapshot = false
 
+            val rootCliExec = if (prepared.useRootDirectCli) resolveRootCliExecutable() else null
+            val callerUid = if (rootCliExec != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
+
             if (settings.cdcDedupeEnabled && !encrypted) {
                 val vaultDir = File(outputDir, CDC_VAULT_DIR_NAME).apply { mkdirs() }
-                val cdcResult = nativeEngine.cdcCreateSnapshot(
-                    vaultDir = vaultDir.absolutePath,
-                    manifestJson = manifest.toJsonString(),
-                    sourcePaths = prepared.sourcePaths,
-                    archiveEntries = prepared.archiveEntries,
-                    compressionLevel = settings.compressionLevel.zstdLevel,
-                    cancelFlagPath = cancelFlagFile.absolutePath,
-                    callback = callback
-                )
+                val cdcResult = if (rootCliExec != null) {
+                    val rawJson = runDirectRootCliBackup(
+                        cliExecutable = rootCliExec,
+                        stagingRoot = prepared.stagingRoot,
+                        mode = "cdc",
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        outputPath = "",
+                        vaultDir = vaultDir.absolutePath,
+                        baseIndexPath = null,
+                        newIndexPath = "",
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        passphrase = null,
+                        cancelFlagFile = cancelFlagFile,
+                        chownTargets = listOf(vaultDir.absolutePath),
+                        callerUid = callerUid,
+                        callback = callback
+                    )
+                    if (rawJson == null) {
+                        return@withContext if (cancelFlagFile.exists()) {
+                            SingleBackupOutcome(cancelled = true)
+                        } else {
+                            SingleBackupOutcome(error = "Root 原生去重打包进程未返回结果")
+                        }
+                    }
+                    RustJsonResultParser.parseCdcSnapshot(rawJson)
+                } else {
+                    nativeEngine.cdcCreateSnapshot(
+                        vaultDir = vaultDir.absolutePath,
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        cancelFlagPath = cancelFlagFile.absolutePath,
+                        callback = callback
+                    )
+                }
                 if (cdcResult.cancelled || cancelFlagFile.exists()) {
                     return@withContext SingleBackupOutcome(cancelled = true)
                 }
@@ -497,18 +598,47 @@ class BackupPipelineRepository(
                 }
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
 
-                val incResult = nativeEngine.createIncrementalBackup(
-                    manifestJson = manifest.toJsonString(),
-                    sourcePaths = prepared.sourcePaths,
-                    archiveEntries = prepared.archiveEntries,
-                    baseIndexPath = baseArchive?.indexPath,
-                    outputPath = outputFile.absolutePath,
-                    indexOutputPath = indexOutputFile.absolutePath,
-                    compressionLevel = settings.compressionLevel.zstdLevel,
-                    passphrase = if (encrypted) effectivePassphrase else null,
-                    cancelFlagPath = cancelFlagFile.absolutePath,
-                    callback = callback
-                )
+                val incResult = if (rootCliExec != null) {
+                    val rawJson = runDirectRootCliBackup(
+                        cliExecutable = rootCliExec,
+                        stagingRoot = prepared.stagingRoot,
+                        mode = "incremental",
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        outputPath = outputFile.absolutePath,
+                        vaultDir = "",
+                        baseIndexPath = baseArchive?.indexPath,
+                        newIndexPath = indexOutputFile.absolutePath,
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        passphrase = if (encrypted) effectivePassphrase else null,
+                        cancelFlagFile = cancelFlagFile,
+                        chownTargets = listOf(outputFile.absolutePath, indexOutputFile.absolutePath),
+                        callerUid = callerUid,
+                        callback = callback
+                    )
+                    if (rawJson == null) {
+                        return@withContext if (cancelFlagFile.exists()) {
+                            SingleBackupOutcome(cancelled = true)
+                        } else {
+                            SingleBackupOutcome(error = "Root 原生增量打包进程未返回结果")
+                        }
+                    }
+                    RustJsonResultParser.parseIncrementalBackup(rawJson)
+                } else {
+                    nativeEngine.createIncrementalBackup(
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        baseIndexPath = baseArchive?.indexPath,
+                        outputPath = outputFile.absolutePath,
+                        indexOutputPath = indexOutputFile.absolutePath,
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        passphrase = if (encrypted) effectivePassphrase else null,
+                        cancelFlagPath = cancelFlagFile.absolutePath,
+                        callback = callback
+                    )
+                }
 
                 if (incResult.cancelled || cancelFlagFile.exists()) {
                     return@withContext SingleBackupOutcome(cancelled = true)
@@ -527,16 +657,45 @@ class BackupPipelineRepository(
                 savedIndexPath = indexOutputFile.absolutePath.takeIf { indexOutputFile.exists() }
                 skippedFilesCount = incResult.skippedFiles
             } else {
-                val nativeResult = nativeEngine.createBackup(
-                    manifestJson = manifest.toJsonString(),
-                    sourcePaths = prepared.sourcePaths,
-                    archiveEntries = prepared.archiveEntries,
-                    outputPath = outputFile.absolutePath,
-                    compressionLevel = settings.compressionLevel.zstdLevel,
-                    passphrase = if (encrypted) effectivePassphrase else null,
-                    cancelFlagPath = cancelFlagFile.absolutePath,
-                    callback = callback
-                )
+                val nativeResult = if (rootCliExec != null) {
+                    val rawJson = runDirectRootCliBackup(
+                        cliExecutable = rootCliExec,
+                        stagingRoot = prepared.stagingRoot,
+                        mode = "full",
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        outputPath = outputFile.absolutePath,
+                        vaultDir = "",
+                        baseIndexPath = null,
+                        newIndexPath = "",
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        passphrase = if (encrypted) effectivePassphrase else null,
+                        cancelFlagFile = cancelFlagFile,
+                        chownTargets = listOf(outputFile.absolutePath),
+                        callerUid = callerUid,
+                        callback = callback
+                    )
+                    if (rawJson == null) {
+                        return@withContext if (cancelFlagFile.exists()) {
+                            SingleBackupOutcome(cancelled = true)
+                        } else {
+                            SingleBackupOutcome(error = "Root 原生打包进程未返回结果")
+                        }
+                    }
+                    RustJsonResultParser.parseCreateBackup(rawJson)
+                } else {
+                    nativeEngine.createBackup(
+                        manifestJson = manifest.toJsonString(),
+                        sourcePaths = prepared.sourcePaths,
+                        archiveEntries = prepared.archiveEntries,
+                        outputPath = outputFile.absolutePath,
+                        compressionLevel = settings.compressionLevel.zstdLevel,
+                        passphrase = if (encrypted) effectivePassphrase else null,
+                        cancelFlagPath = cancelFlagFile.absolutePath,
+                        callback = callback
+                    )
+                }
 
                 if (nativeResult.cancelled || cancelFlagFile.exists()) {
                     return@withContext SingleBackupOutcome(cancelled = true)
@@ -1261,6 +1420,82 @@ class BackupPipelineRepository(
             catalogStore.removeRecord(archive.id)
         }
 
+    /**
+     * 将 Root 零暂存打包参数写入私有临时 UTF-8 JSON 任务文件（避免口令暴露在命令行），
+     * 调用 [RootShellHelper.runRootNativeBackupCli] 执行原生打包，并在 `finally` 中立即清理任务文件。
+     *
+     * @param cliExecutable `libcratebackup_cli.so` 可执行文件。
+     * @param stagingRoot 当前应用的私有临时目录。
+     * @param mode 打包模式（`full` / `incremental` / `cdc`）。
+     * @param manifestJson UTF-8 清单 JSON。
+     * @param sourcePaths 源路径列表。
+     * @param archiveEntries 归档内相对路径列表。
+     * @param outputPath 目标归档路径。
+     * @param vaultDir CDC 去重仓目录。
+     * @param baseIndexPath 增量基线索引路径。
+     * @param newIndexPath 新索引输出路径。
+     * @param compressionLevel zstd 压缩等级。
+     * @param passphrase 可选加密口令（严禁输出到日志）。
+     * @param cancelFlagFile 取消标志文件。
+     * @param chownTargets 完成后归还属主的输出路径列表。
+     * @param callerUid 调用方进程 UID。
+     * @param callback 实时进度回调。
+     * @return CLI 输出的结果 JSON；失败或中断时返回 `null`。
+     */
+    private suspend fun runDirectRootCliBackup(
+        cliExecutable: File,
+        stagingRoot: File,
+        mode: String,
+        manifestJson: String,
+        sourcePaths: List<String>,
+        archiveEntries: List<String>,
+        outputPath: String,
+        vaultDir: String,
+        baseIndexPath: String?,
+        newIndexPath: String,
+        compressionLevel: Int,
+        passphrase: String?,
+        cancelFlagFile: File,
+        chownTargets: List<String>,
+        callerUid: Int,
+        callback: BackupProgressCallback
+    ): String? {
+        stagingRoot.mkdirs()
+        val requestFile = File(stagingRoot, "root_cli_req_${System.nanoTime()}.json")
+        return try {
+            val payload = JSONObject().apply {
+                put("mode", mode)
+                put("manifestJson", manifestJson)
+                put("sourcePaths", JSONArray(sourcePaths))
+                put("archiveEntries", JSONArray(archiveEntries))
+                put("outputPath", outputPath)
+                put("vaultDir", vaultDir)
+                if (!baseIndexPath.isNullOrBlank()) {
+                    put("baseIndexPath", baseIndexPath)
+                }
+                put("newIndexPath", newIndexPath)
+                put("compressionLevel", compressionLevel)
+                if (!passphrase.isNullOrEmpty()) {
+                    put("passphrase", passphrase)
+                }
+                put("cancelFlagPath", cancelFlagFile.absolutePath)
+            }
+            requestFile.writeText(payload.toString(), Charsets.UTF_8)
+            rootShellHelper.runRootNativeBackupCli(
+                cliExecutablePath = cliExecutable.absolutePath,
+                requestJsonFile = requestFile,
+                chownTargets = chownTargets,
+                callerUid = callerUid,
+                cancelCheck = { cancelFlagFile.exists() },
+                onProgress = { chunk, total, bytes, totalBytes, speed ->
+                    callback.onProgress(chunk, total, bytes, totalBytes, speed)
+                }
+            )
+        } finally {
+            runCatching { requestFile.delete() }
+        }
+    }
+
     companion object {
         /**
          * 默认逻辑分片数（对应 4×4×4 亚克力体素立方体）。
@@ -1352,6 +1587,11 @@ class BackupPipelineRepository(
             val userPrefix = if (userId == 0) "" else "u${userId}_"
             return "${userPrefix}${safePkg}_v${safeVer}_${timestamp}.cbak"
         }
+
+        /**
+         * Rust Root 零暂存直读 CLI 在 `nativeLibraryDir` 中的固定文件名。
+         */
+        const val ROOT_CLI_BIN_NAME: String = "libcratebackup_cli.so"
 
         /**
          * 构造非 Root 模式下通过 [FileProvider] 拉起系统 APK 安装器的标准启动器。

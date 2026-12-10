@@ -180,6 +180,7 @@ class ChoreographyQueueState(
      * @param dtSec 帧间隔（秒）。
      * @param items 本批次全部待演示应用项。
      * @param completedKeys 后端已完成的应用键集合。
+     * @param failedKeys 后端已失败的应用键集合（用于避免失败项导致编排队列卡死在扫描阶段）。
      * @param liveChunkIndex 后端正在处理的实时切片进度（`0..64`，仅打包且当前项未完成时参考）。
      * @param liveActiveKey 后端当前正在处理的活跃应用键。
      * @param isEngineFinished 后端是否已全部执行完毕。
@@ -189,6 +190,7 @@ class ChoreographyQueueState(
         dtSec: Float,
         items: List<ChoreographyItem>,
         completedKeys: Set<String>,
+        failedKeys: Set<String> = emptySet(),
         liveChunkIndex: Int,
         liveActiveKey: String?,
         isEngineFinished: Boolean,
@@ -220,8 +222,9 @@ class ChoreographyQueueState(
             startItem(items[0])
         }
 
-        // 计算后端积压数量并指数平滑调整播放倍速（1.0x -> 2.4x）。
-        val effectiveCompleted = if (isEngineFinished) items.size else completedKeys.size
+        // 计算后端积压数量（含已完成与已失败终态项）并指数平滑调整播放倍速（1.0x -> 2.4x）。
+        val terminalCount = (completedKeys + failedKeys).size
+        val effectiveCompleted = if (isEngineFinished) items.size else terminalCount
         val backlog = (effectiveCompleted - visuallyCompletedCount).coerceAtLeast(0)
         val targetSpeed = when {
             backlog >= 4 -> 2.4f
@@ -241,7 +244,7 @@ class ChoreographyQueueState(
             startItem(item)
         }
 
-        val itemCompletedByBackend = isEngineFinished || item.key in completedKeys
+        val itemCompletedByBackend = isEngineFinished || item.key in completedKeys || item.key in failedKeys
 
         when (phase) {
             ChoreographyPhase.BACKUP_SLICE -> stepBackupSlice(

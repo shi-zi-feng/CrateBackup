@@ -211,6 +211,7 @@ fun BackupProgressStageScreen(
                 direction = ChoreographyDirection.BACKUP,
                 items = choreographyItems,
                 completedKeys = active.completedPackages,
+                failedKeys = active.failedPackages.keys,
                 liveChunkIndex = active.chunkIndex,
                 liveActiveKey = active.currentApp?.appKey,
                 isEngineFinished = isEngineFinished,

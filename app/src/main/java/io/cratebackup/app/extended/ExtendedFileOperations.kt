@@ -12,7 +12,7 @@ internal enum class RecordingFileKind {
     ATTACHMENT
 }
 
-/** Pure file and MIME helpers shared by the extended archive importer and JVM regression tests. */
+/** 供扩展归档导入器与 JVM 回归测试共用的纯文件与 MIME 工具函数集合。 */
 internal object ExtendedFileOperations {
     const val COPY_BUFFER_BYTES: Int = 64 * 1024
 
@@ -51,8 +51,9 @@ internal object ExtendedFileOperations {
         }
 
     /**
-     * Copies one provider stream to a fresh destination file. A missing provider stream is an error,
-     * and any partial target is removed on I/O failure or cancellation.
+     * 将单个内容提供方输入流复制到全新目标文件。
+     *
+     * 来源未提供数据流时视为异常；发生 I/O 失败或取消时会清理残留的部分目标文件。
      */
     fun copyToFile(
         sourceName: String,
@@ -76,7 +77,7 @@ internal object ExtendedFileOperations {
         }
     }
 
-    /** Copies in bounded chunks and checks cancellation before every read and after the final read. */
+    /** 按固定块大小分片复制数据流，并在每次读取前及最终读取后检查取消状态。 */
     fun copyWithCancellation(
         input: InputStream,
         output: OutputStream,

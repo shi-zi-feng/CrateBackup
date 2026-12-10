@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.Uri
 import io.cratebackup.app.domain.ExtendedDataType
 
-/** Stores the SAF folders selected as note and recording sources. */
+/** 存储用户通过 SAF 选择的笔记与录音来源文件夹配置。 */
 object ExtendedDataSourceStore {
     private const val PREFERENCES_NAME = "extended_data_sources"
 

@@ -184,7 +184,7 @@ class KeepAliveForegroundService : Service() {
         return START_STICKY
     }
 
-    /** Publishes the service's single source of truth to its foreground notification. */
+    /** 将服务当前唯一状态源同步发布到前台通知。 */
     private fun publishCurrentNotification() {
         val notification = buildNotification(
             this,
@@ -274,7 +274,7 @@ class KeepAliveForegroundService : Service() {
         /** 更新备份进度通知。 */
         const val ACTION_UPDATE_BACKUP_PROGRESS = "io.cratebackup.app.service.action.UPDATE_BACKUP_PROGRESS"
 
-        /** Shows a terminal backup result briefly before returning to keep-alive or stopping. */
+        /** 短暂展示备份最终结果通知，随后恢复后台守护或停止服务。 */
         const val ACTION_FINISH_BACKUP = "io.cratebackup.app.service.action.FINISH_BACKUP"
 
         /**
@@ -362,8 +362,7 @@ class KeepAliveForegroundService : Service() {
             themeStyle: AppThemeStyle
         ) {
             if (!isRunning && !isStartRequested) {
-                // The service may have been stopped while the backup continued. Re-promote it
-                // with the latest progress instead of silently dropping this update.
+                // 备份进行中服务可能已被系统回收或手动停止，此处重新拉起前台服务并上报最新进度，避免静默丢弃更新。
                 startBackupProgress(context, statusText, progressFraction, themeStyle)
                 return
             }
@@ -384,7 +383,7 @@ class KeepAliveForegroundService : Service() {
             }
         }
 
-        /** Keeps the terminal result visible briefly, then restores keep-alive or removes the service. */
+        /** 短暂保留最终结果通知，随后按配置恢复后台守护常驻通知或移除前台服务。 */
         fun finishBackupProgress(
             context: Context,
             statusText: String,
@@ -411,7 +410,7 @@ class KeepAliveForegroundService : Service() {
             }
         }
 
-        /** Backwards-compatible completion entry point. */
+        /** 向后兼容的备份完成通知入口。 */
         fun completeBackupProgress(context: Context, keepAliveEnabled: Boolean) {
             finishBackupProgress(
                 context,

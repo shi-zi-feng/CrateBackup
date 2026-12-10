@@ -36,7 +36,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Requests Android 13+ notification permission once when the first backup starts. */
+    /** 在首次启动备份时请求一次 Android 13+ 通知权限。 */
     fun requestNotificationPermissionOnceForBackup() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (ContextCompat.checkSelfPermission(

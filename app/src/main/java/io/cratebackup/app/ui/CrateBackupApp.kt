@@ -285,7 +285,11 @@ fun CrateBackupApp(
 
                                         WorkshopTab.SETTINGS -> {
                                             SettingsScreen(
-                                                uiState = uiState,
+                                                settings = uiState.settings,
+                                                rootAvailable = uiState.rootAvailable,
+                                                shizukuAvailable = uiState.shizukuAvailable,
+                                                shizukuGranted = uiState.shizukuGranted,
+                                                batteryOptimizationIgnored = uiState.batteryOptimizationIgnored,
                                                 onUpdateThemeStyle = viewModel::updateThemeStyle,
                                                 onCheckRoot = viewModel::checkRootStatus,
                                                 onCheckShizuku = viewModel::checkShizukuStatus,
@@ -378,6 +382,7 @@ fun CrateBackupApp(
                             onToggleArchiveLock = viewModel::toggleArchiveLock,
                             onSelectAll = viewModel::selectAllRestoreInSession,
                             onClearSelection = viewModel::clearRestoreSelection,
+                            onRefreshArchives = viewModel::refreshArchives,
                             onConfirmStartRestore = { passphraseOverride ->
                                 viewModel.startBatchRestore(passphraseOverride)
                                 subFlow = SubFlowRoute.RESTORE_STAGE

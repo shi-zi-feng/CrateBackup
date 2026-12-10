@@ -18,6 +18,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,19 +31,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Inventory2
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -81,7 +80,7 @@ import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
-import io.cratebackup.app.ui.components.PassphraseDialog
+import io.cratebackup.app.ui.components.StickyFilterToolbar
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
@@ -467,17 +466,16 @@ fun AppSelectionScreen(
             )
         }
 
-        // 3. 单一清爽紧凑工具栏：分类胶囊 + 1 个「筛选排序」按钮 + 1 个「全选/清空」按钮。
+        // 3. 顶部工具栏：左侧分类胶囊可横向滑动，右侧「筛选」与紧凑「刷新」按钮固定不动。
         val sortTag = buildString {
             append(if (uiState.sortField == AppSortField.SIZE) "大小" else "名称")
             append(if (uiState.sortDirection == SortDirection.DESC) "↓" else "↑")
         }
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically
+        StickyFilterToolbar(
+            filterLabel = "筛选 $sortTag",
+            filterHighlighted = uiState.settings.incrementalEnabled,
+            onFilterClick = { showFilterSheet = true },
+            onRefreshClick = onRefreshApps
         ) {
             items(
                 items = AppCategory.entries,
@@ -489,26 +487,6 @@ fun AppSelectionScreen(
                     text = compactCategoryLabel(category, count),
                     containerColor = if (selected) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
                     onClick = { onSelectCategory(category) }
-                )
-            }
-            item(key = "filter_sort_btn") {
-                CartoonChip(
-                    text = "筛选 $sortTag",
-                    icon = Icons.Rounded.Tune,
-                    containerColor = if (uiState.settings.incrementalEnabled) {
-                        CrateColors.StampGreenLight
-                    } else {
-                        CrateColors.KraftPaperSurface
-                    },
-                    onClick = { showFilterSheet = true }
-                )
-            }
-            item(key = "refresh_apps_btn") {
-                CartoonChip(
-                    text = "刷新",
-                    icon = Icons.Rounded.Refresh,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = onRefreshApps
                 )
             }
         }
@@ -648,7 +626,11 @@ fun AppSelectionScreen(
 
 /**
  * 面向千级列表零卡顿优化的轻量级扁平应用选择行。
+ *
+ * 版本号、本体体积开关与数据体积开关统一以胶囊形式排布在 [FlowRow] 中，
+ * 避免超长版本号截断或挤占本体与数据大小展示。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AppSelectionRow(
     modifier: Modifier = Modifier,
@@ -741,25 +723,20 @@ private fun AppSelectionRow(
                     }
                 }
 
-                Text(
-                    text = "v$versionName · 本体 ${formatBytes(apkSizeBytes)} · 数据 $dataSizeText",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    if (versionName.isNotBlank()) {
+                        VersionMetaPill(versionText = "v$versionName")
+                    }
                     ScopeTogglePill(
-                        label = "本体",
+                        label = "本体 ${formatBytes(apkSizeBytes)}",
                         checked = includeApk,
                         onClick = { onToggleApk(appKey) }
                     )
                     ScopeTogglePill(
-                        label = "数据",
+                        label = "数据 $dataSizeText",
                         checked = includeData,
                         onClick = { onToggleData(appKey) }
                     )
@@ -861,6 +838,37 @@ private fun ScopeTogglePill(
                 color = fg,
                 fontWeight = FontWeight.Bold
             )
+        )
+    }
+}
+
+/**
+ * 独立版本号只读胶囊，限制最大宽度并在超长时尾部省略，防止挤占本体/数据胶囊空间。
+ *
+ * @param versionText 格式化后的版本号文本（如 `v1.2.3`）。
+ */
+@Composable
+private fun VersionMetaPill(versionText: String) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(7.dp)
+    Box(
+        modifier = Modifier
+            .widthIn(max = 136.dp)
+            .clip(shape)
+            .background(scheme.surfaceContainerHigh)
+            .border(width = 1.dp, color = scheme.outlineVariant, shape = shape)
+            .padding(horizontal = 7.dp, vertical = 2.5.dp),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Text(
+            text = versionText,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                color = scheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold
+            ),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

@@ -19,7 +19,7 @@ import kotlin.math.roundToInt
 
 private const val NOTIFICATION_UPDATE_INTERVAL_MS = 500L
 
-/** Keeps one foreground notification synchronized with batch progress and its terminal result. */
+/** 保持单个前台通知与批量备份实时进度及最终结束状态同步。 */
 @Composable
 fun BackupProgressNotificationEffect(viewModel: CrateBackupViewModel) {
     val context = LocalContext.current

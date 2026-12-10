@@ -4,7 +4,10 @@ import android.util.Log
 import java.io.File
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * Root Shell 命令执行结果。
@@ -167,23 +170,194 @@ open class RootShellHelper {
     }
 
     /**
+     * 零暂存 Root 直读模式的前置轻量探测：仅执行应用强停、探测非空数据目录并采集轻量权限与明文 SSAID，
+     * 绝不拷贝应用数据目录（省去 GB 级临时拷贝与全树 `chown -R`）。
+     *
+     * @param userId 目标 Android 用户 ID。
+     * @param packageName 目标应用包名。
+     * @param metaDir 仅存放几十 KB 权限与 SSAID 元信息的轻量目录。
+     * @param callerUid 当前 CrateBackup 进程的 UID。
+     * @param cancelCheck 可选取消检测回调。
+     * @return 探测到的非空目录标记及权限/SSAID 元信息 [BatchedRootStageResult]。
+     */
+    open suspend fun prepareRootDirectMetadata(
+        userId: Int,
+        packageName: String,
+        metaDir: File,
+        callerUid: Int,
+        cancelCheck: (() -> Boolean)? = null
+    ): BatchedRootStageResult {
+        if (userId < 0 || !isValidPackageName(packageName)) return BatchedRootStageResult()
+        val script = buildDirectRootProbeScript(
+            userId = userId,
+            packageName = packageName,
+            metaDirPath = metaDir.absolutePath,
+            callerUid = callerUid
+        )
+        val probeStartMs = System.currentTimeMillis()
+        var hasCe = false
+        var hasDe = false
+        var hasExtData = false
+        var hasExtObb = false
+        var hasExtMedia = false
+
+        val result = execSu(
+            command = script,
+            timeoutMs = 30_000L,
+            cancelCheck = cancelCheck,
+            onStdoutLine = { line ->
+                when (line.trim()) {
+                    "@@HAS:ce" -> hasCe = true
+                    "@@HAS:de" -> hasDe = true
+                    "@@HAS:ext_data" -> hasExtData = true
+                    "@@HAS:ext_obb" -> hasExtObb = true
+                    "@@HAS:ext_media" -> hasExtMedia = true
+                }
+            }
+        )
+        if (cancelCheck?.invoke() == true) {
+            return BatchedRootStageResult()
+        }
+
+        val dumpsysFile = File(metaDir, "dumpsys_package.txt")
+        val grantedPerms = if (dumpsysFile.exists() && dumpsysFile.canRead()) {
+            val raw = runCatching { dumpsysFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            dumpsysFile.delete()
+            parseGrantedRuntimePermissions(raw, userId)
+        } else {
+            emptyList()
+        }
+
+        val ssaidXmlFile = File(metaDir, "ssaid.xml")
+        val plaintextSsaid = if (ssaidXmlFile.exists() && ssaidXmlFile.canRead()) {
+            val raw = runCatching { ssaidXmlFile.readText(Charsets.UTF_8) }.getOrDefault("")
+            ssaidXmlFile.delete()
+            parsePlaintextSsaid(raw, packageName)
+        } else {
+            null
+        }
+
+        if (grantedPerms.isNotEmpty() || !plaintextSsaid.isNullOrBlank()) {
+            metaDir.mkdirs()
+            if (grantedPerms.isNotEmpty()) {
+                File(metaDir, "permissions.txt").writeText(grantedPerms.joinToString("\n"), Charsets.UTF_8)
+            }
+            if (!plaintextSsaid.isNullOrBlank()) {
+                File(metaDir, "ssaid.txt").writeText(plaintextSsaid, Charsets.UTF_8)
+            }
+        }
+
+        val elapsedMs = (System.currentTimeMillis() - probeStartMs).coerceAtLeast(0L)
+        runCatching {
+            Log.i(
+                "CrateBackup.RootDirect",
+                "probed u$userId:$packageName elapsed=${elapsedMs}ms exit=${result.exitCode} " +
+                    "hasCe=$hasCe hasDe=$hasDe ext=($hasExtData,$hasExtObb,$hasExtMedia) perms=${grantedPerms.size}"
+            )
+        }
+
+        return BatchedRootStageResult(
+            hasCe = hasCe,
+            hasDe = hasDe,
+            external = ExternalStageResult(
+                hasData = hasExtData,
+                hasObb = hasExtObb,
+                hasMedia = hasExtMedia
+            ),
+            grantedPermissions = grantedPerms,
+            plaintextSsaid = plaintextSsaid
+        )
+    }
+
+    /**
+     * 以 `uid=0`（`su --mount-master`）直接启动 Rust 原生零暂存打包 CLI，
+     * 实时解析 `@@PROGRESS:` 进度行并在落盘后将目标文件属主归还给调用方应用。
+     *
+     * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
+     * @param requestJsonFile 包含打包参数的临时 UTF-8 JSON 文件。
+     * @param chownTargets 打包完成后需要归还给 [callerUid] 属主的输出文件或目录路径列表。
+     * @param callerUid 调用方应用进程 UID。
+     * @param cancelCheck 可选取消检测回调。
+     * @param onProgress 实时进度回调（参数依次为 `chunkIndex, totalChunks, bytesProcessed, totalBytes, speedBytesPerSec`）。
+     * @return Rust CLI 输出的 `@@RESULT:` 原始 JSON 字符串；失败或未输出时返回 `null`。
+     */
+    open suspend fun runRootNativeBackupCli(
+        cliExecutablePath: String,
+        requestJsonFile: File,
+        chownTargets: List<String>,
+        callerUid: Int,
+        cancelCheck: (() -> Boolean)? = null,
+        onProgress: ((Int, Int, Long, Long, Long) -> Unit)? = null
+    ): String? {
+        val qCli = quoteShellArg(cliExecutablePath)
+        val qReq = quoteShellArg(requestJsonFile.absolutePath)
+        val chownCmd = chownTargets
+            .filter { it.isNotBlank() }
+            .joinToString(" ; ") { target ->
+                val qTarget = quoteShellArg(target)
+                "if [ -e $qTarget ]; then chown -R $callerUid:$callerUid $qTarget 2>/dev/null || true; chmod -R u+rwX $qTarget 2>/dev/null || true; fi"
+            }
+        val script = buildString {
+            append("$qCli --request $qReq ; RC=\$? ; ")
+            if (chownCmd.isNotEmpty()) {
+                append("$chownCmd ; ")
+            }
+            append("exit \$RC")
+        }
+
+        var resultJson: String? = null
+        // 超大应用（如 25GB+ 微信）允许最长 30 分钟流式直读压缩，随时可通过 cancelCheck 秒级取消。
+        execSu(
+            command = script,
+            timeoutMs = 1_800_000L,
+            cancelCheck = cancelCheck,
+            onStdoutLine = { line ->
+                when {
+                    line.startsWith("@@PROGRESS:") -> {
+                        val payload = line.removePrefix("@@PROGRESS:")
+                        runCatching {
+                            val obj = JSONObject(payload)
+                            onProgress?.invoke(
+                                obj.optInt("chunkIndex", 0),
+                                obj.optInt("totalChunks", 64),
+                                obj.optLong("bytesProcessed", 0L),
+                                obj.optLong("totalBytes", 0L),
+                                obj.optLong("speedBytesPerSec", 0L)
+                            )
+                        }
+                    }
+
+                    line.startsWith("@@RESULT:") -> {
+                        resultJson = line.removePrefix("@@RESULT:").trim()
+                    }
+                }
+            }
+        )
+        return resultJson
+    }
+
+    /**
      * 通过单次 `su -c` 批处理脚本一次性完成应用停服、CE/DE/外部数据暂存、运行时权限导出与 ABX 安全 SSAID 采集。
      *
      * 相较于逐项启动 5~6 次独立 `su` 进程，单脚本合并执行可显著降低每个应用的特权启动开销（约节省 300~600ms/应用）。
-     * 脚本执行完毕后在 Kotlin 层显式使用 `Charsets.UTF_8` 解析临时导出的 `dumpsys_package.txt` 与 `ssaid.xml`，
-     * 生成精简的 `meta/permissions.txt` 与 `meta/ssaid.txt`，并及时删除体积较大的原始 dumpsys 临时文件。
+     * 执行期间通过并行排空 `stdout`/`stderr` 彻底杜绝 64KB 管道死锁，并实时解析 `@@STAGE:*` 标记回调子阶段进度，
+     * 同时监听 [cancelCheck] 以在用户点击取消时迅速终止 `su` 子进程。
      *
      * @param userId 目标 Android 用户 ID。
      * @param packageName 目标应用包名。
      * @param stagingRootDir 本次应用的私有暂存根目录。
      * @param callerUid 当前 CrateBackup 进程的 UID。
+     * @param cancelCheck 可选取消检测回调，返回 `true` 时立即强杀子进程中止暂存。
+     * @param onStageUpdate 可选子阶段中文状态提示回调（如 `"正在暂存私有数据 (CE)..."`）。
      * @return 聚合后的 [BatchedRootStageResult]。
      */
     open suspend fun stageAllBackupDataBatched(
         userId: Int,
         packageName: String,
         stagingRootDir: File,
-        callerUid: Int
+        callerUid: Int,
+        cancelCheck: (() -> Boolean)? = null,
+        onStageUpdate: ((String) -> Unit)? = null
     ): BatchedRootStageResult {
         if (userId < 0 || !isValidPackageName(packageName)) return BatchedRootStageResult()
         val script = buildBatchedBackupStageScript(
@@ -192,7 +366,21 @@ open class RootShellHelper {
             stagingRootDirPath = stagingRootDir.absolutePath,
             callerUid = callerUid
         )
-        execSu(script, timeoutMs = 180_000L)
+        val stageStartMs = System.currentTimeMillis()
+        val result = execSu(
+            command = script,
+            timeoutMs = 180_000L,
+            cancelCheck = cancelCheck,
+            onStdoutLine = { line ->
+                val stageMessage = mapStageMarkerToLabel(line)
+                if (stageMessage != null) {
+                    onStageUpdate?.invoke(stageMessage)
+                }
+            }
+        )
+        if (cancelCheck?.invoke() == true) {
+            return BatchedRootStageResult()
+        }
 
         val ceDir = File(stagingRootDir, "data_ce")
         val deDir = File(stagingRootDir, "data_de")
@@ -246,11 +434,13 @@ open class RootShellHelper {
             hasMedia = extMediaDir.exists() && !extMediaFiles.isNullOrEmpty()
         )
 
-        // 记录非敏感结构化诊断信息，便于实机确认 CE/DE 与外部目录是否成功通过 SELinux/DAC 暂存
+        // 记录非敏感结构化诊断信息（含阶段耗时与超时状态），便于实机确认 CE/DE 与外部目录暂存效率。
+        val elapsedMs = (System.currentTimeMillis() - stageStartMs).coerceAtLeast(0L)
         runCatching {
             Log.i(
                 "CrateBackup.RootStage",
-                "staged u$userId:$packageName hasCe=$hasCe(entries=${ceFiles?.size ?: 0}) " +
+                "staged u$userId:$packageName elapsed=${elapsedMs}ms exit=${result.exitCode} timedOut=${result.timedOut} " +
+                    "hasCe=$hasCe(entries=${ceFiles?.size ?: 0}) " +
                     "hasDe=$hasDe(entries=${deFiles?.size ?: 0}) " +
                     "ext=(data=${extResult.hasData},obb=${extResult.hasObb},media=${extResult.hasMedia}) " +
                     "perms=${grantedPerms.size}"
@@ -547,52 +737,139 @@ open class RootShellHelper {
     /**
      * 在 `Dispatchers.IO` 线程池中执行单条特权命令，优先使用 `su --mount-master -c <command>` 进入全局挂载命名空间，
      * 避免 Android 11–15 应用隔离挂载命名空间屏蔽其他应用的 `/data/user/<uid>/<pkg>` 与 `/data/user_de/<uid>/<pkg>`。
-     * 若旧版 `su` 不支持 `--mount-master` 参数，则自动降级回 `su -c <command>`；全程带超时强制回收。
+     * 若旧版 `su` 不支持 `--mount-master` 参数，则自动降级回 `su -c <command>`；全程带并发流排空与超时强制回收。
      *
      * @param command 需要在 root shell 中执行的命令脚本。
      * @param timeoutMs 最大等待时间（毫秒）。
      * @return 执行结果，包括退出码、UTF-8 输出与超时状态。
      */
     open suspend fun execSu(command: String, timeoutMs: Long = 30_000L): ShellCommandResult =
-        withContext(Dispatchers.IO) {
-            val primary = runProcess(listOf("su", "--mount-master", "-c", command), timeoutMs)
-            if (primary.isSuccess || primary.timedOut || !isUnsupportedMountMasterError(primary.stderr)) {
-                return@withContext primary
-            }
-            runProcess(listOf("su", "-c", command), timeoutMs)
-        }
+        execSu(command = command, timeoutMs = timeoutMs, cancelCheck = null, onStdoutLine = null)
 
     /**
-     * 启动外部进程并带超时等待收集 UTF-8 标准输出与标准错误。
+     * 支持取消中断与逐行标准输出回调的特权命令执行入口。
+     *
+     * @param command 需要在 root shell 中执行的命令脚本。
+     * @param timeoutMs 最大等待时间（毫秒）。
+     * @param cancelCheck 可选取消检测回调，返回 `true` 时在 150ms 内强制销毁子进程。
+     * @param onStdoutLine 可选标准输出逐行回调（在 `Dispatchers.IO` 线程触发）。
+     * @return 执行结果，包括退出码、UTF-8 输出与超时状态。
+     */
+    suspend fun execSu(
+        command: String,
+        timeoutMs: Long = 30_000L,
+        cancelCheck: (() -> Boolean)? = null,
+        onStdoutLine: ((String) -> Unit)? = null
+    ): ShellCommandResult = withContext(Dispatchers.IO) {
+        val primary = runProcess(
+            args = listOf("su", "--mount-master", "-c", command),
+            timeoutMs = timeoutMs,
+            cancelCheck = cancelCheck,
+            onStdoutLine = onStdoutLine
+        )
+        if (primary.isSuccess || primary.timedOut || cancelCheck?.invoke() == true || !isUnsupportedMountMasterError(primary.stderr)) {
+            return@withContext primary
+        }
+        runProcess(
+            args = listOf("su", "-c", command),
+            timeoutMs = timeoutMs,
+            cancelCheck = cancelCheck,
+            onStdoutLine = onStdoutLine
+        )
+    }
+
+    /**
+     * 启动外部进程并并发排空 UTF-8 标准输出与标准错误流，彻底避免 64KB 管道缓冲区写满引发的永久死锁。
      *
      * @param args 进程命令行参数列表。
      * @param timeoutMs 最大等待时间（毫秒）。
+     * @param cancelCheck 可选取消检测回调。
+     * @param onStdoutLine 可选标准输出逐行回调。
      * @return 进程执行结果。
      */
-    private fun runProcess(args: List<String>, timeoutMs: Long): ShellCommandResult {
+    private suspend fun runProcess(
+        args: List<String>,
+        timeoutMs: Long,
+        cancelCheck: (() -> Boolean)? = null,
+        onStdoutLine: ((String) -> Unit)? = null
+    ): ShellCommandResult = coroutineScope {
         var process: Process? = null
-        return try {
+        try {
             process = ProcessBuilder(args).start()
-            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            val activeProcess = process
+
+            // 必须先启动并行协程排空 stdout 与 stderr，绝不能在 waitFor 之后再读流，否则输出超 64KB 会永久死锁。
+            val stdoutDeferred = async(Dispatchers.IO) {
+                runCatching {
+                    val sb = StringBuilder()
+                    activeProcess.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                        var line: String? = reader.readLine()
+                        while (line != null) {
+                            onStdoutLine?.invoke(line)
+                            if (sb.isNotEmpty()) sb.append('\n')
+                            sb.append(line)
+                            line = reader.readLine()
+                        }
+                    }
+                    sb.toString()
+                }.getOrDefault("")
+            }
+            val stderrDeferred = async(Dispatchers.IO) {
+                runCatching {
+                    activeProcess.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }.getOrDefault("")
+            }
+
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(100L))
+            var finished = false
+            var cancelledByCaller = false
+            while (!finished) {
+                if (cancelCheck?.invoke() == true) {
+                    cancelledByCaller = true
+                    break
+                }
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    break
+                }
+                val sliceMs = if (cancelCheck != null) minOf(remainingMs, 150L) else remainingMs
+                finished = activeProcess.waitFor(sliceMs, TimeUnit.MILLISECONDS)
+            }
+
+            if (cancelledByCaller) {
+                runCatching { activeProcess.destroyForcibly() }
+                stdoutDeferred.cancel()
+                stderrDeferred.cancel()
+                return@coroutineScope ShellCommandResult(
+                    exitCode = -3,
+                    stdout = "",
+                    stderr = "Root 命令已取消",
+                    timedOut = false
+                )
+            }
+
             if (!finished) {
-                process.destroyForcibly()
-                return ShellCommandResult(
+                runCatching { activeProcess.destroyForcibly() }
+                stdoutDeferred.cancel()
+                stderrDeferred.cancel()
+                return@coroutineScope ShellCommandResult(
                     exitCode = -2,
                     stdout = "",
                     stderr = "Root 命令执行超时 (${timeoutMs}ms)",
                     timedOut = true
                 )
             }
-            val stdout = process.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val stderr = process.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+            val stdout = stdoutDeferred.await().trim()
+            val stderr = stderrDeferred.await().trim()
             ShellCommandResult(
-                exitCode = process.exitValue(),
-                stdout = stdout.trim(),
-                stderr = stderr.trim(),
+                exitCode = activeProcess.exitValue(),
+                stdout = stdout,
+                stderr = stderr,
                 timedOut = false
             )
         } catch (t: Throwable) {
-            process?.destroyForcibly()
+            runCatching { process?.destroyForcibly() }
             ShellCommandResult(
                 exitCode = -1,
                 stdout = "",
@@ -878,8 +1155,71 @@ open class RootShellHelper {
         }
 
         /**
+         * 构造零暂存 Root 直读模式的轻量前置探测脚本（不拷贝任何应用数据，仅强停、判空与导出轻量元信息）。
+         *
+         * @param userId 目标用户 ID。
+         * @param packageName 目标应用包名。
+         * @param metaDirPath 存放 `dumpsys_package.txt` 与 `ssaid.xml` 的轻量目录。
+         * @param callerUid 调用方应用 UID。
+         * @return 安全的单条 Shell 探测脚本。
+         */
+        fun buildDirectRootProbeScript(
+            userId: Int,
+            packageName: String,
+            metaDirPath: String,
+            callerUid: Int
+        ): String {
+            val qPkg = quoteShellArg(packageName)
+            val qMetaDir = quoteShellArg(metaDirPath)
+            val qCeSrc = quoteShellArg("/data/user/$userId/$packageName")
+            val qDeSrc = quoteShellArg("/data/user_de/$userId/$packageName")
+            val qExtDataSrc = quoteShellArg("/data/media/$userId/Android/data/$packageName")
+            val qExtObbSrc = quoteShellArg("/data/media/$userId/Android/obb/$packageName")
+            val qExtMediaSrc = quoteShellArg("/data/media/$userId/Android/media/$packageName")
+            val qDumpsysOut = quoteShellArg("$metaDirPath/dumpsys_package.txt")
+            val qSsaidSrc = quoteShellArg("/data/system/users/$userId/settings_ssaid.xml")
+            val qSsaidOut = quoteShellArg("$metaDirPath/ssaid.xml")
+
+            return buildString {
+                append("mkdir -p $qMetaDir ; ")
+                append("am force-stop --user $userId $qPkg 2>/dev/null || true ; ")
+                append("if [ -d $qCeSrc ] && [ -n \"\$(ls -A $qCeSrc 2>/dev/null)\" ]; then echo '@@HAS:ce'; fi ; ")
+                append("if [ -d $qDeSrc ] && [ -n \"\$(ls -A $qDeSrc 2>/dev/null)\" ]; then echo '@@HAS:de'; fi ; ")
+                append("if [ -d $qExtDataSrc ] && [ -n \"\$(ls -A $qExtDataSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_data'; fi ; ")
+                append("if [ -d $qExtObbSrc ] && [ -n \"\$(ls -A $qExtObbSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_obb'; fi ; ")
+                append("if [ -d $qExtMediaSrc ] && [ -n \"\$(ls -A $qExtMediaSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_media'; fi ; ")
+                append("dumpsys package $qPkg > $qDumpsysOut 2>/dev/null || true ; ")
+                append("if [ -f $qSsaidSrc ]; then head -c 4 $qSsaidSrc | grep -q '<?xm' && cp $qSsaidSrc $qSsaidOut; fi ; ")
+                append("chown -R $callerUid:$callerUid $qMetaDir 2>/dev/null || true ; chmod -R u+rwX $qMetaDir 2>/dev/null || true")
+            }
+        }
+
+        /**
+         * 将批处理暂存脚本输出的 `@@STAGE:*` 标记行映射为可读的中文子阶段进度提示。
+         *
+         * @param line 脚本标准输出单行文本。
+         * @return 命中阶段标记时返回中文提示，否则返回 `null`。
+         */
+        fun mapStageMarkerToLabel(line: String): String? = when (line.trim()) {
+            "@@STAGE:force_stop" -> "正在停止应用并准备采集"
+            "@@STAGE:data_ce" -> "正在暂存应用私有数据 (CE)"
+            "@@STAGE:data_de" -> "正在暂存设备加密数据 (DE)"
+            "@@STAGE:external" -> "正在暂存外部存储数据"
+            "@@STAGE:meta" -> "正在采集权限与登录态元信息"
+            "@@STAGE:perm" -> "正在修复暂存文件权限"
+            else -> null
+        }
+
+        /**
          * 构造单次 `su -c` 批处理暂存脚本：在一个特权进程内顺序完成应用强停、CE/DE 私有目录拷贝、
          * 外部 `{data,obb,media}` 目录拷贝、`dumpsys package` 导出、ABX 安全的明文 SSAID 导出以及一次性权限移交。
+         *
+         * 耗时优化要点：
+         * - 仅在目标目录存在且非空时才启动 `tar` 管道，避免为空 `obb`/`media` 无谓 fork 进程。
+         * - 同时传入 `--exclude='./cache'` 与 `--exclude='cache'`（兼容 GNU tar 与 Android toybox tar）。
+         * - 当 `tar` 管道因特殊文件（如 socket）失败需要兜底时，按一级子项跳过 `cache`/`code_cache`/`lib` 再 `cp -r`，
+         *   彻底杜绝回退分支将数 GB 缓存全量拷入后再 `rm -rf` 的严重 I/O 浪费。
+         * - 每个子阶段打印轻量 `@@STAGE:*` 标记，供 Kotlin 层实时推进界面提示。
          *
          * @param userId 目标用户 ID。
          * @param packageName 目标应用包名。
@@ -912,39 +1252,52 @@ open class RootShellHelper {
 
             return buildString {
                 append("mkdir -p $qRoot $qMetaDir ; ")
+                append("echo '@@STAGE:force_stop' ; ")
                 append("am force-stop --user $userId $qPkg 2>/dev/null || true ; ")
-                // 使用 tar 管道拷贝避免 cp -a 携带源应用 SELinux MCS 标签且规避 Unix Socket/FIFO 报错；保留 no_backup
+                // 使用 tar 管道拷贝避免 cp -a 携带源应用 SELinux MCS 标签且规避 Unix Socket/FIFO 报错；保留 no_backup。
+                // 若 tar 失败回退 cp -r 时，按一级子项过滤 cache/code_cache/lib，避免盲拷数 GB 缓存后再删除。
+                append("echo '@@STAGE:data_ce' ; ")
                 append(
-                    "if [ -d $qCeSrc ]; then mkdir -p $qCeDst && " +
-                        "(tar -C $qCeSrc --exclude='./cache' --exclude='./code_cache' --exclude='./lib' -cf - . 2>/dev/null " +
-                        "| tar -C $qCeDst -xf - 2>/dev/null || cp -r $qCeSrc/. $qCeDst/ 2>/dev/null || true) && " +
+                    "if [ -d $qCeSrc ] && [ -n \"\$(ls -A $qCeSrc 2>/dev/null)\" ]; then mkdir -p $qCeDst && " +
+                        "(tar -C $qCeSrc --exclude='./cache' --exclude='cache' --exclude='./code_cache' --exclude='code_cache' --exclude='./lib' --exclude='lib' -cf - . 2>/dev/null " +
+                        "| tar -C $qCeDst -xf - 2>/dev/null || " +
+                        "(for f in $qCeSrc/* $qCeSrc/.[!.]* $qCeSrc/..?*; do [ -e \"\$f\" ] || continue; b=\$(basename \"\$f\"); " +
+                        "case \"\$b\" in cache|code_cache|lib) continue ;; esac; cp -r \"\$f\" $qCeDst/ 2>/dev/null || true; done)) && " +
                         "rm -rf $qCeDst/cache $qCeDst/code_cache $qCeDst/lib; fi ; "
                 )
+                append("echo '@@STAGE:data_de' ; ")
                 append(
-                    "if [ -d $qDeSrc ]; then mkdir -p $qDeDst && " +
-                        "(tar -C $qDeSrc --exclude='./cache' --exclude='./code_cache' -cf - . 2>/dev/null " +
-                        "| tar -C $qDeDst -xf - 2>/dev/null || cp -r $qDeSrc/. $qDeDst/ 2>/dev/null || true) && " +
+                    "if [ -d $qDeSrc ] && [ -n \"\$(ls -A $qDeSrc 2>/dev/null)\" ]; then mkdir -p $qDeDst && " +
+                        "(tar -C $qDeSrc --exclude='./cache' --exclude='cache' --exclude='./code_cache' --exclude='code_cache' -cf - . 2>/dev/null " +
+                        "| tar -C $qDeDst -xf - 2>/dev/null || " +
+                        "(for f in $qDeSrc/* $qDeSrc/.[!.]* $qDeSrc/..?*; do [ -e \"\$f\" ] || continue; b=\$(basename \"\$f\"); " +
+                        "case \"\$b\" in cache|code_cache) continue ;; esac; cp -r \"\$f\" $qDeDst/ 2>/dev/null || true; done)) && " +
                         "rm -rf $qDeDst/cache $qDeDst/code_cache; fi ; "
                 )
+                append("echo '@@STAGE:external' ; ")
                 append(
-                    "if [ -d $qExtDataSrc ]; then mkdir -p $qExtDataDst && " +
-                        "(tar -C $qExtDataSrc --exclude='./cache' -cf - . 2>/dev/null " +
-                        "| tar -C $qExtDataDst -xf - 2>/dev/null || cp -r $qExtDataSrc/. $qExtDataDst/ 2>/dev/null || true) && " +
-                        "rm -rf $qExtDataDst/cache; fi ; "
+                    "if [ -d $qExtDataSrc ] && [ -n \"\$(ls -A $qExtDataSrc 2>/dev/null)\" ]; then mkdir -p $qExtDataDst && " +
+                        "(tar -C $qExtDataSrc --exclude='./cache' --exclude='cache' --exclude='./Cache' --exclude='Cache' -cf - . 2>/dev/null " +
+                        "| tar -C $qExtDataDst -xf - 2>/dev/null || " +
+                        "(for f in $qExtDataSrc/* $qExtDataSrc/.[!.]* $qExtDataSrc/..?*; do [ -e \"\$f\" ] || continue; b=\$(basename \"\$f\"); " +
+                        "case \"\$b\" in cache|Cache) continue ;; esac; cp -r \"\$f\" $qExtDataDst/ 2>/dev/null || true; done)) && " +
+                        "rm -rf $qExtDataDst/cache $qExtDataDst/Cache; fi ; "
                 )
                 append(
-                    "if [ -d $qExtObbSrc ]; then mkdir -p $qExtObbDst && " +
+                    "if [ -d $qExtObbSrc ] && [ -n \"\$(ls -A $qExtObbSrc 2>/dev/null)\" ]; then mkdir -p $qExtObbDst && " +
                         "(tar -C $qExtObbSrc -cf - . 2>/dev/null " +
                         "| tar -C $qExtObbDst -xf - 2>/dev/null || cp -r $qExtObbSrc/. $qExtObbDst/ 2>/dev/null || true); fi ; "
                 )
                 append(
-                    "if [ -d $qExtMediaSrc ]; then mkdir -p $qExtMediaDst && " +
+                    "if [ -d $qExtMediaSrc ] && [ -n \"\$(ls -A $qExtMediaSrc 2>/dev/null)\" ]; then mkdir -p $qExtMediaDst && " +
                         "(tar -C $qExtMediaSrc -cf - . 2>/dev/null " +
                         "| tar -C $qExtMediaDst -xf - 2>/dev/null || cp -r $qExtMediaSrc/. $qExtMediaDst/ 2>/dev/null || true); fi ; "
                 )
+                append("echo '@@STAGE:meta' ; ")
                 append("dumpsys package $qPkg > $qDumpsysOut 2>/dev/null || true ; ")
                 append("if [ -f $qSsaidSrc ]; then head -c 4 $qSsaidSrc | grep -q '<?xm' && cp $qSsaidSrc $qSsaidOut; fi ; ")
-                // 同时修复 DAC 属主与 SELinux MCS 上下文：优先使用父目录完整 MCS 标签 chcon，失败时回落 restorecon
+                // 同时修复 DAC 属主与 SELinux MCS 上下文：优先使用父目录完整 MCS 标签 chcon，失败时回落 restorecon。
+                append("echo '@@STAGE:perm' ; ")
                 append("PARENT_DIR=\$(dirname $qRoot) && chown $callerUid:$callerUid \"\$PARENT_DIR\" 2>/dev/null || true ; ")
                 append(
                     "chown -R $callerUid:$callerUid $qRoot && chmod -R u+rwX $qRoot && " +

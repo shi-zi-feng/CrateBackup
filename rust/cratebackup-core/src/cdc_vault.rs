@@ -42,11 +42,11 @@ const CDC_MASK_L: u64 = 0x0000_0000_0007_FFFF;
 /// 编译期生成的 256 项 Gear 哈希随机查找表（基于 SplitMix64 确定性派生）。
 const GEAR_TABLE: [u64; 256] = generate_gear_table();
 
-/// Process-wide counter gives simultaneous snapshot writers distinct temporary chunk filenames.
+/// 进程级递增计数器，为并发写入快照的任务分配互不冲突的临时数据块文件名。
 static NEXT_CHUNK_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Only the final existence check and rename are serialized; chunk compression and writes remain
-/// concurrent. Unlike hard links, same-directory renames also work on Android external storage.
+/// 仅对最终的存在性检查与重命名加锁串行；数据块压缩与落盘保持并发。
+/// 相比硬链接，同目录原子重命名在 Android 外部存储（FUSE/FAT）上同样可用。
 static CHUNK_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
 /// 在编译期构造确定性 256 项 Gear 哈希表。
@@ -467,7 +467,7 @@ pub fn cdc_create_snapshot(
     })
 }
 
-/// Create an exclusively owned, uniquely named temporary chunk file beside its final path.
+/// 在最终目标路径旁创建一个独占且名称唯一的临时数据块文件。
 fn create_unique_chunk_temp(final_path: &Path) -> CoreResult<(PathBuf, File)> {
     loop {
         let id = NEXT_CHUNK_TEMP_ID.fetch_add(1, Ordering::Relaxed);
@@ -485,12 +485,11 @@ fn create_unique_chunk_temp(final_path: &Path) -> CoreResult<(PathBuf, File)> {
     }
 }
 
-/// Publish a complete compressed chunk without replacing a concurrently published identical hash.
+/// 发布完整的压缩数据块，且不覆盖已并发发布的同哈希数据块。
 ///
-/// The final name becomes visible only after a complete temporary file is synced and renamed.
-/// A short process-wide lock gives concurrent snapshot workers a single publisher without requiring
-/// hard-link support from FUSE/FAT storage. Another process may race the rename, but can only replace
-/// the final name with another complete representation of the same content-addressed chunk.
+/// 仅在临时文件完整写入并 `sync_all` 刷盘后才通过重命名对外可见。
+/// 短临界区进程级锁可让并发快照工作线程互斥发布，无需依赖 FUSE/FAT 的硬链接能力；
+/// 即使其他进程同时竞争重命名，也只会以同一内容寻址数据块的完整副本替换目标文件。
 fn publish_chunk(final_path: &Path, compressed_bytes: &[u8]) -> CoreResult<bool> {
     let (temp_path, mut file) = create_unique_chunk_temp(final_path)?;
     if let Err(error) = file.write_all(compressed_bytes).and_then(|_| file.sync_all()) {
@@ -501,7 +500,7 @@ fn publish_chunk(final_path: &Path, compressed_bytes: &[u8]) -> CoreResult<bool>
     drop(file);
     let result = commit_chunk_temp(&temp_path, final_path);
     if !matches!(result, Ok(true)) {
-        // Reused chunks and failed commits both leave the uniquely owned temporary file behind.
+        // 复用已有数据块或提交失败时，都需要清理当前独占创建的临时文件。
         let cleanup = fs::remove_file(&temp_path);
         if result.is_ok() {
             cleanup?;

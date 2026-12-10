@@ -821,7 +821,7 @@ data class BackupSession(
 )
 
 /**
- * A failed backup item retained in the restore vault so the user can see what did not produce an archive.
+ * 保留在恢复仓库中的备份失败记录，方便用户查看未能生成归档的应用及其原因。
  */
 data class BackupFailureRecord(
     val appKey: String,

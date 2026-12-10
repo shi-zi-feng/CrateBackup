@@ -36,6 +36,13 @@ android {
         compose = true
     }
 
+    // 启用传统 jniLibs 解压，使随包分发的 Rust Root 零暂存 CLI（libcratebackup_cli.so）自动解压至 nativeLibraryDir 并具备可执行权限。
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
