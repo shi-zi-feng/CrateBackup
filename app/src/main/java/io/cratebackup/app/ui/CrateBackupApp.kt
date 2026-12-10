@@ -67,9 +67,11 @@ import io.cratebackup.app.ui.screens.ExtendedBackupScreen
 import io.cratebackup.app.ui.screens.HomeDashboardScreen
 import io.cratebackup.app.ui.screens.OobeScreen
 import io.cratebackup.app.ui.screens.RestoreProgressStageScreen
+import io.cratebackup.app.ui.screens.RestoreScopeScreen
 import io.cratebackup.app.ui.screens.RestoreSelectionScreen
 import io.cratebackup.app.ui.screens.SettingsScreen
 import io.cratebackup.app.ui.screens.TransferHubScreen
+import io.cratebackup.app.ui.screens.VerifyProgressStageScreen
 import io.cratebackup.app.ui.theme.CrateBackupTheme
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
@@ -114,17 +116,23 @@ private enum class SubFlowRoute(val depth: Int) {
     /** 专属 2.5D 打包动画舞台页面（由「开始打包」进入）。 */
     BACKUP_STAGE(3),
 
-    /** 竖版批次恢复选择页面（由纸箱仓库点击某个备份批次进入，默认全选）。 */
-    RESTORE_SELECTION(1),
+    /** 三步式专项恢复向导第 2 步「选择恢复范围」页面（由纸箱仓库点击某个备份批次进入）。 */
+    RESTORE_SCOPE(1),
+
+    /** 三步式专项恢复向导第 3 步「细选恢复明细」页面（由选择恢复范围进入，支持按范围预选与回退重选）。 */
+    RESTORE_SELECTION(2),
 
     /** 反向「拆箱与重建」批量恢复 2.5D 动画舞台页面（由「开始恢复」进入）。 */
-    RESTORE_STAGE(2),
+    RESTORE_STAGE(3),
+
+    /** 完整性校验（BLAKE3 X 光质检）2.5D 纸箱工厂动画舞台页面（由纸箱仓库「校验」进入）。 */
+    VERIFY_STAGE(1),
 
     /** 局域网与云端传输中心页面。 */
     TRANSFER_HUB(1),
 
     /** 归档内部文件浏览器与单文件提取页面。 */
-    ARCHIVE_BROWSER(2)
+    ARCHIVE_BROWSER(3)
 }
 
 /**
@@ -189,6 +197,12 @@ fun CrateBackupApp(
         BackHandler(enabled = subFlow != SubFlowRoute.NONE) {
             subFlow = when (subFlow) {
                 SubFlowRoute.ARCHIVE_BROWSER -> SubFlowRoute.RESTORE_SELECTION
+                SubFlowRoute.RESTORE_SELECTION -> SubFlowRoute.RESTORE_SCOPE
+                SubFlowRoute.RESTORE_SCOPE,
+                SubFlowRoute.VERIFY_STAGE -> {
+                    currentTab = WorkshopTab.VAULT
+                    SubFlowRoute.NONE
+                }
                 SubFlowRoute.BACKUP_EXTENDED_SELECTION -> SubFlowRoute.APP_SELECTION
                 else -> SubFlowRoute.NONE
             }
@@ -276,9 +290,12 @@ fun CrateBackupApp(
                                                 onRefreshArchives = viewModel::refreshArchives,
                                                 onOpenSession = { sessionId ->
                                                     viewModel.openRestoreSession(sessionId)
-                                                    subFlow = SubFlowRoute.RESTORE_SELECTION
+                                                    subFlow = SubFlowRoute.RESTORE_SCOPE
                                                 },
-                                                onVerifySession = viewModel::verifySessionArchives,
+                                                onVerifySession = { sessionId, passphrase ->
+                                                    viewModel.verifySessionArchives(sessionId, passphrase)
+                                                    subFlow = SubFlowRoute.VERIFY_STAGE
+                                                },
                                                 onDeleteSession = viewModel::deleteSession
                                             )
                                         }
@@ -366,12 +383,28 @@ fun CrateBackupApp(
                         )
                     }
 
+                    SubFlowRoute.RESTORE_SCOPE -> {
+                        val activeSession = uiState.backupSessions.firstOrNull {
+                            it.sessionId == uiState.activeRestoreSessionId
+                        }
+                        RestoreScopeScreen(
+                            session = activeSession,
+                            onNavigateBack = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.VAULT
+                            },
+                            onSelectScope = { scope ->
+                                viewModel.selectRestoreScope(scope)
+                                subFlow = SubFlowRoute.RESTORE_SELECTION
+                            }
+                        )
+                    }
+
                     SubFlowRoute.RESTORE_SELECTION -> {
                         RestoreSelectionScreen(
                             uiState = uiState,
                             onNavigateBack = {
-                                subFlow = SubFlowRoute.NONE
-                                currentTab = WorkshopTab.VAULT
+                                subFlow = SubFlowRoute.RESTORE_SCOPE
                             },
                             onToggleArchive = viewModel::toggleRestoreSelection,
                             onBrowseArchive = { archive, passphrase ->
@@ -386,7 +419,12 @@ fun CrateBackupApp(
                             onConfirmStartRestore = { passphraseOverride ->
                                 viewModel.startBatchRestore(passphraseOverride)
                                 subFlow = SubFlowRoute.RESTORE_STAGE
-                            }
+                            },
+                            restoreScope = uiState.activeRestoreScope,
+                            onBackToScope = {
+                                subFlow = SubFlowRoute.RESTORE_SCOPE
+                            },
+                            onApplyScopeSelection = viewModel::applyRestoreSelection
                         )
                     }
 
@@ -398,6 +436,23 @@ fun CrateBackupApp(
                                 subFlow = SubFlowRoute.NONE
                                 currentTab = WorkshopTab.HOME
                                 viewModel.refreshApps()
+                                viewModel.refreshArchives()
+                            },
+                            onFinishBackToVault = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.VAULT
+                                viewModel.refreshArchives()
+                            }
+                        )
+                    }
+
+                    SubFlowRoute.VERIFY_STAGE -> {
+                        VerifyProgressStageScreen(
+                            verifyState = uiState.verifyState,
+                            onCancelVerify = viewModel::cancelVerification,
+                            onFinishGoHome = {
+                                subFlow = SubFlowRoute.NONE
+                                currentTab = WorkshopTab.HOME
                                 viewModel.refreshArchives()
                             },
                             onFinishBackToVault = {
@@ -441,14 +496,14 @@ fun CrateBackupApp(
             }
 
             val verification = uiState.verification
-            if (verification.isRunning && !verification.dialogVisible) {
+            if (verification.isRunning && !verification.dialogVisible && subFlow != SubFlowRoute.VERIFY_STAGE) {
                 CartoonCard(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 78.dp),
                     containerColor = CrateColors.CreamCard,
-                    onClick = viewModel::showVerificationDialog
+                    onClick = { subFlow = SubFlowRoute.VERIFY_STAGE }
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
