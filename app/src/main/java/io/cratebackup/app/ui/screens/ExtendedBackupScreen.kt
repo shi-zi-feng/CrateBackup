@@ -1,6 +1,9 @@
 package io.cratebackup.app.ui.screens
 
 import android.Manifest
+import android.content.Intent
+import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -25,7 +28,10 @@ import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dashboard
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Wifi
@@ -33,17 +39,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -52,11 +62,13 @@ import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import androidx.documentfile.provider.DocumentFile
 
 /**
  * 备份流程第 2 步：选择扩展数据（可选），与应用统一打包进同一个备份批次。
  *
- * 勾选联系人、短信或通话记录时自动申请对应运行时权限；底部常驻汇总条展示
+ * 勾选受权限保护的数据时自动申请对应运行时权限；笔记与录音使用用户选择的文件夹；
+ * 底部常驻汇总条展示
  * 「已选 X 个应用 + Y 项扩展数据」与「开始打包」主按钮。
  *
  * @param uiState 全局 UI 状态快照。
@@ -74,25 +86,89 @@ fun ExtendedBackupScreen(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val context = LocalContext.current
 
     var showPassphrasePrompt by remember { mutableStateOf(false) }
-    var pendingToggleAfterPerm by remember { mutableStateOf<ExtendedDataType?>(null) }
+    var pendingToggleAfterPerm by rememberSaveable { mutableStateOf<ExtendedDataType?>(null) }
+    var pendingFolderType by rememberSaveable { mutableStateOf<ExtendedDataType?>(null) }
+    var notesFolderName by remember {
+        mutableStateOf(ExtendedDataSourceStore.displayName(context, ExtendedDataType.NOTES).orEmpty())
+    }
+    var recordingsFolderName by remember {
+        mutableStateOf(ExtendedDataSourceStore.displayName(context, ExtendedDataType.RECORDINGS).orEmpty())
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         val target = pendingToggleAfterPerm
         pendingToggleAfterPerm = null
-        if (target != null && target !in uiState.selectedExtendedTypes) {
-            onToggleExtendedType(target)
+        val granted = when (target) {
+            ExtendedDataType.CONTACTS -> it[Manifest.permission.READ_CONTACTS] == true
+            ExtendedDataType.SMS -> it[Manifest.permission.READ_SMS] == true
+            ExtendedDataType.CALL_LOGS -> it[Manifest.permission.READ_CALL_LOG] == true
+            ExtendedDataType.PHOTOS_VIDEOS -> it.values.any { value -> value }
+            else -> true
         }
+        if (target != null && granted && target !in uiState.selectedExtendedTypes) {
+            onToggleExtendedType(target)
+        } else if (target != null && !granted) {
+            Toast.makeText(context, "未授予读取权限，无法加入${target.label}备份", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val directoryPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        val target = pendingFolderType
+        pendingFolderType = null
+        if (uri != null && target != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val folder = DocumentFile.fromTreeUri(context, uri)
+                    ?: error("无法打开所选文件夹")
+                check(folder.isDirectory && folder.canRead()) { "无法读取所选文件夹" }
+                val name = folder.name ?: error("无法读取所选文件夹名称")
+                ExtendedDataSourceStore.save(context, target, uri, name)
+                name
+            }.onSuccess { name ->
+                when (target) {
+                    ExtendedDataType.NOTES -> notesFolderName = name
+                    ExtendedDataType.RECORDINGS -> recordingsFolderName = name
+                    else -> Unit
+                }
+                if (target !in uiState.selectedExtendedTypes) onToggleExtendedType(target)
+            }.onFailure {
+                Toast.makeText(context, "无法访问所选文件夹，请重新选择并授予读取权限", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun selectSourceFolder(type: ExtendedDataType) {
+        pendingFolderType = type
+        directoryPicker.launch(null)
     }
 
     fun permissionsFor(type: ExtendedDataType): Array<String> = when (type) {
         ExtendedDataType.CONTACTS -> arrayOf(Manifest.permission.READ_CONTACTS, Manifest.permission.WRITE_CONTACTS)
         ExtendedDataType.SMS -> arrayOf(Manifest.permission.READ_SMS)
         ExtendedDataType.CALL_LOGS -> arrayOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.WRITE_CALL_LOG)
-        ExtendedDataType.WIFI_CONFIG, ExtendedDataType.LAUNCHER_LAYOUT -> emptyArray()
+        ExtendedDataType.PHOTOS_VIDEOS -> when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        ExtendedDataType.WIFI_CONFIG,
+        ExtendedDataType.LAUNCHER_LAYOUT,
+        ExtendedDataType.NOTES,
+        ExtendedDataType.RECORDINGS -> emptyArray()
     }
 
     if (showPassphrasePrompt) {
@@ -153,7 +229,7 @@ fun ExtendedBackupScreen(
             )
         }
 
-        // 5 项扩展数据勾选清单。
+        // 扩展数据勾选清单。
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -170,6 +246,9 @@ fun ExtendedBackupScreen(
                     ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
                     ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
                     ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
+                    ExtendedDataType.NOTES -> Icons.Rounded.EditNote
+                    ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+                    ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
                 }
                 val desc = when (type) {
                     ExtendedDataType.CONTACTS -> "备份通讯录联系人姓名与号码"
@@ -177,6 +256,14 @@ fun ExtendedBackupScreen(
                     ExtendedDataType.CALL_LOGS -> "备份通话记录明细"
                     ExtendedDataType.WIFI_CONFIG -> "备份已保存的 Wi-Fi 名称与密码"
                     ExtendedDataType.LAUNCHER_LAYOUT -> "备份系统桌面图标排列与小组件布局"
+                    ExtendedDataType.NOTES -> "选择笔记导出文件夹，备份其中的笔记文件与附件"
+                    ExtendedDataType.RECORDINGS -> "选择录音文件夹，兼容不同品牌录音机的目录"
+                    ExtendedDataType.PHOTOS_VIDEOS -> "备份相册中的照片和视频，范围取决于系统授权"
+                }
+                val selectedSourceFolder = when (type) {
+                    ExtendedDataType.NOTES -> notesFolderName
+                    ExtendedDataType.RECORDINGS -> recordingsFolderName
+                    else -> ""
                 }
 
                 CartoonCard(
@@ -185,6 +272,12 @@ fun ExtendedBackupScreen(
                     onClick = {
                         if (checked) {
                             onToggleExtendedType(type)
+                        } else if (type == ExtendedDataType.NOTES || type == ExtendedDataType.RECORDINGS) {
+                            if (selectedSourceFolder.isBlank()) {
+                                selectSourceFolder(type)
+                            } else {
+                                onToggleExtendedType(type)
+                            }
                         } else {
                             val perms = permissionsFor(type)
                             if (perms.isNotEmpty()) {
@@ -233,6 +326,20 @@ fun ExtendedBackupScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = scheme.onSurfaceVariant
                                 )
+                                if (type == ExtendedDataType.NOTES || type == ExtendedDataType.RECORDINGS) {
+                                    TextButton(
+                                        onClick = { selectSourceFolder(type) },
+                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                                    ) {
+                                        Text(
+                                            text = if (selectedSourceFolder.isBlank()) {
+                                                "选择来源文件夹"
+                                            } else {
+                                                "来源：$selectedSourceFolder · 更换"
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                         Icon(

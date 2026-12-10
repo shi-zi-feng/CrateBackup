@@ -22,6 +22,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -734,7 +735,8 @@ class BackupPipelineRepository(
                 statusMessage = "正在导出 ${type.label}..."
             )
 
-            val exportRes = service.backupSingle(type, stagingRoot.absolutePath)
+            val exportRes = service.backupSingle(type, stagingRoot.absolutePath) { cancelFlagFile.exists() }
+            if (cancelFlagFile.exists()) return@withContext SingleBackupOutcome(cancelled = true)
             if (!exportRes.success) {
                 return@withContext SingleBackupOutcome(error = exportRes.message)
             }
@@ -932,6 +934,8 @@ class BackupPipelineRepository(
                 record = record,
                 sourceBytesProcessed = lastTotalBytes
             )
+        } catch (cancelled: CancellationException) {
+            if (cancelFlagFile.exists()) SingleBackupOutcome(cancelled = true) else throw cancelled
         } catch (t: Throwable) {
             SingleBackupOutcome(error = t.message ?: "${type.label}打包失败")
         } finally {
@@ -1123,7 +1127,7 @@ class BackupPipelineRepository(
                         message = "扩展数据恢复服务未初始化"
                     )
                 onProgress(0.75f, "正在恢复 ${archive.extendedDataType.label}...")
-                val extRes = service.restoreSingle(archive.extendedDataType, restoreDir.absolutePath)
+                val extRes = service.restoreSingle(archive.extendedDataType, restoreDir.absolutePath) { cancelFlag.exists() }
                 onProgress(1f, extRes.message)
                 return@withContext RestoreOutcome(
                     success = extRes.success,

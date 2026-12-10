@@ -580,6 +580,9 @@ private fun RestoreArchiveRowCard(
                         ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
                         ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
                         ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
+                        ExtendedDataType.NOTES -> Icons.Rounded.EditNote
+                        ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+                        ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
                         null -> Icons.Rounded.FolderOpen
                     }
                     Box(

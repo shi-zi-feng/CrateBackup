@@ -149,7 +149,16 @@ enum class ExtendedDataType(
     /**
      * 系统桌面图标与布局配置（需 Root 备份默认启动器数据库与配置）。
      */
-    LAUNCHER_LAYOUT("桌面布局", true)
+    LAUNCHER_LAYOUT("桌面布局", true),
+
+    /** 用户选择文件夹中的笔记导出文件与附件。 */
+    NOTES("笔记", false),
+
+    /** 用户选择文件夹中的录音文件，兼容不同厂商的目录结构。 */
+    RECORDINGS("录音", false),
+
+    /** 系统媒体库中当前授权可读的照片与视频。 */
+    PHOTOS_VIDEOS("相册照片与视频", false)
 }
 
 /**
