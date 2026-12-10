@@ -159,7 +159,7 @@ fun VerifyProgressStageScreen(
                 }
                 Text(
                     text = when {
-                        !isEngineFinished -> "BLAKE3 X 光质检中"
+                        !isEngineFinished -> "正在校验"
                         verifyState.stage == VerifyStage.CANCELLED -> "完整性校验已取消"
                         verifyState.corruptedIds.isNotEmpty() -> "发现损坏归档"
                         else -> "完整性校验全部通过"

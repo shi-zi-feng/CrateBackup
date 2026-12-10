@@ -105,144 +105,46 @@ object CartoonCardboardBoxRenderer {
     private const val FLAP_LEN = 1.02f
 
     /**
-     * 绘制工坊底部的卡通传送带（含滚动斜纹、多个均匀分布的旋转金属滚轮、支撑架与粗墨线描边）。
+     * 在纸箱底部绘制柔和的工坊地面椭圆接触阴影（双层叠影，零额外分配）。
+     *
+     * 替代传统机械传送带，使舞台地面清爽开阔、绝不遮挡纸箱与亚克力立方体视野，
+     * 同时在浅色与深色四态主题下均保持自然的立体落位感。
      *
      * @param drawScope Canvas 绘制作用域。
-     * @param beltLeft 传送带左端 X。
-     * @param beltRight 传送带右端 X。
-     * @param beltCenterY 传送带中心 Y。
-     * @param beltHeight 传送带厚度（像素）。
-     * @param scrollOffsetPx 传送带滚动位移（像素）。
-     * @param rollerCount 传送带内置旋转滚轮数量（默认 `5` 个，小轨道可传 `2` 或 `3`）。
-     * @param stripeColor 滚动斜纹高亮色（默认琥珀色，质检模式可传青蓝色）。
+     * @param centerX 阴影中心 X 坐标。
+     * @param floorY 工坊地面接触线 Y 坐标。
+     * @param width 阴影椭圆外层宽度（像素）。
+     * @param height 阴影椭圆外层高度（像素）。
+     * @param shadowColor 阴影基础色（默认墨线暗影色）。
+     * @param alphaScale 整体透明度缩放系数（`0f..1f`）。
      */
-    fun drawConveyorBelt(
+    fun drawStageFloorShadow(
         drawScope: DrawScope,
-        beltLeft: Float,
-        beltRight: Float,
-        beltCenterY: Float,
-        beltHeight: Float,
-        scrollOffsetPx: Float,
-        rollerCount: Int = 5,
-        stripeColor: Color = CrateColors.TapeAmber
+        centerX: Float,
+        floorY: Float,
+        width: Float,
+        height: Float,
+        shadowColor: Color = CrateColors.InkOutline,
+        alphaScale: Float = 1f
     ) {
-        val width = (beltRight - beltLeft).coerceAtLeast(40f)
-        val top = beltCenterY - beltHeight * 0.5f
-        val radius = beltHeight * 0.5f
+        val safeW = width.coerceAtLeast(16f)
+        val safeH = height.coerceAtLeast(6f)
+        val safeAlpha = alphaScale.coerceIn(0f, 1f)
+        if (safeAlpha <= 0.01f) return
 
-        // 传送带下方工业支撑脚架（仅在较宽的主线传送带上绘制）。
-        if (width > 180f && rollerCount >= 4) {
-            val legTop = top + beltHeight - 2f
-            val legBottom = legTop + beltHeight * 0.62f
-            val legOffsets = 4
-            for (i in 0 until legOffsets) {
-                val lx = beltLeft + width * (0.14f + i * 0.24f)
-                drawScope.drawLine(
-                    color = CrateColors.ConveyorMetal,
-                    start = Offset(lx, legTop),
-                    end = Offset(lx, legBottom),
-                    strokeWidth = 6f,
-                    cap = StrokeCap.Round
-                )
-                drawScope.drawLine(
-                    color = CrateColors.InkOutline,
-                    start = Offset(lx - 6f, legBottom),
-                    end = Offset(lx + 6f, legBottom),
-                    strokeWidth = 3f,
-                    cap = StrokeCap.Round
-                )
-            }
-        }
-
-        // 传送带底部投射阴影。
-        drawScope.drawRoundRect(
-            color = CrateColors.InkOutline.copy(alpha = 0.16f),
-            topLeft = Offset(beltLeft + 4f, top + 6f),
-            size = Size(width, beltHeight),
-            cornerRadius = CornerRadius(radius, radius)
+        // 外层柔和环境扩散影。
+        drawScope.drawOval(
+            color = shadowColor.copy(alpha = 0.11f * safeAlpha),
+            topLeft = Offset(centerX - safeW * 0.5f, floorY - safeH * 0.5f),
+            size = Size(safeW, safeH)
         )
-
-        // 橡胶传送带主体。
-        drawScope.drawRoundRect(
-            color = CrateColors.ConveyorDark,
-            topLeft = Offset(beltLeft, top),
-            size = Size(width, beltHeight),
-            cornerRadius = CornerRadius(radius, radius)
-        )
-
-        // 上半部高光带。
-        drawScope.drawRoundRect(
-            color = CrateColors.ConveyorMetal.copy(alpha = 0.55f),
-            topLeft = Offset(beltLeft + radius * 0.4f, top + 3f),
-            size = Size((width - radius * 0.8f).coerceAtLeast(10f), beltHeight * 0.34f),
-            cornerRadius = CornerRadius(radius * 0.5f, radius * 0.5f)
-        )
-
-        // 滚动方向斜条纹。
-        val spacing = 22f
-        val phase = ((scrollOffsetPx % spacing) + spacing) % spacing
-        var x = beltLeft + radius + phase
-        while (x < beltRight - radius) {
-            drawScope.drawLine(
-                color = stripeColor.copy(alpha = 0.58f),
-                start = Offset(x - 4f, top + 4f),
-                end = Offset(x + 4f, top + beltHeight - 4f),
-                strokeWidth = 3f,
-                cap = StrokeCap.Round
-            )
-            x += spacing
-        }
-
-        // 均匀分布的多个旋转金属滚轮。
-        val safeRollers = rollerCount.coerceIn(2, 7)
-        val rollerRadius = beltHeight * 0.34f
-        val startX = beltLeft + radius
-        val endX = beltRight - radius
-        val span = (endX - startX).coerceAtLeast(1f)
-        for (i in 0 until safeRollers) {
-            val rx = startX + span * (i.toFloat() / (safeRollers - 1).toFloat())
-            drawRollerWheel(drawScope, Offset(rx, beltCenterY), rollerRadius, scrollOffsetPx)
-        }
-
-        // 粗墨线描边。
-        drawScope.drawRoundRect(
-            color = CrateColors.InkOutline,
-            topLeft = Offset(beltLeft, top),
-            size = Size(width, beltHeight),
-            cornerRadius = CornerRadius(radius, radius),
-            style = Stroke(width = if (rollerCount >= 4) 3.0f else 2.2f)
-        )
-    }
-
-    /**
-     * 绘制传送带两端的旋转金属滚筒。
-     */
-    private fun drawRollerWheel(
-        drawScope: DrawScope,
-        center: Offset,
-        radius: Float,
-        scrollOffsetPx: Float
-    ) {
-        drawScope.drawCircle(
-            color = CrateColors.KraftPaperDeep,
-            radius = radius,
-            center = center
-        )
-        drawScope.drawCircle(
-            color = CrateColors.InkOutline,
-            radius = radius,
-            center = center,
-            style = Stroke(width = 2.4f)
-        )
-        val angle = scrollOffsetPx * 0.08f
-        val dx = cos(angle) * radius * 0.65f
-        val dy = sin(angle) * radius * 0.65f
-        drawScope.drawLine(
-            color = CrateColors.InkOutline,
-            start = Offset(center.x - dx, center.y - dy),
-            end = Offset(center.x + dx, center.y + dy),
-            strokeWidth = 2f,
-            cap = StrokeCap.Round
+        // 内层紧贴箱底的实心接触影。
+        val innerW = safeW * 0.66f
+        val innerH = safeH * 0.56f
+        drawScope.drawOval(
+            color = shadowColor.copy(alpha = 0.18f * safeAlpha),
+            topLeft = Offset(centerX - innerW * 0.5f, floorY - innerH * 0.5f),
+            size = Size(innerW, innerH)
         )
     }
 
@@ -1054,13 +956,13 @@ fun CartoonBoxMascot(modifier: Modifier = Modifier) {
             blinkAmount = blink
         )
 
-        CartoonCardboardBoxRenderer.drawConveyorBelt(
+        // 吉祥物下方干净的工坊地面柔和投影（无传送带遮挡）。
+        CartoonCardboardBoxRenderer.drawStageFloorShadow(
             drawScope = this,
-            beltLeft = size.width * 0.12f,
-            beltRight = size.width * 0.88f,
-            beltCenterY = size.height * 0.85f,
-            beltHeight = unit * 0.52f,
-            scrollOffsetPx = elapsedSec * 26f
+            centerX = pose.originX,
+            floorY = size.height * 0.84f,
+            width = unit * 3.8f,
+            height = unit * 0.72f
         )
         CartoonCardboardBoxRenderer.drawBoxBackLayer(this, pose, scratch)
 
