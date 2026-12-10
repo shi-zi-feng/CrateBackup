@@ -156,6 +156,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var benchmarkJob: Job? = null
     private var verificationJob: Job? = null
     private var lastIncludeSystemApps: Boolean? = null
+    /** 记录最近处理的备份目录；目录切换时触发目录扫描与恢复列表刷新。 */
+    private var lastBackupDirPath: String? = null
 
     init {
         observeSettings()
@@ -174,13 +176,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 .collect { settings ->
                     val shouldRefreshApps = lastIncludeSystemApps == null ||
                         lastIncludeSystemApps != settings.includeSystemApps
+                    val shouldRefreshArchives = lastBackupDirPath == null ||
+                        lastBackupDirPath != settings.backupDirPath
                     lastIncludeSystemApps = settings.includeSystemApps
+                    lastBackupDirPath = settings.backupDirPath
 
                     _uiState.update { state ->
                         state.copy(settings = settings)
                     }
                     if (shouldRefreshApps) {
                         refreshApps()
+                    }
+                    if (shouldRefreshArchives) {
+                        refreshArchives()
                     }
                 }
         }
@@ -361,13 +369,42 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 重新从本地索引加载纸箱仓库中的全部历史归档记录并重新聚合备份批次列表。
+     * 在 IO 协程中刷新历史归档和备份批次；无传输任务时也扫描备份目录，将遗漏的 `.cbak` 纳入恢复仓库。
+     * 接收或传输仍在进行时只读现有索引，避免登记尚未写完的文件；索引及目录访问失败由底层存储逻辑降级处理。
      */
     fun refreshArchives() {
-        viewModelScope.launch {
-            val records = catalogStore.loadRecords(pruneMissing = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            val settings = _uiState.value.settings
+            val transferInProgress = _uiState.value.lanState.isReceiving ||
+                _uiState.value.cloudState.isTransferring ||
+                _uiState.value.ftpState.isTransferring
+            val records = if (transferInProgress) {
+                catalogStore.loadRecords(pruneMissing = true)
+            } else {
+                pipelineRepository.importUnindexedArchives(
+                    directory = File(settings.backupDirPath),
+                    passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+                )
+            }
             updateArchivesState(records, failureStore.loadRecords())
         }
+    }
+
+    /**
+     * 验证收到的归档并登记到目录索引，再刷新恢复列表状态。
+     * 文件校验、索引读写由仓库在 IO 调度器串行执行；无效或尚未就绪的文件返回 `null`，不会加入列表。
+     *
+     * @param file 已接收或下载到本机的文件。
+     * @return 成功登记的归档记录；非归档文件或验证失败时返回 `null`。
+     */
+    private suspend fun importReceivedArchive(file: File): ArchiveRecord? {
+        val settings = _uiState.value.settings
+        val record = pipelineRepository.importArchiveFile(
+            file = file,
+            passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+        ) ?: return null
+        updateArchivesState(catalogStore.loadRecords(pruneMissing = true))
+        return record
     }
 
     /**
@@ -2516,8 +2553,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 )
                 if (result.ok) resumeFile.delete()
+                val importedArchive = if (result.ok) importReceivedArchive(localOut) else null
+                val importedSuffix = when {
+                    importedArchive != null -> "，已加入恢复仓库"
+                    result.ok && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
+                    result.ok -> "（文件已下载，但尚未登记到恢复仓库）"
+                    else -> ""
+                }
                 val msg = if (result.ok) {
-                    "${cfg.protocol.label} 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）"
+                    "${cfg.protocol.label} 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
                 } else {
                     result.error ?: "远程下载失败（已保留断点）"
                 }
@@ -2922,8 +2966,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }
                 )
+                val importedArchive = if (result.ok) importReceivedArchive(localOut) else null
+                val importedSuffix = when {
+                    importedArchive != null -> "，已加入恢复仓库"
+                    result.ok && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
+                    result.ok -> "（文件已下载，但尚未登记到恢复仓库）"
+                    else -> ""
+                }
                 val msg = if (result.ok) {
-                    "FTP 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）"
+                    "FTP 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
                 } else {
                     result.error ?: "FTP 下载失败"
                 }
@@ -3080,8 +3131,22 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }
                 )
+                val receivedFile = result.savedFilePath.takeIf { it.isNotBlank() }
+                    ?.let(::File)
+                    ?: result.fileName.takeIf { it.isNotBlank() }?.let { File(saveDir, it) }
+                val importedArchive = if (result.ok && receivedFile != null) {
+                    importReceivedArchive(receivedFile)
+                } else {
+                    null
+                }
+                val importedSuffix = when {
+                    importedArchive != null -> "，已加入恢复仓库"
+                    result.ok && receivedFile?.extension?.equals("cbak", ignoreCase = true) == false -> "（文件不是 .cbak 归档，未加入恢复仓库）"
+                    result.ok -> "（文件已接收，但尚未登记到恢复仓库）"
+                    else -> ""
+                }
                 val msg = if (result.ok) {
-                    "局域网接收完成：${result.fileName}（${formatByteSize(result.bytesTransferred)} · ${formatByteSize(result.avgSpeedBytesPerSec)}/s）"
+                    "局域网接收完成：${result.fileName}（${formatByteSize(result.bytesTransferred)} · ${formatByteSize(result.avgSpeedBytesPerSec)}/s）$importedSuffix"
                 } else if (result.cancelled) {
                     "已关闭本机接收端"
                 } else {
@@ -3095,7 +3160,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             bytesTransferred = result.bytesTransferred,
                             speedBytesPerSec = result.avgSpeedBytesPerSec,
                             statusMessage = msg,
-                            lastReceivedPath = result.savedFilePath.takeIf { it.isNotBlank() }
+                            lastReceivedPath = receivedFile?.absolutePath
                         ),
                         toastMessage = msg
                     )
