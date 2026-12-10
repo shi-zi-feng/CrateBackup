@@ -40,7 +40,13 @@ enum class BoxMood {
     SEALED_WINK,
 
     /** 传送带发运冲刺：元气满满向前加速。 */
-    DISPATCH_ZOOM
+    DISPATCH_ZOOM,
+
+    /** 质检 X 光扫描中：专注好奇的检测眼神。 */
+    XRAY_INSPECT,
+
+    /** 质检发现损坏：警示 `×_×` 表情并触发红章分流。 */
+    CORRUPTED_ALERT
 }
 
 /**
@@ -48,17 +54,20 @@ enum class BoxMood {
  *
  * @property originX 纸箱底面后角投影基准 X。
  * @property originY 纸箱底面后角投影基准 Y。
- * @property boxUnit 纸箱 1 单位像素尺寸（纸箱逻辑尺寸为 2.0×2.0×1.65）。
+ * @property boxUnit 纸箱 1 单位像素尺寸（纸箱逻辑尺寸为 2.0×2.0×1.62）。
  * @property scaleX 挤压/拉伸水平缩放系数（冲击时变宽 >1.0）。
  * @property scaleY 挤压/拉伸垂直缩放系数（冲击时压扁 <1.0）。
  * @property backFlapsClose 后两片折耳闭合进度（`0f` 敞开，`1f` 完全合拢）。
  * @property frontFlapsClose 前两片折耳闭合进度（`0f` 敞开，`1f` 完全合拢）。
  * @property tapeProgress 琥珀色封箱胶带拉合进度（`0f..1f`）。
  * @property tapeSparkle 封箱瞬间星光爆发强度（`0f..1f`）。
- * @property stampProgress BLAKE3 验签印章盖下进度（`0f..1f`）。
+ * @property stampProgress BLAKE3 验签印章或损坏警示章盖下进度（`0f..1f`）。
  * @property mood 当前纸箱拟人化表情。
  * @property blinkAmount 眨眼闭合比例（`0f` 睁眼，`1f` 闭眼）。
  * @property dispatchSpeedFactor 发运速度线与尘烟强度（`0f..1f`）。
+ * @property stampIsCorrupted 是否绘制红色「CORRUPTED」警示章（`false` 为绿色「VERIFIED」章）。
+ * @property xrayAlpha X 光透视半透明强度（`0f` 为实体瓦楞纸箱，`1f` 为蓝青色半透明透视壳体）。
+ * @property isMiniFastLane 是否为 `<100MB` 快车道轻量迷你纸箱（省略细节面单与表情，保持清晰锐利）。
  */
 data class CardboardBoxPose(
     val originX: Float,
@@ -73,7 +82,10 @@ data class CardboardBoxPose(
     val stampProgress: Float = 0f,
     val mood: BoxMood = BoxMood.IDLE,
     val blinkAmount: Float = 0f,
-    val dispatchSpeedFactor: Float = 0f
+    val dispatchSpeedFactor: Float = 0f,
+    val stampIsCorrupted: Boolean = false,
+    val xrayAlpha: Float = 0f,
+    val isMiniFastLane: Boolean = false
 )
 
 /**
@@ -93,7 +105,7 @@ object CartoonCardboardBoxRenderer {
     private const val FLAP_LEN = 1.02f
 
     /**
-     * 绘制工坊底部的卡通传送带（含滚动斜纹、金属端盖与铆钉）。
+     * 绘制工坊底部的卡通传送带（含滚动斜纹、多个均匀分布的旋转金属滚轮、支撑架与粗墨线描边）。
      *
      * @param drawScope Canvas 绘制作用域。
      * @param beltLeft 传送带左端 X。
@@ -101,6 +113,8 @@ object CartoonCardboardBoxRenderer {
      * @param beltCenterY 传送带中心 Y。
      * @param beltHeight 传送带厚度（像素）。
      * @param scrollOffsetPx 传送带滚动位移（像素）。
+     * @param rollerCount 传送带内置旋转滚轮数量（默认 `5` 个，小轨道可传 `2` 或 `3`）。
+     * @param stripeColor 滚动斜纹高亮色（默认琥珀色，质检模式可传青蓝色）。
      */
     fun drawConveyorBelt(
         drawScope: DrawScope,
@@ -108,15 +122,41 @@ object CartoonCardboardBoxRenderer {
         beltRight: Float,
         beltCenterY: Float,
         beltHeight: Float,
-        scrollOffsetPx: Float
+        scrollOffsetPx: Float,
+        rollerCount: Int = 5,
+        stripeColor: Color = CrateColors.TapeAmber
     ) {
         val width = (beltRight - beltLeft).coerceAtLeast(40f)
         val top = beltCenterY - beltHeight * 0.5f
         val radius = beltHeight * 0.5f
 
+        // 传送带下方工业支撑脚架（仅在较宽的主线传送带上绘制）。
+        if (width > 180f && rollerCount >= 4) {
+            val legTop = top + beltHeight - 2f
+            val legBottom = legTop + beltHeight * 0.62f
+            val legOffsets = 4
+            for (i in 0 until legOffsets) {
+                val lx = beltLeft + width * (0.14f + i * 0.24f)
+                drawScope.drawLine(
+                    color = CrateColors.ConveyorMetal,
+                    start = Offset(lx, legTop),
+                    end = Offset(lx, legBottom),
+                    strokeWidth = 6f,
+                    cap = StrokeCap.Round
+                )
+                drawScope.drawLine(
+                    color = CrateColors.InkOutline,
+                    start = Offset(lx - 6f, legBottom),
+                    end = Offset(lx + 6f, legBottom),
+                    strokeWidth = 3f,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+
         // 传送带底部投射阴影。
         drawScope.drawRoundRect(
-            color = CrateColors.InkOutline.copy(alpha = 0.14f),
+            color = CrateColors.InkOutline.copy(alpha = 0.16f),
             topLeft = Offset(beltLeft + 4f, top + 6f),
             size = Size(width, beltHeight),
             cornerRadius = CornerRadius(radius, radius)
@@ -144,7 +184,7 @@ object CartoonCardboardBoxRenderer {
         var x = beltLeft + radius + phase
         while (x < beltRight - radius) {
             drawScope.drawLine(
-                color = CrateColors.TapeAmber.copy(alpha = 0.55f),
+                color = stripeColor.copy(alpha = 0.58f),
                 start = Offset(x - 4f, top + 4f),
                 end = Offset(x + 4f, top + beltHeight - 4f),
                 strokeWidth = 3f,
@@ -153,10 +193,16 @@ object CartoonCardboardBoxRenderer {
             x += spacing
         }
 
-        // 左右两侧滚筒圆环。
+        // 均匀分布的多个旋转金属滚轮。
+        val safeRollers = rollerCount.coerceIn(2, 7)
         val rollerRadius = beltHeight * 0.34f
-        drawRollerWheel(drawScope, Offset(beltLeft + radius, beltCenterY), rollerRadius, scrollOffsetPx)
-        drawRollerWheel(drawScope, Offset(beltRight - radius, beltCenterY), rollerRadius, scrollOffsetPx)
+        val startX = beltLeft + radius
+        val endX = beltRight - radius
+        val span = (endX - startX).coerceAtLeast(1f)
+        for (i in 0 until safeRollers) {
+            val rx = startX + span * (i.toFloat() / (safeRollers - 1).toFloat())
+            drawRollerWheel(drawScope, Offset(rx, beltCenterY), rollerRadius, scrollOffsetPx)
+        }
 
         // 粗墨线描边。
         drawScope.drawRoundRect(
@@ -164,7 +210,7 @@ object CartoonCardboardBoxRenderer {
             topLeft = Offset(beltLeft, top),
             size = Size(width, beltHeight),
             cornerRadius = CornerRadius(radius, radius),
-            style = Stroke(width = 3.2f)
+            style = Stroke(width = if (rollerCount >= 4) 3.0f else 2.2f)
         )
     }
 
@@ -315,8 +361,16 @@ object CartoonCardboardBoxRenderer {
             val u = pose.boxUnit
             val ox = pose.originX
             val oy = pose.originY
+            val xray = pose.xrayAlpha.coerceIn(0f, 1f)
+            val wallAlpha = 1f - 0.68f * xray
+            val outlineColor = if (xray > 0.25f) {
+                CrateColors.LaserCyan.copy(alpha = 0.88f)
+            } else {
+                CrateColors.InkOutline
+            }
+            val wallStroke = if (pose.isMiniFastLane) 2.0f else 3.2f
 
-            // 前左外壁 (x=W, y: 0..W, z: 0..H) —— 明亮牛皮纸正面（承载拟人化表情）。
+            // 前左外壁 (x=W, y: 0..W, z: 0..H) —— 明亮牛皮纸正面（X 光透视时半透明呈现内部体素）。
             drawIsoQuad(
                 drawScope = this,
                 ox = ox, oy = oy, u = u,
@@ -324,9 +378,13 @@ object CartoonCardboardBoxRenderer {
                 x1 = W, y1 = W, z1 = 0f,
                 x2 = W, y2 = W, z2 = H,
                 x3 = W, y3 = 0f, z3 = H,
-                fill = CrateColors.CardboardLight,
-                stroke = CrateColors.InkOutline,
-                strokeWidth = 3.2f,
+                fill = if (xray > 0.1f) {
+                    CrateColors.AcrylicCyan.copy(alpha = 0.22f * xray + 0.18f * wallAlpha)
+                } else {
+                    CrateColors.CardboardLight.copy(alpha = wallAlpha)
+                },
+                stroke = outlineColor,
+                strokeWidth = wallStroke,
                 scratch = scratch
             )
 
@@ -338,35 +396,42 @@ object CartoonCardboardBoxRenderer {
                 x1 = 0f, y1 = W, z1 = 0f,
                 x2 = 0f, y2 = W, z2 = H,
                 x3 = W, y3 = W, z3 = H,
-                fill = CrateColors.CardboardMid,
-                stroke = CrateColors.InkOutline,
-                strokeWidth = 3.2f,
+                fill = if (xray > 0.1f) {
+                    CrateColors.LaserCyan.copy(alpha = 0.16f * xray + 0.14f * wallAlpha)
+                } else {
+                    CrateColors.CardboardMid.copy(alpha = wallAlpha)
+                },
+                stroke = outlineColor,
+                strokeWidth = wallStroke,
                 scratch = scratch
             )
 
-            // 纸箱底部柔和瓦楞装饰纹理线条。
-            IsometricMath.project(W, 0.15f, 0.22f, ox, oy, u, u, scratch.pt)
-            val l0 = Offset(scratch.pt[0], scratch.pt[1])
-            IsometricMath.project(W, W - 0.15f, 0.22f, ox, oy, u, u, scratch.pt)
-            val l1 = Offset(scratch.pt[0], scratch.pt[1])
-            drawLine(
-                color = CrateColors.CardboardDark.copy(alpha = 0.45f),
-                start = l0,
-                end = l1,
-                strokeWidth = 2.0f,
-                cap = StrokeCap.Round
-            )
+            if (!pose.isMiniFastLane && xray < 0.6f) {
+                // 纸箱底部柔和瓦楞装饰纹理线条。
+                IsometricMath.project(W, 0.15f, 0.22f, ox, oy, u, u, scratch.pt)
+                val l0 = Offset(scratch.pt[0], scratch.pt[1])
+                IsometricMath.project(W, W - 0.15f, 0.22f, ox, oy, u, u, scratch.pt)
+                val l1 = Offset(scratch.pt[0], scratch.pt[1])
+                drawLine(
+                    color = CrateColors.CardboardDark.copy(alpha = 0.45f * wallAlpha),
+                    start = l0,
+                    end = l1,
+                    strokeWidth = 2.0f,
+                    cap = StrokeCap.Round
+                )
 
-            // 绘制前左壁的萌系纸箱表情。
-            drawKawaiiFace(this, pose, scratch)
+                // 绘制前左壁的萌系纸箱表情。
+                drawKawaiiFace(this, pose, scratch)
 
-            // 绘制前右壁的快递单贴纸与条形码。
-            drawShippingLabel(this, ox, oy, u, scratch)
+                // 绘制前右壁的快递单贴纸与条形码。
+                drawShippingLabel(this, ox, oy, u, scratch)
+            }
 
             // 前左折耳（沿边 y=W, z=H 铰接，从外翻敞开过渡到向内盖平）。
             val frontAngle = (-0.68f + 0.68f * pose.frontFlapsClose) * PI.toFloat()
             val dyFront = W - cos(frontAngle) * FLAP_LEN
             val dzFront = sin(frontAngle) * FLAP_LEN
+            val flapStroke = if (pose.isMiniFastLane) 1.8f else 2.8f
             drawIsoQuad(
                 drawScope = this,
                 ox = ox, oy = oy, u = u,
@@ -374,9 +439,9 @@ object CartoonCardboardBoxRenderer {
                 x1 = W, y1 = W, z1 = H,
                 x2 = W, y2 = dyFront, z2 = H - dzFront,
                 x3 = 0f, y3 = dyFront, z3 = H - dzFront,
-                fill = CrateColors.CardboardLight,
-                stroke = CrateColors.InkOutline,
-                strokeWidth = 2.8f,
+                fill = CrateColors.CardboardLight.copy(alpha = wallAlpha),
+                stroke = outlineColor,
+                strokeWidth = flapStroke,
                 scratch = scratch
             )
 
@@ -389,9 +454,9 @@ object CartoonCardboardBoxRenderer {
                 x1 = W, y1 = W, z1 = H,
                 x2 = dxFront, y2 = W, z2 = H - dzFront,
                 x3 = dxFront, y3 = 0f, z3 = H - dzFront,
-                fill = IsometricMath.lighten(CrateColors.CardboardMid, 0.08f),
-                stroke = CrateColors.InkOutline,
-                strokeWidth = 2.8f,
+                fill = IsometricMath.lighten(CrateColors.CardboardMid, 0.08f, alpha = wallAlpha),
+                stroke = outlineColor,
+                strokeWidth = flapStroke,
                 scratch = scratch
             )
 
@@ -400,9 +465,13 @@ object CartoonCardboardBoxRenderer {
                 drawPackingTape(this, ox, oy, u, pose.tapeProgress, pose.tapeSparkle, scratch)
             }
 
-            // BLAKE3 验签绿色印章盖章动效。
+            // BLAKE3 验签绿色印章或损坏红色警示章盖章动效。
             if (pose.stampProgress > 0.01f) {
-                drawVerifiedStamp(this, ox, oy, u, pose.stampProgress, scratch)
+                if (pose.stampIsCorrupted) {
+                    drawCorruptedStamp(this, ox, oy, u, pose.stampProgress, scratch)
+                } else {
+                    drawVerifiedStamp(this, ox, oy, u, pose.stampProgress, scratch)
+                }
             }
         }
     }
@@ -487,6 +556,31 @@ object CartoonCardboardBoxRenderer {
                 drawSmileArc(drawScope, mouth, u * 0.22f)
             }
 
+            BoxMood.XRAY_INSPECT -> {
+                // 专注扫描眼神 + 冷静小直线嘴。
+                drawSparkleEye(drawScope, leftEye, eyeRadius * 1.05f, lookOffset = Offset(0f, -eyeRadius * 0.18f))
+                drawSparkleEye(drawScope, rightEye, eyeRadius * 1.05f, lookOffset = Offset(0f, -eyeRadius * 0.18f))
+                drawScope.drawLine(
+                    color = CrateColors.InkOutline,
+                    start = Offset(mouth.x - u * 0.12f, mouth.y),
+                    end = Offset(mouth.x + u * 0.12f, mouth.y),
+                    strokeWidth = 2.6f,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            BoxMood.CORRUPTED_ALERT -> {
+                // 损坏警示 `×` `×` 眼与波浪紧张嘴。
+                drawCrossEye(drawScope, leftEye, eyeRadius * 0.9f)
+                drawCrossEye(drawScope, rightEye, eyeRadius * 0.9f)
+                drawScope.drawCircle(
+                    color = CrateColors.DangerRed,
+                    radius = u * 0.11f,
+                    center = mouth,
+                    style = Stroke(width = 2.8f)
+                )
+            }
+
             BoxMood.IDLE -> {
                 if (pose.blinkAmount > 0.5f) {
                     drawScope.drawLine(
@@ -557,6 +651,34 @@ object CartoonCardboardBoxRenderer {
             color = CrateColors.InkOutline,
             start = Offset(center.x + dir * radius * 0.8f, center.y),
             end = Offset(center.x - dir * radius, center.y + radius * 0.6f),
+            strokeWidth = 3.0f,
+            cap = StrokeCap.Round
+        )
+    }
+
+    /**
+     * 绘制损坏警示态的 `×` 眼睛。
+     *
+     * @param drawScope Canvas 绘制作用域。
+     * @param center 眼睛中心屏幕坐标。
+     * @param radius 叉号半宽半径。
+     */
+    private fun drawCrossEye(
+        drawScope: DrawScope,
+        center: Offset,
+        radius: Float
+    ) {
+        drawScope.drawLine(
+            color = CrateColors.DangerRed,
+            start = Offset(center.x - radius, center.y - radius),
+            end = Offset(center.x + radius, center.y + radius),
+            strokeWidth = 3.0f,
+            cap = StrokeCap.Round
+        )
+        drawScope.drawLine(
+            color = CrateColors.DangerRed,
+            start = Offset(center.x + radius, center.y - radius),
+            end = Offset(center.x - radius, center.y + radius),
             strokeWidth = 3.0f,
             cap = StrokeCap.Round
         )
@@ -726,6 +848,68 @@ object CartoonCardboardBoxRenderer {
     }
 
     /**
+     * 绘制盖在纸箱右侧壁上的红色「CORRUPTED」损坏警示印章（带冲击缩放、扩散红环与 `✕` 标记）。
+     *
+     * @param drawScope Canvas 绘制作用域。
+     * @param ox 纸箱投影基准 X。
+     * @param oy 纸箱投影基准 Y。
+     * @param u 纸箱单位尺寸。
+     * @param stampProgress 印章盖下归一化进度（`0f..1f`）。
+     * @param scratch 零分配绘制缓冲区。
+     */
+    private fun drawCorruptedStamp(
+        drawScope: DrawScope,
+        ox: Float,
+        oy: Float,
+        u: Float,
+        stampProgress: Float,
+        scratch: IsoDrawScratch
+    ) {
+        IsometricMath.project(0.95f, W, 0.36f, ox, oy, u, u, scratch.pt)
+        val center = Offset(scratch.pt[0], scratch.pt[1])
+        val pop = IsometricMath.easeOutBack(stampProgress, overshoot = 2.4f)
+        val radius = u * 0.36f * pop.coerceAtLeast(0.2f)
+
+        // 红色冲击扩散波纹圆环。
+        if (stampProgress < 0.85f) {
+            val ringAlpha = (1f - stampProgress / 0.85f) * 0.65f
+            drawScope.drawCircle(
+                color = CrateColors.DangerRed.copy(alpha = ringAlpha),
+                radius = u * (0.40f + stampProgress * 0.58f),
+                center = center,
+                style = Stroke(width = 2.4f)
+            )
+        }
+
+        // 红色警示章底圆与双描边。
+        drawScope.drawCircle(
+            color = CrateColors.DangerRedLight,
+            radius = radius,
+            center = center
+        )
+        drawScope.drawCircle(
+            color = CrateColors.DangerRed,
+            radius = radius,
+            center = center,
+            style = Stroke(width = 3.2f)
+        )
+
+        // 印章内部交叉警示符号 `✕`（零分配复用 scratch.pathB）。
+        val path = scratch.pathB
+        path.reset()
+        val arm = radius * 0.42f
+        path.moveTo(center.x - arm, center.y - arm)
+        path.lineTo(center.x + arm, center.y + arm)
+        path.moveTo(center.x + arm, center.y - arm)
+        path.lineTo(center.x - arm, center.y + arm)
+        drawScope.drawPath(
+            path = path,
+            color = CrateColors.DangerRed,
+            style = Stroke(width = 3.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+
+    /**
      * 绘制纸箱沿传送带高速发运时的漫画速度线与白色小尘烟。
      */
     private fun drawDispatchEffects(
@@ -828,6 +1012,14 @@ object CartoonCardboardBoxRenderer {
 @Composable
 fun CartoonBoxMascot(modifier: Modifier = Modifier) {
     val scratch = remember { IsoDrawScratch() }
+    val previewCube = remember {
+        AcrylicVoxelCubeState().apply {
+            landVoxel(21, CrateColors.AcrylicCyan)
+            landVoxel(22, CrateColors.AcrylicCoral)
+            landVoxel(25, CrateColors.AcrylicMint)
+            landVoxel(26, CrateColors.TapeAmber)
+        }
+    }
     var elapsedSec by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(Unit) {
@@ -872,13 +1064,7 @@ fun CartoonBoxMascot(modifier: Modifier = Modifier) {
         )
         CartoonCardboardBoxRenderer.drawBoxBackLayer(this, pose, scratch)
 
-        // 箱口漂浮一颗可爱的迷你发光亚克力方块。
-        val previewCube = AcrylicVoxelCubeState().apply {
-            landVoxel(21, CrateColors.AcrylicCyan)
-            landVoxel(22, CrateColors.AcrylicCoral)
-            landVoxel(25, CrateColors.AcrylicMint)
-            landVoxel(26, CrateColors.TapeAmber)
-        }
+        // 箱口漂浮一颗可爱的迷你发光亚克力方块（复用预分配状态避免逐帧堆分配）。
         AcrylicVoxelCubeRenderer.drawCube(
             drawScope = this,
             state = previewCube,

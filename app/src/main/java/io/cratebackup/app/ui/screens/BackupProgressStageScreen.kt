@@ -59,6 +59,7 @@ import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.ui.animation.BackupStageCanvas
 import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
+import io.cratebackup.app.ui.animation.FAST_LANE_SIZE_THRESHOLD_BYTES
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -66,6 +67,7 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.components.formatSpeed
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
@@ -104,7 +106,8 @@ fun BackupProgressStageScreen(
                 key = app.appKey,
                 label = app.appName,
                 iconPixelGrid = app.iconPixelGrid,
-                accentColors = app.accentColors
+                accentColors = app.accentColors,
+                isFastLane = app.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
             )
         }
     }
@@ -287,13 +290,14 @@ fun BackupProgressStageScreen(
                 }
 
                 if (active.statusMessage.isNotBlank()) {
+                    val semantics = LocalCrateSemanticColors.current
                     Text(
                         text = active.statusMessage,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             color = if (active.stage == BackupStage.COMPLETED) {
-                                CrateColors.StampGreen
+                                semantics.onSuccessContainer
                             } else {
-                                CrateColors.InkSecondary
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             fontWeight = if (active.stage == BackupStage.COMPLETED) {
                                 FontWeight.Bold
@@ -358,19 +362,26 @@ private fun StageQueueAppCard(
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
-    val scanTransition = rememberInfiniteTransition(label = "stageLaserScan")
-    val laserProgress by scanTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "stageLaserBeamY"
-    )
+    // 仅在当前扫描高亮卡片上运行激光扫频动画，避免队列中其余静止卡片空耗帧调度。
+    val laserProgress = if (isLaserScanning) {
+        val scanTransition = rememberInfiniteTransition(label = "stageLaserScan")
+        val value by scanTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "stageLaserBeamY"
+        )
+        value
+    } else {
+        0f
+    }
 
+    val semantics = LocalCrateSemanticColors.current
     val bg = when {
-        isCurrent -> CrateColors.AcrylicCyan.copy(alpha = 0.25f)
+        isCurrent -> semantics.cyanContainer
         isFailed -> CrateColors.DangerRedLight
         isCompleted -> CrateColors.StampGreenLight
         else -> CrateColors.CreamCard
@@ -384,7 +395,7 @@ private fun StageQueueAppCard(
             .width(96.dp)
             .height(100.dp),
         containerColor = bg,
-        borderColor = if (isLaserScanning) CrateColors.LaserCyan else CrateColors.InkOutline,
+        borderColor = if (isLaserScanning) CrateColors.LaserCyan else semantics.borderColor,
         cornerRadius = 15.dp,
         shadowOffset = 2.dp,
         contentPadding = PaddingValues(6.dp)
@@ -431,7 +442,7 @@ private fun StageQueueAppCard(
                 Text(
                     text = app.appName,
                     style = MaterialTheme.typography.labelMedium.copy(
-                        color = CrateColors.InkOutline,
+                        color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.ExtraBold
                     ),
                     maxLines = 1,
@@ -439,7 +450,9 @@ private fun StageQueueAppCard(
                 )
                 Text(
                     text = if (app.isClonedApp) app.userLabel else formatBytes(app.estimatedSizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -452,7 +465,7 @@ private fun StageQueueAppCard(
                         .size(18.dp)
                         .clip(CircleShape)
                         .background(CrateColors.StampGreen)
-                        .border(1.5.dp, CrateColors.InkOutline, CircleShape),
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

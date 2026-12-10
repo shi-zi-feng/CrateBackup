@@ -65,6 +65,7 @@ import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
@@ -208,6 +209,7 @@ fun RestoreProgressStageScreen(
                 direction = ChoreographyDirection.RESTORE,
                 items = choreographyItems,
                 completedKeys = restore.completedIds,
+                failedKeys = restore.failedIds.keys,
                 liveChunkIndex = (restore.progressFraction * 64f).toInt().coerceIn(0, 64),
                 liveActiveKey = restore.currentArchive?.id,
                 isEngineFinished = isEngineFinished,
@@ -272,15 +274,16 @@ fun RestoreProgressStageScreen(
                 }
 
                 if (restore.message.isNotBlank()) {
+                    val semantics = LocalCrateSemanticColors.current
                     Text(
                         text = restore.message,
                         style = MaterialTheme.typography.bodyMedium.copy(
                             color = if (restore.stage == RestoreStage.SUCCESS) {
-                                CrateColors.StampGreen
+                                semantics.onSuccessContainer
                             } else if (restore.stage == RestoreStage.FAILED) {
-                                CrateColors.DangerRed
+                                MaterialTheme.colorScheme.error
                             } else {
-                                CrateColors.InkSecondary
+                                MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
                         ),
@@ -334,21 +337,28 @@ private fun RestoreQueueCard(
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
-    val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
-    val beamProgress by scanTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "restoreBeamY"
-    )
+    // 仅在当前拆箱高亮卡片上运行重建扫频动画，避免队列中其余静止卡片空耗帧调度。
+    val beamProgress = if (isCurrent) {
+        val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
+        val value by scanTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "restoreBeamY"
+        )
+        value
+    } else {
+        0f
+    }
 
+    val semantics = LocalCrateSemanticColors.current
     val bg = when {
         isCurrent -> CrateColors.StampGreenLight
         isFailed -> CrateColors.DangerRedLight
-        isCompleted -> CrateColors.StampGreenLight.copy(alpha = 0.7f)
+        isCompleted -> CrateColors.StampGreenLight
         else -> CrateColors.CreamCard
     }
 
@@ -357,7 +367,7 @@ private fun RestoreQueueCard(
             .width(96.dp)
             .height(100.dp),
         containerColor = bg,
-        borderColor = if (isCurrent) CrateColors.StampGreen else CrateColors.InkOutline,
+        borderColor = if (isCurrent) CrateColors.StampGreen else semantics.borderColor,
         cornerRadius = 15.dp,
         shadowOffset = 2.dp,
         contentPadding = PaddingValues(6.dp)
@@ -402,15 +412,21 @@ private fun RestoreQueueCard(
                 Text(
                     text = archive.appName,
                     style = MaterialTheme.typography.labelMedium.copy(
-                        color = CrateColors.InkOutline,
+                        color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.ExtraBold
                     ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (archive.userId != 0) archive.userLabel else formatBytes(archive.archiveSizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
+                    text = when {
+                        archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"
+                        archive.userId != 0 -> archive.userLabel
+                        else -> formatBytes(archive.archiveSizeBytes)
+                    },
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -423,7 +439,7 @@ private fun RestoreQueueCard(
                         .size(18.dp)
                         .clip(CircleShape)
                         .background(CrateColors.StampGreen)
-                        .border(1.5.dp, CrateColors.InkOutline, CircleShape),
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
