@@ -9,6 +9,7 @@ use jni::objects::{JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 
+use crate::app_stats::{aggregate_app_data_stats, AppStatsAggregateResult};
 use crate::archive::{
     create_backup, restore_backup, verify_archive, verify_archive_with_progress, CreateBackupResult,
     RestoreBackupResult, VerifyArchiveResult,
@@ -91,6 +92,57 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
     _class: JClass<'local>,
 ) -> jstring {
     to_jstring_safe(env, ENGINE_VERSION)
+}
+
+/// JNI 入口：聚合来自系统设置（`StorageStatsManager` / `diskstats_cache.json`）与应用兜底源的数据体积统计。
+///
+/// 对应 Kotlin 签名：`nativeAggregateAppDataStats(requestJson: String): String`。
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeAggregateAppDataStats<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    let json_output = catch_unwind(AssertUnwindSafe(|| {
+        let exec = (|| -> CoreResult<AppStatsAggregateResult> {
+            let req = read_required_jstring(&mut env, &request_json, "requestJson")?;
+            aggregate_app_data_stats(&req)
+        })();
+
+        match exec {
+            Ok(result) => serialize_result(&result),
+            Err(err) => serialize_result(&AppStatsAggregateResult {
+                ok: false,
+                elapsed_ms: 0,
+                total_apps: 0,
+                storage_stats_hits: 0,
+                diskstats_cache_hits: 0,
+                du_fallback_hits: 0,
+                rust_walk_hits: 0,
+                diskstats_query_time: None,
+                items: Vec::new(),
+                error: Some(err.to_string()),
+            }),
+        }
+    }))
+    .unwrap_or_else(|_| {
+        serialize_result(&AppStatsAggregateResult {
+            ok: false,
+            elapsed_ms: 0,
+            total_apps: 0,
+            storage_stats_hits: 0,
+            diskstats_cache_hits: 0,
+            du_fallback_hits: 0,
+            rust_walk_hits: 0,
+            diskstats_query_time: None,
+            items: Vec::new(),
+            error: Some("原生应用统计引擎发生未预期 panic".to_string()),
+        })
+    });
+
+    to_jstring_safe(env, &json_output)
 }
 
 /// JNI 入口：创建压缩/可选加密的 CBK1 备份归档文件并返回结果 JSON。

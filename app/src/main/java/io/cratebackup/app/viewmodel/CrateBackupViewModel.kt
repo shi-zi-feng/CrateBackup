@@ -13,6 +13,7 @@ import io.cratebackup.app.data.LanDiscoveryManager
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
+import io.cratebackup.app.data.SystemAppStatsProvider
 import io.cratebackup.app.domain.ActiveBackupState
 import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppCategory
@@ -91,6 +92,11 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private val extendedDataBackupService = ExtendedDataBackupService(application, rootShellHelper)
     private val appScanner = InstalledAppScanner(application, rootShellHelper)
     private val nativeEngine = DefaultRustNativeEngine()
+    private val systemAppStatsProvider = SystemAppStatsProvider(
+        context = application,
+        rootShellHelper = rootShellHelper,
+        nativeEngine = nativeEngine
+    )
     private val catalogStore = ArchiveCatalogStore(
         File(application.filesDir, "cratebackup_catalog.json")
     )
@@ -272,8 +278,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     /**
      * 两阶段高性能扫描已安装应用列表：
      * 1. 第一阶段瞬间加载包元数据与 APK 本体大小（不解码图标），立即解除加载态供用户浏览；
-     * 2. 第二阶段在 `Dispatchers.IO` 后台异步批量执行 `du -sk`（Root）或外部目录统计（非 Root），
-     *    完成后平滑回填每个应用的准确 `dataSizeBytes` 与 `estimatedSizeBytes`。
+     * 2. 第二阶段在 `Dispatchers.IO` 后台复用 Android 系统设置底层统计（`StorageStatsManager` /
+     *    `/data/system/diskstats_cache.json`）并交由 Rust 引擎聚合，毫秒级回填 `dataSizeBytes` 与 `estimatedSizeBytes`。
      */
     fun refreshApps() {
         dataSizeJob?.cancel()
@@ -302,28 +308,21 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 }
 
-                // 第二阶段：后台异步测量真实应用数据体积（单次 su du -sk），绝不阻塞首屏滚动
+                // 第二阶段：复用系统设置配额/缓存 + Rust 原生聚合引擎毫秒级回填真实应用数据体积
                 dataSizeJob = viewModelScope.launch(Dispatchers.IO) {
                     val measuredSizes = runCatching {
-                        if (rootReady) {
-                            rootShellHelper.measureAllAppsDataSizesBatched(
-                                scanResult.availableUsers.map { it.first }
-                            )
-                        } else {
-                            appScanner.measureNonRootExternalDataSizes(scanResult.apps)
-                        }
+                        systemAppStatsProvider.measureAppDataSizes(
+                            apps = scanResult.apps,
+                            rootAvailable = rootReady
+                        )
                     }.getOrDefault(emptyMap())
 
                     _uiState.update { state ->
                         val updatedApps = state.apps.map { app ->
-                            val dataBytes = measuredSizes[app.appKey] ?: if (rootReady) -1L else 0L
+                            val dataBytes = measuredSizes[app.appKey] ?: 0L
                             app.copy(
                                 dataSizeBytes = dataBytes,
-                                estimatedSizeBytes = if (dataBytes >= 0L) {
-                                    app.apkSizeBytes + dataBytes
-                                } else {
-                                    -1L
-                                }
+                                estimatedSizeBytes = app.apkSizeBytes + dataBytes
                             )
                         }
                         state.copy(apps = updatedApps)

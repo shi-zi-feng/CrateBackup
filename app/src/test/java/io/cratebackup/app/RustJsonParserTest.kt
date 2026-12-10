@@ -253,4 +253,58 @@ class RustJsonParserTest {
         assertEquals(1_048_576L, cloudTransfer.resumedFromOffset)
         assertEquals("deadbeef", cloudTransfer.blake3)
     }
+
+    /**
+     * 验证 Rust 应用数据体积聚合接口 JSON 解析，确保 64 位超大字节数（>30GB）与多源命中计数不丢失。
+     */
+    @Test
+    fun parseAppDataStatsAggregate_parses64BitSizesAndSourceMetrics() {
+        val raw = """
+            {
+              "ok": true,
+              "elapsed_ms": 2,
+              "total_apps": 2,
+              "storage_stats_hits": 1,
+              "diskstats_cache_hits": 1,
+              "du_fallback_hits": 0,
+              "rust_walk_hits": 0,
+              "diskstats_query_time": 1796841941438,
+              "items": [
+                {
+                  "app_key": "0:com.tencent.mm",
+                  "app_bytes": 1057863680,
+                  "data_bytes": 27720000000,
+                  "cache_bytes": 901865472,
+                  "net_data_bytes": 26818134528,
+                  "source": "storage_stats_manager"
+                },
+                {
+                  "app_key": "0:com.example.cached",
+                  "app_bytes": 50000000,
+                  "data_bytes": 35000000000,
+                  "cache_bytes": 1000000000,
+                  "net_data_bytes": 34000000000,
+                  "source": "diskstats_cache"
+                }
+              ],
+              "error": null
+            }
+        """.trimIndent()
+
+        val parsed = RustJsonResultParser.parseAppDataStatsAggregate(raw)
+        assertTrue(parsed.ok)
+        assertEquals(2L, parsed.elapsedMs)
+        assertEquals(2, parsed.totalApps)
+        assertEquals(1, parsed.storageStatsHits)
+        assertEquals(1, parsed.diskstatsCacheHits)
+        assertEquals(1796841941438L, parsed.diskstatsQueryTime)
+        assertEquals(27_720_000_000L, parsed.items["0:com.tencent.mm"]?.dataBytes)
+        assertEquals("storage_stats_manager", parsed.items["0:com.tencent.mm"]?.source)
+        assertEquals(35_000_000_000L, parsed.items["0:com.example.cached"]?.dataBytes)
+        assertNull(parsed.error)
+
+        val broken = RustJsonResultParser.parseAppDataStatsAggregate("{broken")
+        assertFalse(broken.ok)
+        assertTrue(broken.error?.contains("解析应用统计结果 JSON 失败") == true)
+    }
 }

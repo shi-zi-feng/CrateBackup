@@ -131,6 +131,42 @@ open class RootShellHelper {
     }
 
     /**
+     * 通过单次轻量 `su` 调用读取 Android 系统预计算的 `/data/system/diskstats_cache.json` 缓存，
+     * 并在需要时顺带授予本应用 `GET_USAGE_STATS` 权限，使 `StorageStatsManager` 可直接复用系统设置内核配额。
+     *
+     * 相较于遍历全盘目录的 `du -sk`（耗时十余秒至超时），本方法仅读取 ~22KB 系统缓存文件，实机耗时约 20~40ms。
+     *
+     * @param selfPackageName 当前应用包名（用于校验并授予 `GET_USAGE_STATS`）。
+     * @param grantUsageStats 是否顺带执行 `appops set <pkg> GET_USAGE_STATS allow`。
+     * @return `/data/system/diskstats_cache.json` 的原始 UTF-8 JSON 文本；不存在或读取失败时返回 `null`。
+     */
+    open suspend fun readDiskStatsCacheAndEnsureUsageStats(
+        selfPackageName: String,
+        grantUsageStats: Boolean
+    ): String? {
+        if (!isValidPackageName(selfPackageName)) return null
+        val script = buildDiskStatsAndUsageStatsScript(selfPackageName, grantUsageStats)
+        val result = execSu(script, timeoutMs = 8_000L)
+        val raw = result.stdout.trim()
+        return raw.takeIf { it.startsWith("{") && it.endsWith("}") }
+    }
+
+    /**
+     * 仅针对指定分身用户空间（`userId != 0`）下的具体应用包执行定点 `du -sk`，返回原始标准输出交由 Rust 解析。
+     *
+     * 仅扫描传入的少量分身应用（通常 2~20 个），避免对主空间数百个应用执行全盘 `du -sk` 造成严重 I/O 卡顿。
+     *
+     * @param packagesByUser 按非零 `userId` 分组的合法应用包名列表。
+     * @return `du -sk` 原始标准输出文本；无目标或执行失败时返回空串。
+     */
+    open suspend fun measureScopedPackagesDuStdout(packagesByUser: Map<Int, List<String>>): String {
+        val script = buildScopedDuScript(packagesByUser)
+        if (script.isEmpty()) return ""
+        val result = execSu(script, timeoutMs = 20_000L)
+        return result.stdout
+    }
+
+    /**
      * 通过单次 `su -c` 批处理脚本一次性完成应用停服、CE/DE/外部数据暂存、运行时权限导出与 ABX 安全 SSAID 采集。
      *
      * 相较于逐项启动 5~6 次独立 `su` 进程，单脚本合并执行可显著降低每个应用的特权启动开销（约节省 300~600ms/应用）。
@@ -604,6 +640,49 @@ open class RootShellHelper {
                     "/data/media/$uid/Android/obb/* " +
                     "/data/media/$uid/Android/media/* 2>/dev/null || true"
             }
+        }
+
+        /**
+         * 构造单次 `su` 命令脚本：可选授予本应用 `GET_USAGE_STATS` 并读取 `/data/system/diskstats_cache.json`。
+         *
+         * @param selfPackageName 经过合法性校验的当前应用包名。
+         * @param grantUsageStats 是否同时授予 `GET_USAGE_STATS`。
+         * @return 安全的 POSIX Shell 命令脚本。
+         */
+        fun buildDiskStatsAndUsageStatsScript(
+            selfPackageName: String,
+            grantUsageStats: Boolean
+        ): String {
+            val parts = ArrayList<String>(2)
+            if (grantUsageStats && isValidPackageName(selfPackageName)) {
+                val qPkg = quoteShellArg(selfPackageName)
+                parts.add("appops set $qPkg GET_USAGE_STATS allow >/dev/null 2>&1 || true")
+            }
+            parts.add("cat /data/system/diskstats_cache.json 2>/dev/null || true")
+            return parts.joinToString(" ; ")
+        }
+
+        /**
+         * 构造仅针对指定 `(userId, packageNames)` 集合的定点 `du -sk` 脚本（用于分身空间补充统计）。
+         *
+         * @param packagesByUser 按 `userId` 分组的包名列表。
+         * @return 安全的定点 `du -sk` 脚本；无合法目标时返回空串。
+         */
+        fun buildScopedDuScript(packagesByUser: Map<Int, List<String>>): String {
+            val targets = ArrayList<String>()
+            for ((uid, pkgs) in packagesByUser) {
+                if (uid < 0) continue
+                for (pkg in pkgs.distinct()) {
+                    if (!isValidPackageName(pkg)) continue
+                    targets.add(quoteShellArg("/data/user/$uid/$pkg"))
+                    targets.add(quoteShellArg("/data/user_de/$uid/$pkg"))
+                    targets.add(quoteShellArg("/data/media/$uid/Android/data/$pkg"))
+                    targets.add(quoteShellArg("/data/media/$uid/Android/obb/$pkg"))
+                    targets.add(quoteShellArg("/data/media/$uid/Android/media/$pkg"))
+                }
+            }
+            if (targets.isEmpty()) return ""
+            return "du -sk ${targets.joinToString(" ")} 2>/dev/null || true"
         }
 
         /**

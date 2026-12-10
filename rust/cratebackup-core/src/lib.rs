@@ -6,6 +6,7 @@
 //! - 原子临时文件落盘、协作式取消清理与 64 分片进度回调
 //! - 面向 `io.cratebackup.app.nativebridge.RustBackupBridge` 的安全 JNI 导出接口
 
+pub mod app_stats;
 pub mod archive;
 pub mod archive_browser;
 pub mod benchmark;

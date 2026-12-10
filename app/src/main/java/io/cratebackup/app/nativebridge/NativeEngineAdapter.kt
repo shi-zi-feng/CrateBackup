@@ -603,7 +603,62 @@ interface BackupNativeEngine {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): CloudTransferResult = CloudTransferResult(ok = false, error = "未实现远程下载")
+
+    /**
+     * 调用 Rust 应用数据统计引擎解析并融合系统存储统计与兜底扫描数据。
+     *
+     * @param requestJson UTF-8 编码的多源统计请求 JSON。
+     * @return 解析后的 [AppDataStatsAggregateResult]。
+     */
+    fun aggregateAppDataStats(requestJson: String): AppDataStatsAggregateResult =
+        AppDataStatsAggregateResult(ok = false, error = "未实现原生应用统计引擎")
 }
+
+/**
+ * 单个应用经 Rust 引擎聚合后的存储体积条目。
+ *
+ * @property appKey 应用唯一键（格式 `"$userId:$packageName"`）。
+ * @property appBytes 系统统计的应用本体大小（APK + OAT/ODEX，字节）。
+ * @property dataBytes 应用总数据大小（含缓存，与系统设置「存储占用」数据口径一致，字节）。
+ * @property cacheBytes 应用缓存大小（字节）。
+ * @property netDataBytes 扣除缓存后的净用户数据大小（字节）。
+ * @property source 数据来源标识（`storage_stats_manager` / `diskstats_cache` / `du_scoped_fallback` / `rust_fs_walk`）。
+ */
+data class AppDataStatItem(
+    val appKey: String,
+    val appBytes: Long = 0L,
+    val dataBytes: Long = 0L,
+    val cacheBytes: Long = 0L,
+    val netDataBytes: Long = 0L,
+    val source: String = ""
+)
+
+/**
+ * Rust 应用数据统计聚合接口的结构化结果。
+ *
+ * @property ok 统计聚合是否成功执行。
+ * @property elapsedMs Rust 侧解析与聚合耗时（毫秒）。
+ * @property totalApps 成功产出体积数据的应用总数。
+ * @property storageStatsHits 命中实时 `StorageStatsManager` 内核配额的应用数量。
+ * @property diskstatsCacheHits 命中 `/data/system/diskstats_cache.json` 系统缓存的应用数量。
+ * @property duFallbackHits 命中定点分身 `du -sk` 兜底解析的应用数量。
+ * @property rustWalkHits 命中 Rust 多线程目录遍历兜底的应用数量。
+ * @property diskstatsQueryTime 系统 `diskstats_cache.json` 快照时间戳（毫秒），未知时为 `null`。
+ * @property items 以 `appKey` 为键的统计条目映射表。
+ * @property error 失败时的可读错误描述。
+ */
+data class AppDataStatsAggregateResult(
+    val ok: Boolean,
+    val elapsedMs: Long = 0L,
+    val totalApps: Int = 0,
+    val storageStatsHits: Int = 0,
+    val diskstatsCacheHits: Int = 0,
+    val duFallbackHits: Int = 0,
+    val rustWalkHits: Int = 0,
+    val diskstatsQueryTime: Long? = null,
+    val items: Map<String, AppDataStatItem> = emptyMap(),
+    val error: String? = null
+)
 
 /**
  * Rust JNI 返回 JSON 的解析工具集，负责将底层返回串安全映射为强类型结果对象。
@@ -1033,6 +1088,57 @@ object RustJsonResultParser {
             )
         } catch (e: JSONException) {
             CloudTransferResult(ok = false, error = "解析远程传输结果 JSON 失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 解析 `nativeAggregateAppDataStats` 返回的 UTF-8 JSON 字符串。
+     *
+     * @param rawJson Rust 层返回的原始 JSON 文本。
+     * @return 解析后的 [AppDataStatsAggregateResult]。
+     */
+    fun parseAppDataStatsAggregate(rawJson: String): AppDataStatsAggregateResult {
+        return try {
+            val obj = JSONObject(rawJson)
+            val arr = obj.optJSONArray("items")
+            val items = HashMap<String, AppDataStatItem>(arr?.length() ?: 0)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val itemObj = arr.optJSONObject(i) ?: continue
+                    val key = itemObj.optString("app_key", "")
+                    if (key.isEmpty()) continue
+                    items[key] = AppDataStatItem(
+                        appKey = key,
+                        appBytes = itemObj.optLong("app_bytes", 0L).coerceAtLeast(0L),
+                        dataBytes = itemObj.optLong("data_bytes", 0L).coerceAtLeast(0L),
+                        cacheBytes = itemObj.optLong("cache_bytes", 0L).coerceAtLeast(0L),
+                        netDataBytes = itemObj.optLong("net_data_bytes", 0L).coerceAtLeast(0L),
+                        source = itemObj.optString("source", "")
+                    )
+                }
+            }
+            val queryTime = if (obj.has("diskstats_query_time") && !obj.isNull("diskstats_query_time")) {
+                obj.optLong("diskstats_query_time")
+            } else {
+                null
+            }
+            AppDataStatsAggregateResult(
+                ok = obj.optBoolean("ok", false),
+                elapsedMs = obj.optLong("elapsed_ms", 0L),
+                totalApps = obj.optInt("total_apps", items.size),
+                storageStatsHits = obj.optInt("storage_stats_hits", 0),
+                diskstatsCacheHits = obj.optInt("diskstats_cache_hits", 0),
+                duFallbackHits = obj.optInt("du_fallback_hits", 0),
+                rustWalkHits = obj.optInt("rust_walk_hits", 0),
+                diskstatsQueryTime = queryTime,
+                items = items,
+                error = obj.optNullableString("error")
+            )
+        } catch (e: JSONException) {
+            AppDataStatsAggregateResult(
+                ok = false,
+                error = "解析应用统计结果 JSON 失败: ${e.message}"
+            )
         }
     }
 
@@ -1540,6 +1646,27 @@ class DefaultRustNativeEngine : BackupNativeEngine {
             RustJsonResultParser.parseCloudTransfer(raw)
         } catch (t: Throwable) {
             CloudTransferResult(ok = false, error = "远程下载失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 调用 Rust 原生引擎聚合多源应用体积数据，在原生库缺失或发生异常时安全降级返回失败结果。
+     *
+     * @param requestJson UTF-8 编码的多源统计请求 JSON。
+     * @return 解析后的 [AppDataStatsAggregateResult]。
+     */
+    override fun aggregateAppDataStats(requestJson: String): AppDataStatsAggregateResult {
+        if (!RustBackupBridge.isNativeLoaded) {
+            return AppDataStatsAggregateResult(ok = false, error = nativeUnavailableMessage())
+        }
+        return try {
+            val raw = RustBackupBridge.nativeAggregateAppDataStats(requestJson)
+            RustJsonResultParser.parseAppDataStatsAggregate(raw)
+        } catch (t: Throwable) {
+            AppDataStatsAggregateResult(
+                ok = false,
+                error = "应用数据统计聚合失败: ${t.message ?: t.javaClass.simpleName}"
+            )
         }
     }
 
