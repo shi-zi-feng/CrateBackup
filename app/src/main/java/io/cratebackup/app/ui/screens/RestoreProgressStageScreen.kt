@@ -55,10 +55,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.RestoreStage
+import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.ui.animation.BackupStageCanvas
 import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
+import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -92,6 +95,7 @@ fun RestoreProgressStageScreen(
     onFinishBackToVault: () -> Unit
 ) {
     val restore = uiState.restoreState
+    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
     val batchArchives = remember(uiState.archives, uiState.selectedRestoreIds, restore.currentArchive) {
         val selected = uiState.archives.filter { it.id in uiState.selectedRestoreIds }
         if (selected.isNotEmpty()) {
@@ -100,13 +104,37 @@ fun RestoreProgressStageScreen(
             listOfNotNull(restore.currentArchive)
         }
     }
-    val choreographyItems = remember(batchArchives) {
+
+    // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与反向拆箱舞台同步刷新。
+    val visualFrameCache = remember(restore.extendedVisualFrames, showMediaThumbnails) {
+        restore.extendedVisualFrames.mapValues { (_, frames) ->
+            convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
+        }
+    }
+
+    val choreographyItems = remember(batchArchives, visualFrameCache) {
         batchArchives.map { archive ->
+            val extType = resolveArchiveExtendedType(archive)
+            val frames = visualFrameCache[archive.id].orEmpty()
+            val resolvedGrid = when {
+                archive.iconPixelGrid.size >= 16 -> archive.iconPixelGrid
+                extType != null -> ExtendedAnimationVisualProvider.defaultPixelGrid(extType)
+                else -> archive.iconPixelGrid
+            }
+            val resolvedAccents = if (extType != null) {
+                ExtendedAnimationVisualProvider.defaultAccentColors(extType)
+            } else {
+                emptyList()
+            }
+            val isVideo = extType == ExtendedDataType.VIDEOS || frames.any { it.isVideo }
             ChoreographyItem(
                 key = archive.id,
                 label = archive.appName,
-                iconPixelGrid = archive.iconPixelGrid,
-                accentColors = emptyList()
+                iconPixelGrid = resolvedGrid,
+                accentColors = resolvedAccents,
+                extendedDataType = extType,
+                isVideo = isVideo,
+                visualFrames = frames
             )
         }
     }
@@ -191,6 +219,8 @@ fun RestoreProgressStageScreen(
 
                     RestoreQueueCard(
                         archive = archive,
+                        visualFrames = visualFrameCache[archive.id].orEmpty(),
+                        showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
                         isCompleted = isDone,
                         isFailed = isFailed
@@ -328,11 +358,35 @@ fun RestoreProgressStageScreen(
 }
 
 /**
- * 恢复舞台顶部队列中的单个应用卡片（带薄荷绿重建扫描光束）。
+ * 解析历史归档记录对应的扩展数据类型（兼容 `extendedDataType` 与 `ext.*` 包名前缀兜底）。
+ *
+ * @param archive 归档记录。
+ * @return 若为扩展数据归档返回对应的 [ExtendedDataType]，普通应用归档返回 `null`。
+ */
+private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType? {
+    if (!archive.isExtendedData) return null
+    archive.extendedDataType?.let { return it }
+    if (archive.packageName.startsWith("ext.")) {
+        return ExtendedDataType.fromSerializedNameOrNull(archive.packageName.removePrefix("ext."))
+    }
+    return null
+}
+
+/**
+ * 恢复舞台顶部队列中的单个归档卡片（支持普通应用图标、扩展数据专属卡通图标与解压后模糊缩略图轮换）。
+ *
+ * @param archive 待恢复归档记录。
+ * @param visualFrames 该归档解压出媒体后实时采样的视觉帧列表。
+ * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
+ * @param isCurrent 是否为当前视觉活跃项。
+ * @param isCompleted 后端是否已恢复完成。
+ * @param isFailed 后端是否恢复失败。
  */
 @Composable
 private fun RestoreQueueCard(
     archive: ArchiveRecord,
+    visualFrames: List<ChoreographyVisualFrame>,
+    showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isCompleted: Boolean,
     isFailed: Boolean
@@ -404,11 +458,23 @@ private fun RestoreQueueCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                AppIconImage(
-                    packageName = archive.packageName,
-                    contentDescription = archive.appName,
-                    size = 42.dp
-                )
+                val extType = resolveArchiveExtendedType(archive)
+                if (extType != null) {
+                    ExtendedQueueVisualAvatar(
+                        extendedDataType = extType,
+                        contentDescription = archive.appName,
+                        visualFrames = visualFrames,
+                        showMediaThumbnails = showMediaThumbnails,
+                        animateRotation = isCurrent,
+                        size = 42.dp
+                    )
+                } else {
+                    AppIconImage(
+                        packageName = archive.packageName,
+                        contentDescription = archive.appName,
+                        size = 42.dp
+                    )
+                }
                 Text(
                     text = archive.appName,
                     style = MaterialTheme.typography.labelMedium.copy(

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Schedule
@@ -101,6 +102,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
  * @param shizukuGranted 当前应用是否已获得 Shizuku 授权。
  * @param batteryOptimizationIgnored 当前应用是否已加入系统电池优化白名单。
  * @param onUpdateThemeStyle 切换界面主题风格回调。
+ * @param onUpdateShowMediaThumbnailsInAnimation 切换动画是否显示隐私模糊照片/视频缩略图回调。
  * @param onCheckRoot 重新检测 Root 权限回调。
  * @param onCheckShizuku 重新检测 Shizuku 服务状态回调。
  * @param onRequestShizukuPermission 请求 Shizuku 授权回调。
@@ -137,7 +139,8 @@ fun SettingsScreen(
     onUpdateKeepAliveEnabled: (Boolean) -> Unit,
     onUpdateIncludeSystemApps: (Boolean) -> Unit,
     onUpdateBackupDirectory: (dirPath: String, treeUri: String?) -> Unit,
-    onOpenTransferHub: () -> Unit
+    onOpenTransferHub: () -> Unit,
+    onUpdateShowMediaThumbnailsInAnimation: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
@@ -176,11 +179,7 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     color = scheme.onBackground
                 )
-                Text(
-                    text = "按功能分组管理视觉风格、权限引擎、存储策略与自动化任务",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant
-                )
+
             }
         }
 
@@ -232,6 +231,17 @@ fun SettingsScreen(
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant
+                        )
+
+                        SettingsGroupDivider()
+
+                        // 打包/解包动画隐私缩略图开关（纯内存零落盘，适配四态主题）。
+                        SettingsSwitchRow(
+                            icon = Icons.Rounded.PhotoLibrary,
+                            title = "动画显示模糊照片缩略图",
+                            subtitle = "打包与解包相册时实时展示隐私模糊缩略图（零落盘），关闭后回退专属图标",
+                            checked = settings.showMediaThumbnailsInAnimation,
+                            onCheckedChange = onUpdateShowMediaThumbnailsInAnimation
                         )
                     }
                 }
@@ -718,7 +728,7 @@ fun SettingsScreen(
                                     color = scheme.onSurface
                                 )
                                 Text(
-                                    text = "局域网自动发现互传 · FTP / WebDAV / SMB · Rust 引擎压测",
+                                    text = "局域网自动发现互传  FTP / WebDAV / SMB",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = scheme.onSurfaceVariant
                                 )

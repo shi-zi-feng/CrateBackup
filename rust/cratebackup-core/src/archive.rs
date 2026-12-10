@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::crypto::{derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter};
-use crate::error::{CoreError, CoreResult};
+use crate::error::{io_cancelled_error, is_io_cancelled_error, CoreError, CoreResult};
 use crate::progress::{CancelChecker, NoopProgressCallback, ProgressCallback, ProgressTracker};
 
 /// tar 内部清单文件的固定归档路径。
@@ -369,15 +369,18 @@ pub(crate) struct TrackingReader<'a, 'b, R: Read> {
 
 impl<'a, 'b, R: Read> Read for TrackingReader<'a, 'b, R> {
     /// 从底层流读取字节，并立即向 `ProgressTracker` 报告增量与检测取消标志。
+    ///
+    /// 取消时必须返回 `io_cancelled_error()`（`ErrorKind::Other`），防止 `zstd`/`tar` 的
+    /// `read_exact` 或 `io::copy` 将 `ErrorKind::Interrupted` 误判为 `EINTR` 而死循环重试。
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.tracker
             .check_cancelled()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+            .map_err(|_| io_cancelled_error())?;
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.tracker
                 .advance(n as u64)
-                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+                .map_err(|_| io_cancelled_error())?;
         }
         Ok(n)
     }
@@ -673,15 +676,18 @@ struct FileProgressReader<'a, 'b, R: Read> {
 
 impl<'a, 'b, R: Read> Read for FileProgressReader<'a, 'b, R> {
     /// 读取源文件块，更新进度并在检测到取消标志时立即中断 tar 写入。
+    ///
+    /// 取消时必须返回 `io_cancelled_error()`（`ErrorKind::Other`），防止 `tar::Builder::append_data`
+    /// 内部的 `std::io::copy` 对 `ErrorKind::Interrupted` 无限重试导致打包中途取消卡死。
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.tracker
             .check_cancelled()
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+            .map_err(|_| io_cancelled_error())?;
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.tracker
                 .advance(n as u64)
-                .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "cancelled"))?;
+                .map_err(|_| io_cancelled_error())?;
         }
         Ok(n)
     }
@@ -952,7 +958,7 @@ pub(crate) fn build_payload_reader<R: Read>(
 
 /// 将解码/解密过程中的 `std::io::Error` 映射为语义精确的 `CoreError`。
 pub(crate) fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
-    if err.kind() == io::ErrorKind::Interrupted && err.to_string() == "cancelled" {
+    if is_io_cancelled_error(&err) {
         return CoreError::Cancelled;
     }
     if err.kind() == io::ErrorKind::PermissionDenied {

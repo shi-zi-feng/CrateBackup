@@ -292,7 +292,7 @@ private fun PullRefreshCardboardHeader(
     val statusText = when (phase) {
         CardboardRefreshPhase.IDLE -> ""
         CardboardRefreshPhase.PULLING -> if (pullProgress >= 0.95f) {
-            "松开箱盖 · 立即刷新统计"
+            "立即刷新统计"
         } else {
             "下拉缓缓打开纸箱..."
         }

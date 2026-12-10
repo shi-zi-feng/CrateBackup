@@ -1,5 +1,7 @@
 package io.cratebackup.app.domain
 
+import android.graphics.Bitmap
+
 /**
  * 应用界面视觉主题风格。
  *
@@ -315,6 +317,26 @@ data class ArchiveBrowserUiState(
 )
 
 /**
+ * 扩展数据在打包/解包 2.5D 动画舞台与队列卡片中的单帧视觉载荷（全内存持有，零磁盘落盘）。
+ *
+ * - 当相册照片/视频开启模糊缩略图采样并成功解码时，[blurredBitmap] 持有经隐私模糊处理的低分辨率内存位图（如 96×96），
+ *   [pixelGrid] 持有由该真实画面提取的 4×4（16 格行优先）不透明 ARGB 像素色阵；
+ * - 当关闭缩略图开关、权限不足、无媒体文件或属于非媒体扩展类型时，[blurredBitmap] 为 `null`，
+ *   [pixelGrid] 自动回退为对应 [ExtendedDataType] 的专属 4×4 配色网格。
+ *
+ * @property pixelGrid 行优先 4×4（16 个不透明 ARGB 整数）像素色阵，用于驱动切片粒子与亚克力立方体着色。
+ * @property blurredBitmap 经隐私模糊处理的内存缩略图；降级或非媒体类型时为 `null`。
+ * @property isVideo 该帧是否来自视频关键帧（用于在舞台预览框与队列卡片右下角叠加播放角标）。
+ * @property sourceLabel 可选的语义短标签（如 `"照片"`、`"视频"`、`"联系人"`），严禁包含用户隐私路径或文件名。
+ */
+data class ExtendedVisualFrame(
+    val pixelGrid: List<Int>,
+    val blurredBitmap: Bitmap? = null,
+    val isVideo: Boolean = false,
+    val sourceLabel: String = ""
+)
+
+/**
  * 扩展个人与系统数据备份界面状态。
  *
  * @property isRunning 是否正在执行扩展数据导出或恢复。
@@ -588,6 +610,7 @@ data class AppItem(
  * @property scheduleConfig 定时自动增量备份与版本保留策略配置。
  * @property keepAliveConfig 后台保活前台服务开关配置。
  * @property cloudConfig 云端 / NAS（WebDAV / SFTP / SMB）远程备份配置。
+ * @property showMediaThumbnailsInAnimation 打包/解包动画中是否显示隐私模糊处理后的真实照片/视频缩略图（默认开启，零落盘）。
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
@@ -604,7 +627,8 @@ data class BackupSettings(
     val cdcDedupeEnabled: Boolean = false,
     val scheduleConfig: ScheduleBackupConfig = ScheduleBackupConfig(),
     val keepAliveConfig: KeepAliveConfig = KeepAliveConfig(),
-    val cloudConfig: CloudRemoteConfig = CloudRemoteConfig()
+    val cloudConfig: CloudRemoteConfig = CloudRemoteConfig(),
+    val showMediaThumbnailsInAnimation: Boolean = true
 )
 
 /**
@@ -644,6 +668,7 @@ data class FtpConfig(
  * @property statusMessage 展示在底部控制栏的实时状态提示文案。
  * @property completedPackages 本批次已成功打包的应用唯一键（`appKey`）集合。
  * @property failedPackages 本批次打包失败的应用唯一键（`appKey`）到错误原因的映射。
+ * @property extendedVisualFrames 扩展数据项唯一键（如 `"0:ext.photos"`）到实时采样模糊缩略图帧列表的映射（全内存，任务结束后释放）。
  */
 data class ActiveBackupState(
     val isRunning: Boolean = false,
@@ -660,7 +685,8 @@ data class ActiveBackupState(
     val speedBytesPerSec: Long = 0L,
     val statusMessage: String = "",
     val completedPackages: Set<String> = emptySet(),
-    val failedPackages: Map<String, String> = emptyMap()
+    val failedPackages: Map<String, String> = emptyMap(),
+    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap()
 )
 
 /**
@@ -915,6 +941,7 @@ data class BackupFailureRecord(
  * @property bytesRestored 本批次累计已还原的归档字节数。
  * @property totalBytes 本批次选中归档的总字节数。
  * @property isEngineFinished 后台还原引擎是否已全部结束（用于提示前端可跳过剩余追赶动画）。
+ * @property extendedVisualFrames 归档 ID（`archive.id`）到解包期间实时采样模糊缩略图帧列表的映射（全内存，任务结束后释放）。
  */
 data class RestoreUiState(
     val stage: RestoreStage = RestoreStage.IDLE,
@@ -929,5 +956,6 @@ data class RestoreUiState(
     val failedIds: Map<String, String> = emptyMap(),
     val bytesRestored: Long = 0L,
     val totalBytes: Long = 0L,
-    val isEngineFinished: Boolean = false
+    val isEngineFinished: Boolean = false,
+    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap()
 )

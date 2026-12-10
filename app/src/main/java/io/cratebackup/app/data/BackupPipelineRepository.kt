@@ -14,6 +14,7 @@ import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
@@ -494,6 +495,8 @@ class BackupPipelineRepository(
         val displayTag = if (app.isClonedApp) "${app.appName} (${app.userLabel})" else app.appName
         var staging: PreparedAppStaging? = preStaged
         var reservedOutputFile: File? = null
+        var pendingIndexFile: File? = null
+        var committed = false
 
         fun emit(
             stage: BackupStage,
@@ -708,6 +711,7 @@ class BackupPipelineRepository(
                         File(rec.indexPath).exists()
                 }
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
+                    .also { pendingIndexFile = it }
 
                 val incResult = if (rootCliExec != null) {
                     val rawJson = runDirectRootCliBackup(
@@ -822,6 +826,11 @@ class BackupPipelineRepository(
                 finalEncrypted = nativeResult.encrypted || encrypted
             }
 
+            // 若在落盘瞬间收到取消信号，放弃提交归档并立即回滚清理残余文件，不再执行 SAF/FTP 同步。
+            if (cancelFlagFile.exists()) {
+                return@withContext SingleBackupOutcome(cancelled = true)
+            }
+
             // 打包已落盘：立即触发下一应用并发预热，并直接提交记录（零睡眠等待动画）
             onPackingComplete?.invoke()
 
@@ -837,13 +846,13 @@ class BackupPipelineRepository(
             )
 
             // 若用户配置了 SAF 目录树，额外镜像同步副本（非致命降级）
-            if (!settings.backupDirTreeUri.isNullOrBlank()) {
+            if (!settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
             // 若开启备份后自动上传 FTP，使用纯 Rust FTP 客户端静默镜像上传（网络异常不影响本地归档成功）
             val ftp = settings.ftpConfig
-            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists()) {
+            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 runCatching {
                     nativeEngine.ftpUpload(
                         host = ftp.host,
@@ -865,6 +874,10 @@ class BackupPipelineRepository(
                         }
                     )
                 }
+            }
+
+            if (cancelFlagFile.exists()) {
+                return@withContext SingleBackupOutcome(cancelled = true)
             }
 
             val record = ArchiveRecord(
@@ -896,6 +909,7 @@ class BackupPipelineRepository(
                 isCdcSnapshot = isCdcSnapshot
             )
             catalogStore.upsertRecord(record)
+            committed = true
 
             SingleBackupOutcome(
                 record = record,
@@ -906,6 +920,17 @@ class BackupPipelineRepository(
         } catch (t: Throwable) {
             SingleBackupOutcome(error = t.message ?: "备份过程中出现未知错误")
         } finally {
+            // 未成功提交到仓库索引时（包含用户取消或 Root CLI 被强杀），清理半成品 .tmp、目标归档与增量索引。
+            if (!committed) {
+                reservedOutputFile?.let { out ->
+                    runCatching { File("${out.absolutePath}.tmp").delete() }
+                    runCatching { out.delete() }
+                }
+                pendingIndexFile?.let { idx ->
+                    runCatching { File("${idx.absolutePath}.tmp").delete() }
+                    runCatching { idx.delete() }
+                }
+            }
             releaseOutputFileReservation(reservedOutputFile)
             staging?.cleanup()
         }
@@ -928,6 +953,7 @@ class BackupPipelineRepository(
      * @param failedKeys 已失败项键及原因映射快照。
      * @param sessionId 本次批量备份共享的批次 ID。
      * @param sessionLabel 本次批量备份的中文可读标题。
+     * @param iconPixelGrid 可选本次扩展数据归档写入的 4×4 像素色阵；为空时自动回落至该类型的专属默认配色网格。
      * @param onStateUpdate 状态更新回调。
      * @return 单项打包结果封装 [SingleBackupOutcome]。
      */
@@ -942,6 +968,7 @@ class BackupPipelineRepository(
         failedKeys: Map<String, String>,
         sessionId: String,
         sessionLabel: String,
+        iconPixelGrid: List<Int> = ExtendedAnimationVisualProvider.defaultPixelGrid(type),
         onStateUpdate: (ActiveBackupState) -> Unit
     ): SingleBackupOutcome = withContext(Dispatchers.IO) {
         val service = extendedDataBackupService
@@ -949,7 +976,12 @@ class BackupPipelineRepository(
 
         val outputDir = ensureDirExists(File(settings.backupDirPath))
         val stagingRoot = createUniqueStagingDir("stage_ext_${type.name.lowercase()}")
+        var reservedOutputFile: File? = null
+        var pendingIndexFile: File? = null
+        var committed = false
 
+        val resolvedPixelGrid = iconPixelGrid.takeIf { it.size == 16 }
+            ?: ExtendedAnimationVisualProvider.defaultPixelGrid(type)
         val syntheticPkg = "ext.${type.name.lowercase()}"
         val syntheticApp = AppItem(
             packageName = syntheticPkg,
@@ -959,7 +991,8 @@ class BackupPipelineRepository(
             apkPaths = emptyList(),
             estimatedSizeBytes = 0L,
             isSystemApp = false,
-            accentColors = AppIconPaletteExtractor.DEFAULT_ACRYLIC_PALETTE
+            iconPixelGrid = resolvedPixelGrid,
+            accentColors = ExtendedAnimationVisualProvider.defaultAccentColors(type)
         )
         val totalChunks = DEFAULT_TOTAL_CHUNKS
 
@@ -1035,7 +1068,7 @@ class BackupPipelineRepository(
             )
 
             val fileName = buildArchiveFileName(0, syntheticPkg, "ext", createdAt)
-            val outputFile = File(outputDir, fileName)
+            val outputFile = reserveUniqueOutputFile(outputDir, fileName).also { reservedOutputFile = it }
             val sourcePaths = listOf(extendedDir.absolutePath)
             val archiveEntries = listOf("extended")
             var lastTotalBytes = extendedDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }.coerceAtLeast(1L)
@@ -1099,6 +1132,7 @@ class BackupPipelineRepository(
                         File(rec.indexPath).exists()
                 }
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
+                    .also { pendingIndexFile = it }
                 val incRes = nativeEngine.createIncrementalBackup(
                     manifestJson = manifest.toJsonString(),
                     sourcePaths = sourcePaths,
@@ -1140,12 +1174,16 @@ class BackupPipelineRepository(
                 finalEncrypted = nativeRes.encrypted || encrypted
             }
 
-            if (!settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists()) {
+            if (cancelFlagFile.exists()) {
+                return@withContext SingleBackupOutcome(cancelled = true)
+            }
+
+            if (!settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
             val ftp = settings.ftpConfig
-            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists()) {
+            if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 runCatching {
                     nativeEngine.ftpUpload(
                         host = ftp.host,
@@ -1169,6 +1207,10 @@ class BackupPipelineRepository(
                 }
             }
 
+            if (cancelFlagFile.exists()) {
+                return@withContext SingleBackupOutcome(cancelled = true)
+            }
+
             val record = ArchiveRecord(
                 id = "ext_${type.name.lowercase()}_$createdAt",
                 packageName = syntheticPkg,
@@ -1189,6 +1231,7 @@ class BackupPipelineRepository(
                 preservesLoginMeta = false,
                 sessionId = sessionId,
                 sessionLabel = sessionLabel,
+                iconPixelGrid = resolvedPixelGrid,
                 includesApk = false,
                 isIncremental = isIncrementalArchive,
                 parentArchiveId = parentArchiveId,
@@ -1199,6 +1242,7 @@ class BackupPipelineRepository(
                 extendedDataType = type
             )
             catalogStore.upsertRecord(record)
+            committed = true
 
             SingleBackupOutcome(
                 record = record,
@@ -1209,7 +1253,19 @@ class BackupPipelineRepository(
         } catch (t: Throwable) {
             SingleBackupOutcome(error = t.message ?: "${type.label}打包失败")
         } finally {
-            stagingRoot.deleteRecursively()
+            // 未提交前取消或失败时，清理残余 .tmp、未完成归档与索引文件。
+            if (!committed) {
+                reservedOutputFile?.let { out ->
+                    runCatching { File("${out.absolutePath}.tmp").delete() }
+                    runCatching { out.delete() }
+                }
+                pendingIndexFile?.let { idx ->
+                    runCatching { File("${idx.absolutePath}.tmp").delete() }
+                    runCatching { idx.delete() }
+                }
+            }
+            releaseOutputFileReservation(reservedOutputFile)
+            runCatching { stagingRoot.deleteRecursively() }
         }
     }
 
@@ -1268,6 +1324,8 @@ class BackupPipelineRepository(
      * @param activeMode 当前选中的运行模式（Root 或无 Root）。
      * @param passphrase 可选解密口令（严禁输出到日志）。
      * @param externalCancelFlag 可选由批量还原任务共享的取消标志文件；为 `null` 时内部创建单次临时取消标记。
+     * @param onExtendedMediaExtracted 可选回调：当扩展数据归档解压至临时目录后、尚未开始写入系统前触发，
+     *   供上层在内存中零落盘采样模糊缩略图帧以驱动解包纸箱动画。
      * @param onProgress 还原进度回调（0f..1f 及实时文案）。
      * @return 还原结果与提示文案。
      */
@@ -1276,6 +1334,7 @@ class BackupPipelineRepository(
         activeMode: BackupMode,
         passphrase: String?,
         externalCancelFlag: File? = null,
+        onExtendedMediaExtracted: (suspend (File) -> Unit)? = null,
         onProgress: (Float, String) -> Unit
     ): RestoreOutcome = withContext(Dispatchers.IO) {
         val archiveFile = File(archive.archivePath)
@@ -1389,8 +1448,17 @@ class BackupPipelineRepository(
                 ?: File(restoreDir, "manifest.json").takeIf { it.exists() }
                     ?.let { ArchiveManifest.fromJsonString(it.readText(Charsets.UTF_8)) }
 
-            // 扩展数据归档：解包后直接交给 ExtendedDataBackupService 恢复对应系统/个人数据
+            // 扩展数据归档：解包后先回调上层执行纯内存模糊缩略图采样（若有），再交给 ExtendedDataBackupService 恢复对应系统/个人数据
             if (archive.isExtendedData && archive.extendedDataType != null) {
+                if (onExtendedMediaExtracted != null && !cancelFlag.exists()) {
+                    try {
+                        onExtendedMediaExtracted(restoreDir)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // 缩略图采样属于纯视觉增强，异常时安全降级，绝不阻断真实数据恢复。
+                    }
+                }
                 val service = extendedDataBackupService
                     ?: return@withContext RestoreOutcome(
                         success = false,

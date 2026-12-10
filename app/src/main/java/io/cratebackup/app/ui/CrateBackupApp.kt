@@ -308,6 +308,7 @@ fun CrateBackupApp(
                                                 shizukuGranted = uiState.shizukuGranted,
                                                 batteryOptimizationIgnored = uiState.batteryOptimizationIgnored,
                                                 onUpdateThemeStyle = viewModel::updateThemeStyle,
+                                                onUpdateShowMediaThumbnailsInAnimation = viewModel::updateShowMediaThumbnailsInAnimation,
                                                 onCheckRoot = viewModel::checkRootStatus,
                                                 onCheckShizuku = viewModel::checkShizukuStatus,
                                                 onRequestShizukuPermission = viewModel::requestShizukuPermission,

@@ -2,6 +2,8 @@ package io.cratebackup.app.ui.animation
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.ui.theme.CrateColors
 import kotlin.math.exp
 
@@ -26,20 +28,44 @@ enum class ChoreographyDirection {
 }
 
 /**
- * 编排队列中的单个应用/归档视觉任务项。
+ * 2.5D 舞台单个扩展媒体视觉帧（用于相册照片/视频的模糊缩略图轮换与实时 4×4 色块驱动）。
  *
- * @property key 唯一键（打包时为 `app.appKey`，恢复或校验时为 `archive.id`）。
+ * 由外层 Compose 界面提前将 Android `Bitmap` 转为 [ImageBitmap] 后注入，保证舞台 `withFrameNanos`
+ * 帧循环与 Canvas 绘制期间零位图转换和零堆内存分配。
+ *
+ * @property imageBitmap 隐私模糊处理后的缩略图位图；非媒体类型、开关关闭或尚未解压出媒体时为 `null`。
+ * @property pixelGrid 从该帧提取的 4×4（16 格行优先）不透明 ARGB 像素色阵。
+ * @property isVideo 该帧是否来自视频关键帧（用于在预览框右下角绘制播放三角角标）。
+ * @property sourceLabel 可选的帧来源语义标签。
+ */
+data class ChoreographyVisualFrame(
+    val imageBitmap: ImageBitmap? = null,
+    val pixelGrid: List<Int> = emptyList(),
+    val isVideo: Boolean = false,
+    val sourceLabel: String = ""
+)
+
+/**
+ * 编排队列中的单个应用/归档/扩展数据视觉任务项。
+ *
+ * @property key 唯一键（打包应用为 `app.appKey`，打包扩展数据为 `"0:ext.<type>"`，恢复或校验时为 `archive.id`）。
  * @property label 展示名称。
- * @property iconPixelGrid 真实应用图标提取的 4×4（16 色）ARGB 像素网格。
- * @property accentColors 备用应用高亮色板。
+ * @property iconPixelGrid 真实应用图标或扩展数据专属 4×4（16 色）ARGB 像素网格。
+ * @property accentColors 备用应用或扩展数据高亮色板。
  * @property isFastLane 是否归属于 `<100MB` 小应用并行快车道（默认 `false` 以保持向后兼容）。
+ * @property extendedDataType 若为扩展数据项，指示对应的 [ExtendedDataType]；普通应用为 `null`。
+ * @property isVideo 是否为视频类媒体项（用于在预览框右下角叠加播放角标）。
+ * @property visualFrames 可选的多张隐私模糊缩略图视觉帧列表，在切片与重建阶段自动平滑轮换。
  */
 data class ChoreographyItem(
     val key: String,
     val label: String,
     val iconPixelGrid: List<Int>,
     val accentColors: List<Int>,
-    val isFastLane: Boolean = false
+    val isFastLane: Boolean = false,
+    val extendedDataType: ExtendedDataType? = null,
+    val isVideo: Boolean = false,
+    val visualFrames: List<ChoreographyVisualFrame> = emptyList()
 )
 
 /**
@@ -222,6 +248,36 @@ class ChoreographyQueueState(
     var xrayScanProgress: Float = 0f
         private set
 
+    /** 当前主线任务项正在展示的隐私模糊缩略图位图（无缩略图时为 `null`）。 */
+    var currentVisualBitmap: ImageBitmap? = null
+        private set
+
+    /** 当前主线任务项或当前视觉帧是否为视频类型（用于绘制播放角标）。 */
+    var currentIsVideo: Boolean = false
+        private set
+
+    /** 当前主线任务项的扩展数据类型（普通应用为 `null`）。 */
+    var currentExtendedType: ExtendedDataType? = null
+        private set
+
+    /** 当前主线任务项的显示名称（用于舞台顶部扩展数据类别提示）。 */
+    var currentItemLabel: String = ""
+        private set
+
+    /** 当前主线多帧视觉轮换的帧索引（`0..visualFrames.lastIndex`）。 */
+    var currentVisualFrameIndex: Int = 0
+        private set
+
+    /** 当前主线任务项可用的视觉帧总数。 */
+    var currentVisualFrameCount: Int = 0
+        private set
+
+    /** 多张模糊缩略图自动轮换的累计计时器（秒）。 */
+    private var frameCarouselElapsedSec: Float = 0f
+
+    /** 已绑定到当前主线项的视觉帧列表引用，用于检测后台异步采样或解压后的动态更新。 */
+    private var boundVisualFramesRef: List<ChoreographyVisualFrame>? = null
+
     /** 主线待处理项在 `items` 中的索引序列。 */
     private var mainItemIndices: IntArray = IntArray(0)
 
@@ -320,6 +376,10 @@ class ChoreographyQueueState(
         phaseT = 1f
         boxImpactT = 1f
         xrayScanProgress = 1f
+        currentVisualBitmap = null
+        currentVisualFrameCount = 0
+        currentVisualFrameIndex = 0
+        boundVisualFramesRef = null
         outgoingBox.active = false
         outgoingBox.progress = 1f
         for (i in 0 until FAST_LANE_CAPACITY) {
@@ -436,6 +496,9 @@ class ChoreographyQueueState(
             val item = items[itemIdx]
             if (boundItemKey != item.key) {
                 startMainItem(item, failedKeys)
+            } else {
+                // 同一主线项在打包采样完成或恢复解压出媒体后，实时同步最新视觉帧并驱动多图轮换。
+                syncAndRotateVisualFrames(dtSec = dtSec, item = item)
             }
             hasNextMainItem = mainCursor + 1 < mainItemIndices.size
 
@@ -664,13 +727,13 @@ class ChoreographyQueueState(
         phaseT = 0f
         boxImpactT = 0f
         xrayScanProgress = 0f
+        frameCarouselElapsedSec = 0f
+        currentVisualFrameIndex = 0
+        boundVisualFramesRef = item.visualFrames
         currentItemCorrupted = item.key in failedKeys
         sliceSystem.reset()
 
-        val palette = resolveIconGridColors(item.iconPixelGrid, item.accentColors)
-        for (i in 0 until 16) {
-            iconCellColors[i] = palette[i]
-        }
+        applyVisualFrame(item = item, frameIndex = 0, syncCubeColors = false)
 
         when (direction) {
             ChoreographyDirection.BACKUP -> {
@@ -681,16 +744,124 @@ class ChoreographyQueueState(
 
             ChoreographyDirection.RESTORE -> {
                 phase = ChoreographyPhase.RESTORE_ARRIVE_UNSEAL
-                cubeState.fillFromIconGrid(palette, palette)
+                fillCubeFromCurrentIconColors()
                 for (i in 0 until 16) iconCellAlpha[i] = 0.10f
             }
 
             ChoreographyDirection.VERIFY -> {
                 phase = ChoreographyPhase.VERIFY_ARRIVE
                 // 质检透视时直接预填满箱内 4×4×4 体素矩阵，供 X 光扫描门架逐层透视高亮。
-                cubeState.fillFromIconGrid(palette, palette)
+                fillCubeFromCurrentIconColors()
                 for (i in 0 until 16) iconCellAlpha[i] = 1f
             }
+        }
+    }
+
+    /**
+     * 同步主线当前项的动态视觉帧并在切片/重建阶段按固定节拍平滑轮换多张模糊缩略图。
+     *
+     * 当后台异步采样完成或恢复归档解压出真实媒体后，[item.visualFrames] 引用会发生变化；
+     * 本方法会立即切换当前缩略图与 4×4 色块，并同步刷新 4×4×4 亚克力立方体体素配色。
+     *
+     * @param dtSec 帧间隔（秒）。
+     * @param item 当前主线视觉任务项。
+     */
+    private fun syncAndRotateVisualFrames(dtSec: Float, item: ChoreographyItem) {
+        val frames = item.visualFrames
+        val inShowcasePhase = phase == ChoreographyPhase.BACKUP_SLICE ||
+            phase == ChoreographyPhase.RESTORE_RECONSTRUCT
+        val shouldSyncCube = inShowcasePhase ||
+            phase == ChoreographyPhase.RESTORE_ARRIVE_UNSEAL ||
+            phase == ChoreographyPhase.RESTORE_UNBOX_LEAP
+
+        // 后台动态注入或清空视觉帧时，立即刷新当前帧与色阵，避免等待下一项。
+        if (frames !== boundVisualFramesRef) {
+            boundVisualFramesRef = frames
+            val safeIdx = if (frames.isEmpty()) 0 else currentVisualFrameIndex.coerceIn(0, frames.lastIndex)
+            applyVisualFrame(item = item, frameIndex = safeIdx, syncCubeColors = shouldSyncCube)
+        }
+
+        // 仅在切片与恢复重建阶段轮换多张模糊缩略图，使飞出切片与立方体色块随缩略图实时变化。
+        if (inShowcasePhase && frames.size > 1) {
+            frameCarouselElapsedSec += dtSec
+            if (frameCarouselElapsedSec >= VISUAL_FRAME_ROTATE_INTERVAL_SEC) {
+                frameCarouselElapsedSec -= VISUAL_FRAME_ROTATE_INTERVAL_SEC
+                val nextIdx = (currentVisualFrameIndex + 1) % frames.size
+                applyVisualFrame(item = item, frameIndex = nextIdx, syncCubeColors = true)
+            }
+        }
+    }
+
+    /**
+     * 将指定索引的视觉帧零分配应用到当前主线状态（模糊位图、视频标识、4×4 色块及可选体素立方体着色）。
+     *
+     * @param item 当前主线任务项。
+     * @param frameIndex 目标视觉帧索引。
+     * @param syncCubeColors 是否同步更新 4×4×4 亚克力立方体体素颜色以响应当前缩略图色阵。
+     */
+    private fun applyVisualFrame(
+        item: ChoreographyItem,
+        frameIndex: Int,
+        syncCubeColors: Boolean
+    ) {
+        val frames = item.visualFrames
+        val frame = frames.getOrNull(frameIndex)
+        currentVisualFrameIndex = if (frames.isEmpty()) 0 else frameIndex.coerceIn(0, frames.lastIndex)
+        currentVisualFrameCount = frames.size
+        currentVisualBitmap = frame?.imageBitmap
+        currentIsVideo = (frame?.isVideo == true) || item.isVideo
+        currentExtendedType = item.extendedDataType
+        currentItemLabel = item.label
+
+        val activeGrid = if (frame != null && frame.pixelGrid.size >= 16) {
+            frame.pixelGrid
+        } else {
+            item.iconPixelGrid
+        }
+        applyIconGridColorsInPlace(grid = activeGrid, accents = item.accentColors)
+
+        if (syncCubeColors) {
+            // 原地刷新 64 枚体素色值，零分配使 4×4×4 亚克力立方体随轮换缩略图的真实 4×4 色块平滑变色。
+            for (i in 0 until AcrylicVoxelCubeState.TOTAL_VOXELS) {
+                cubeState.colors[i] = iconCellColors[i % 16]
+            }
+        }
+    }
+
+    /**
+     * 使用当前 [iconCellColors] 16 色网格原地填满 4×4×4 亚克力立方体（零临时集合分配）。
+     */
+    private fun fillCubeFromCurrentIconColors() {
+        val palette = ArrayList<Color>(16)
+        for (i in 0 until 16) {
+            palette.add(iconCellColors[i])
+        }
+        cubeState.fillFromIconGrid(palette, palette)
+    }
+
+    /**
+     * 将 4×4 像素色阵或备用高亮色板原地写入 [iconCellColors]，彻底避免帧循环内堆分配。
+     *
+     * @param grid 16 格行优先 ARGB 整数色阵。
+     * @param accents 备用高亮色板。
+     */
+    private fun applyIconGridColorsInPlace(grid: List<Int>, accents: List<Int>) {
+        if (grid.size >= 16) {
+            for (idx in 0 until 16) {
+                iconCellColors[idx] = Color(grid[idx]).copy(alpha = 1f)
+            }
+            return
+        }
+        if (accents.isNotEmpty()) {
+            val size = accents.size
+            for (idx in 0 until 16) {
+                iconCellColors[idx] = Color(accents[idx % size]).copy(alpha = 1f)
+            }
+            return
+        }
+        val defaults = AcrylicVoxelCubeState.DEFAULT_PALETTE
+        for (idx in 0 until 16) {
+            iconCellColors[idx] = defaults[idx % defaults.size]
         }
     }
 
@@ -1007,5 +1178,8 @@ class ChoreographyQueueState(
     companion object {
         /** 并行快车道最大同屏通道数（与后台 3 路小应用线程池一一对应）。 */
         const val FAST_LANE_CAPACITY: Int = 3
+
+        /** 多张隐私模糊缩略图在切片/重建阶段的自动轮换间隔（秒）。 */
+        const val VISUAL_FRAME_ROTATE_INTERVAL_SEC: Float = 0.42f
     }
 }

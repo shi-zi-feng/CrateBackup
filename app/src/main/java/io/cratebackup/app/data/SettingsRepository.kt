@@ -257,6 +257,19 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * 更新打包与解包动画是否显示经隐私模糊处理后的真实照片/视频缩略图。
+     *
+     * 缩略图全程在内存采样且不写入磁盘；关闭后动画舞台与队列卡片将回退为对应扩展类型的专属图标与配色网格。
+     *
+     * @param enabled `true` 表示开启模糊缩略图展示，`false` 表示仅展示专属图标与配色网格。
+     */
+    suspend fun updateShowMediaThumbnailsInAnimation(enabled: Boolean) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_SHOW_MEDIA_THUMBNAILS_IN_ANIMATION] = enabled
+        }
+    }
+
+    /**
      * 更新本地归档目录路径及可选 SAF 目录树 URI。
      *
      * @param dirPath 本地输出目录路径；若为空白则回退到默认目录。
@@ -374,7 +387,8 @@ class SettingsRepository(private val context: Context) {
             cdcDedupeEnabled = prefs[KEY_CDC_DEDUPE_ENABLED] ?: false,
             scheduleConfig = scheduleConfig,
             keepAliveConfig = keepAliveConfig,
-            cloudConfig = cloudConfig
+            cloudConfig = cloudConfig,
+            showMediaThumbnailsInAnimation = prefs[KEY_SHOW_MEDIA_THUMBNAILS_IN_ANIMATION] ?: true
         )
     }
 
@@ -409,5 +423,7 @@ class SettingsRepository(private val context: Context) {
         private val KEY_CLOUD_PASSWORD_B64 = stringPreferencesKey("cloud_password_b64")
         private val KEY_CLOUD_REMOTE_PATH = stringPreferencesKey("cloud_remote_path")
         private val KEY_CLOUD_USE_TLS = booleanPreferencesKey("cloud_use_tls")
+        private val KEY_SHOW_MEDIA_THUMBNAILS_IN_ANIMATION =
+            booleanPreferencesKey("show_media_thumbnails_in_animation")
     }
 }

@@ -29,21 +29,30 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -186,12 +195,25 @@ fun BackupStageCanvas(
     val queue = remember(direction) { ChoreographyQueueState(direction) }
     val scratch = remember { IsoDrawScratch() }
     val emptyCubeState = remember { AcrylicVoxelCubeState() }
+    val previewClipPath = remember { Path() }
+    val playBadgePath = remember { Path() }
     var frameTick by remember { mutableIntStateOf(0) }
+    var activeExtendedBadge by remember { mutableStateOf<String?>(null) }
+
+    // 统计所有视觉项当前可用的模糊帧总数，确保后台异步采样或解压出媒体后立刻唤醒舞台同步刷新。
+    val totalVisualFrameCount = remember(items) {
+        var count = 0
+        for (i in items.indices) {
+            count += items[i].visualFrames.size
+        }
+        count
+    }
 
     // 仅在队列活跃或尚未收敛时运行 withFrameNanos，完成后自动退出实现零空闲唤醒。
     LaunchedEffect(
         direction,
         items.size,
+        totalVisualFrameCount,
         completedKeys.size,
         failedKeys.size,
         liveChunkIndex,
@@ -213,6 +235,7 @@ fun BackupStageCanvas(
             queue.visuallyCompletedCount,
             queue.phase == ChoreographyPhase.ALL_DONE
         )
+        activeExtendedBadge = buildExtendedStageBadge(queue)
         frameTick++
 
         if (queue.isSettled()) return@LaunchedEffect
@@ -221,6 +244,7 @@ fun BackupStageCanvas(
         var lastReportedKey: String? = null
         var lastReportedCount = -1
         var lastReportedDone = false
+        var lastReportedBadge = activeExtendedBadge
 
         while (true) {
             withFrameNanos { frameNanos ->
@@ -246,6 +270,13 @@ fun BackupStageCanvas(
                         lastReportedCount = vCount
                         lastReportedDone = vDone
                         latestCallback(vKey, vCount, vDone)
+                    }
+
+                    // 仅在扩展类别或轮换帧序号变化时更新角标文案，避免 60/120fps 触发外层重组。
+                    val nextBadge = buildExtendedStageBadge(queue)
+                    if (nextBadge != lastReportedBadge) {
+                        lastReportedBadge = nextBadge
+                        activeExtendedBadge = nextBadge
                     }
                 }
                 lastNanos = frameNanos
@@ -338,7 +369,12 @@ fun BackupStageCanvas(
                     isLaserActive = phase == ChoreographyPhase.BACKUP_SLICE ||
                         phase == ChoreographyPhase.RESTORE_RECONSTRUCT,
                     cardBg = iconCardBg,
-                    cardBorder = iconCardBorder
+                    cardBorder = iconCardBorder,
+                    visualBitmap = queue.currentVisualBitmap,
+                    isVideo = queue.currentIsVideo,
+                    extendedDataType = queue.currentExtendedType,
+                    previewClipPath = previewClipPath,
+                    playBadgePath = playBadgePath
                 )
             }
 
@@ -579,6 +615,70 @@ fun BackupStageCanvas(
                 scratch = scratch
             )
         }
+
+        // 扩展数据活跃期间在舞台左上角叠加轻量类别徽标（含模糊缩略图轮换序号，适配四态主题）。
+        val badgeText = activeExtendedBadge
+        if (badgeText != null) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colorScheme.surfaceContainerHigh.copy(alpha = 0.90f))
+                    .border(
+                        width = if (isMd3) 1.dp else 1.5.dp,
+                        color = if (isMd3) colorScheme.outlineVariant else semantics.borderColor,
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                val badgeDotColor = queue.currentExtendedType?.let { type ->
+                    Color(ExtendedAnimationVisualProvider.visualSpec(type).primaryColor)
+                } ?: CrateColors.LaserCyan
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(badgeDotColor)
+                )
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = colorScheme.onSurface,
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 11.sp
+                    )
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 为当前舞台正在演示的扩展数据项生成左上角轻量提示徽标文案。
+ *
+ * 仅在打包切片与恢复重建等视觉展示阶段返回文案；普通应用或空闲/完成态返回 `null`。
+ *
+ * @param queue 2.5D 流水线编排状态机。
+ * @return 扩展数据类别徽标文案（多帧模糊缩略图时附带轮换序号），不适用时返回 `null`。
+ */
+private fun buildExtendedStageBadge(queue: ChoreographyQueueState): String? {
+    val extType = queue.currentExtendedType ?: return null
+    val activePhase = queue.phase == ChoreographyPhase.BACKUP_SLICE ||
+        queue.phase == ChoreographyPhase.BACKUP_PACK_LEAP ||
+        queue.phase == ChoreographyPhase.RESTORE_ARRIVE_UNSEAL ||
+        queue.phase == ChoreographyPhase.RESTORE_UNBOX_LEAP ||
+        queue.phase == ChoreographyPhase.RESTORE_RECONSTRUCT
+    if (!activePhase) return null
+
+    val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
+    val frameCount = queue.currentVisualFrameCount
+    return if (queue.currentVisualBitmap != null && frameCount > 1) {
+        "${spec.badgeLabel} · ${queue.currentVisualFrameIndex + 1}/$frameCount"
+    } else {
+        spec.badgeLabel
     }
 }
 
@@ -820,17 +920,29 @@ private fun drawXrayPortalFront(
 }
 
 /**
- * 在舞台顶部绘制实时 4×4 真实应用图标像素切片网格与青色激光扫描线。
+ * 在舞台顶部绘制实时 4×4 预览框与青色激光扫描线（支持真实应用图标色阵、扩展数据专属色阵与隐私模糊缩略图切片遮罩）。
+ *
+ * 渲染规则（零逐帧堆分配）：
+ * - 当 [visualBitmap] 非空时，在圆角预览框内裁剪绘制隐私模糊缩略图，并在其上叠加 4×4 网格切片遮罩
+ *   （已被切走的像素格按 `1f - cellAlpha` 平滑变暗/淡出，并绘制轻质网格分隔线）。
+ * - 当 [visualBitmap] 为空时，绘制 4×4 亚克力像素色块（扩展数据使用专属配色 4×4 网格，避免空白或杂色）。
+ * - 当 [isVideo] 为 `true` 时，在预览框右下角叠加高对比度圆形深色底板与白色播放三角角标。
+ * - 当 [extendedDataType] 非空且无缩略图时，在右下角叠加该扩展类型的专属圆点徽标。
  *
  * @param drawScope Canvas 绘制作用域。
- * @param centerX 图标网格中心 X。
- * @param centerY 图标网格中心 Y。
+ * @param centerX 预览框中心 X。
+ * @param centerY 预览框中心 Y。
  * @param cellColors 16 格像素颜色数组。
  * @param cellAlpha 16 格像素可见度数组。
  * @param elapsedSec 舞台累计秒数。
  * @param isLaserActive 是否显示青色激光扫描光束。
  * @param cardBg 图标卡片底座背景色（适配四态主题）。
  * @param cardBorder 图标卡片边框色（适配四态主题）。
+ * @param visualBitmap 可选的隐私模糊缩略图位图。
+ * @param isVideo 是否为视频类媒体项（显示播放三角角标）。
+ * @param extendedDataType 当前项扩展数据类型（普通应用为 `null`）。
+ * @param previewClipPath 复用的缩略图圆角裁剪路径（避免逐帧分配）。
+ * @param playBadgePath 复用的视频播放三角路径（避免逐帧分配）。
  */
 private fun drawLiveIconPixelGrid(
     drawScope: DrawScope,
@@ -841,7 +953,12 @@ private fun drawLiveIconPixelGrid(
     elapsedSec: Float,
     isLaserActive: Boolean,
     cardBg: Color,
-    cardBorder: Color
+    cardBorder: Color,
+    visualBitmap: ImageBitmap? = null,
+    isVideo: Boolean = false,
+    extendedDataType: ExtendedDataType? = null,
+    previewClipPath: Path = Path(),
+    playBadgePath: Path = Path()
 ) {
     val w = drawScope.size.width
     val h = drawScope.size.height
@@ -859,29 +976,79 @@ private fun drawLiveIconPixelGrid(
         cornerRadius = CornerRadius(12f, 12f)
     )
 
-    // 4×4 真实图标像素方块。
-    for (row in 0 until 4) {
-        for (col in 0 until 4) {
-            val idx = row * 4 + col
-            val cx = left + pad + col * (cellSize + pad)
-            val cy = top + pad + row * (cellSize + pad)
-            val alpha = cellAlpha[idx].coerceIn(0.08f, 1f)
-            val color = cellColors[idx]
+    if (visualBitmap != null) {
+        // 1. 存在隐私模糊缩略图：在圆角区域内绘制真实模糊缩略图，并叠加 4×4 网格切片遮罩。
+        val innerLeft = left + pad
+        val innerTop = top + pad
+        val innerSize = (gridSize - pad * 2f).coerceAtLeast(4f)
+        val sliceStep = innerSize / 4f
 
-            drawScope.drawRoundRect(
-                color = color.copy(alpha = alpha),
-                topLeft = Offset(cx, cy),
-                size = Size(cellSize, cellSize),
-                cornerRadius = CornerRadius(3f, 3f)
+        previewClipPath.reset()
+        previewClipPath.addRoundRect(
+            RoundRect(
+                rect = Rect(innerLeft, innerTop, innerLeft + innerSize, innerTop + innerSize),
+                cornerRadius = CornerRadius(8f, 8f)
             )
-            // 迷你亚克力高光点。
-            if (alpha > 0.45f) {
-                drawScope.drawRoundRect(
-                    color = Color.White.copy(alpha = 0.35f * alpha),
-                    topLeft = Offset(cx + 1.5f, cy + 1.5f),
-                    size = Size(cellSize * 0.45f, cellSize * 0.25f),
-                    cornerRadius = CornerRadius(1.5f, 1.5f)
+        )
+        drawScope.clipPath(previewClipPath) {
+            drawImage(
+                image = visualBitmap,
+                dstOffset = IntOffset(innerLeft.roundToInt(), innerTop.roundToInt()),
+                dstSize = IntSize(
+                    innerSize.roundToInt().coerceAtLeast(1),
+                    innerSize.roundToInt().coerceAtLeast(1)
                 )
+            )
+
+            // 逐格叠加 4×4 切片遮罩：已切走的格子淡出/变暗，未切走格子保留模糊图与轻网格线。
+            for (row in 0 until 4) {
+                for (col in 0 until 4) {
+                    val idx = row * 4 + col
+                    val cx = innerLeft + col * sliceStep
+                    val cy = innerTop + row * sliceStep
+                    val alpha = cellAlpha[idx].coerceIn(0.08f, 1f)
+                    val dimAlpha = (1f - alpha).coerceIn(0f, 0.82f)
+                    if (dimAlpha > 0.04f) {
+                        drawRect(
+                            color = cardBg.copy(alpha = dimAlpha),
+                            topLeft = Offset(cx, cy),
+                            size = Size(sliceStep, sliceStep)
+                        )
+                    }
+                    drawRect(
+                        color = Color.White.copy(alpha = 0.28f * alpha),
+                        topLeft = Offset(cx, cy),
+                        size = Size(sliceStep, sliceStep),
+                        style = Stroke(width = 1.1f)
+                    )
+                }
+            }
+        }
+    } else {
+        // 2. 无缩略图：绘制 4×4 真实应用图标或扩展数据专属配色像素方块。
+        for (row in 0 until 4) {
+            for (col in 0 until 4) {
+                val idx = row * 4 + col
+                val cx = left + pad + col * (cellSize + pad)
+                val cy = top + pad + row * (cellSize + pad)
+                val alpha = cellAlpha[idx].coerceIn(0.08f, 1f)
+                val color = cellColors[idx]
+
+                drawScope.drawRoundRect(
+                    color = color.copy(alpha = alpha),
+                    topLeft = Offset(cx, cy),
+                    size = Size(cellSize, cellSize),
+                    cornerRadius = CornerRadius(3f, 3f)
+                )
+                // 迷你亚克力高光点。
+                if (alpha > 0.45f) {
+                    drawScope.drawRoundRect(
+                        color = Color.White.copy(alpha = 0.35f * alpha),
+                        topLeft = Offset(cx + 1.5f, cy + 1.5f),
+                        size = Size(cellSize * 0.45f, cellSize * 0.25f),
+                        cornerRadius = CornerRadius(1.5f, 1.5f)
+                    )
+                }
             }
         }
     }
@@ -894,6 +1061,49 @@ private fun drawLiveIconPixelGrid(
         cornerRadius = CornerRadius(12f, 12f),
         style = Stroke(width = 2.2f)
     )
+
+    // 视频类型在预览框右下角叠加精致播放三角角标；非视频扩展数据（无图时）叠加专属色徽标点。
+    if (isVideo) {
+        val badgeRadius = (gridSize * 0.19f).coerceIn(9f, 14f)
+        val badgeCenterX = left + gridSize - badgeRadius * 0.72f
+        val badgeCenterY = top + gridSize - badgeRadius * 0.72f
+        drawScope.drawCircle(
+            color = Color(0xD91A1C22),
+            radius = badgeRadius,
+            center = Offset(badgeCenterX, badgeCenterY)
+        )
+        drawScope.drawCircle(
+            color = Color.White.copy(alpha = 0.92f),
+            radius = badgeRadius,
+            center = Offset(badgeCenterX, badgeCenterY),
+            style = Stroke(width = 1.6f)
+        )
+        val triR = badgeRadius * 0.48f
+        playBadgePath.reset()
+        playBadgePath.moveTo(badgeCenterX - triR * 0.55f, badgeCenterY - triR * 0.85f)
+        playBadgePath.lineTo(badgeCenterX + triR * 0.95f, badgeCenterY)
+        playBadgePath.lineTo(badgeCenterX - triR * 0.55f, badgeCenterY + triR * 0.85f)
+        playBadgePath.close()
+        drawScope.drawPath(path = playBadgePath, color = Color.White)
+    } else if (extendedDataType != null && visualBitmap == null) {
+        val spec = ExtendedAnimationVisualProvider.visualSpec(extendedDataType)
+        val dotRadius = (gridSize * 0.13f).coerceIn(6f, 9.5f)
+        val dotCenter = Offset(
+            x = left + gridSize - dotRadius * 0.75f,
+            y = top + gridSize - dotRadius * 0.75f
+        )
+        drawScope.drawCircle(
+            color = Color(spec.primaryColor),
+            radius = dotRadius,
+            center = dotCenter
+        )
+        drawScope.drawCircle(
+            color = cardBorder,
+            radius = dotRadius,
+            center = dotCenter,
+            style = Stroke(width = 1.6f)
+        )
+    }
 
     // 活跃扫描/重建时的青色激光切割光束。
     if (isLaserActive) {

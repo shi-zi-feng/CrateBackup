@@ -78,13 +78,38 @@ impl std::error::Error for CoreError {}
 impl From<std::io::Error> for CoreError {
     /// 将标准库 `std::io::Error` 转换为 `CoreError::Io`。
     ///
-    /// 若底层错误包装了 `CoreError::Cancelled`，则保留取消语义以免误判为普通 I/O 异常。
+    /// 若底层错误包装了 `CoreError::Cancelled`（使用非 `Interrupted` 的 `ErrorKind::Other` 以避免被
+    /// `std::io::copy` / `read_exact` 误当作 `EINTR` 无限重试），则保留取消语义以免误判为普通 I/O 异常。
     fn from(err: std::io::Error) -> Self {
-        if err.kind() == std::io::ErrorKind::Interrupted && err.to_string() == "cancelled" {
+        if is_io_cancelled_error(&err) {
             return CoreError::Cancelled;
         }
         CoreError::Io(err.to_string())
     }
+}
+
+/// 构造用于中断流式 `Read`/`Write` 管线的标准取消 I/O 错误。
+///
+/// 必须使用 `std::io::ErrorKind::Other` 而非 `ErrorKind::Interrupted`：
+/// Rust 标准库 `std::io::copy` 与 `Read::read_exact` 会对 `ErrorKind::Interrupted` 无限重试，
+/// 若取消错误返回 `Interrupted` 将导致 `tar::Builder::append_data` 在取消瞬间陷入死循环。
+pub(crate) fn io_cancelled_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, CoreError::Cancelled)
+}
+
+/// 判断 `std::io::Error` 是否表示由用户取消信号触发的中断。
+///
+/// 优先通过错误载荷 `downcast_ref::<CoreError>()` 精准识别，同时兼容旧版字符串标记。
+pub(crate) fn is_io_cancelled_error(err: &std::io::Error) -> bool {
+    if err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<CoreError>())
+        .is_some_and(CoreError::is_cancelled)
+    {
+        return true;
+    }
+    (err.kind() == std::io::ErrorKind::Other || err.kind() == std::io::ErrorKind::Interrupted)
+        && err.to_string() == "cancelled"
 }
 
 impl From<std::string::FromUtf8Error> for CoreError {

@@ -244,6 +244,11 @@ class DualTrackBackupScheduler(
          * 执行单个应用的完整生命周期：登记活跃态、运行打包体、隔离异常、落账终态并通知进度。
          */
         suspend fun runSingleTask(app: AppItem, track: BackupTrack) {
+            // 在进入活跃态前再次复核取消信号，避免并发队列刚取出任务瞬间取消已生效仍启动新打包。
+            if (isCancelledNow() || !currentCoroutineContext().isActive) {
+                sharedCancelled.set(true)
+                return
+            }
             val key = app.appKey
             val itemIndex = appIndexByKey[key] ?: 1
 
@@ -260,6 +265,8 @@ class DualTrackBackupScheduler(
             var outcome: SingleBackupOutcome? = null
             try {
                 outcome = taskRunner(app, itemIndex, track) { state ->
+                    // 每次进度上报都同步刷新共享取消标记，确保另一条轨道与 UI 立即感知取消态。
+                    isCancelledNow()
                     val fraction = state.progressFraction.coerceIn(0f, 1f)
                     synchronized(stateLock) {
                         val previous = inProgressFractions[key] ?: 0f

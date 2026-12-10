@@ -453,6 +453,137 @@ mod tests {
         );
     }
 
+    /// 验证在大文件（如 APK）流式打包中途写入取消标志时，`tar::Builder::append_data` 会立即中止而不陷入
+    /// `ErrorKind::Interrupted` 死循环，返回 `CoreError::Cancelled` 且彻底清理 `.tmp` 与目标归档。
+    ///
+    /// 回归风险：防止 `FileProgressReader::read` 返回 `ErrorKind::Interrupted` 被 `std::io::copy` 无限重试，
+    /// 导致用户点击取消后永久卡在「正在安全取消并清理临时文件...」。
+    #[test]
+    fn test_mid_stream_apk_cancellation_aborts_immediately_and_cleans_temp() {
+        struct CancelOnFirstProgress {
+            cancel_flag: std::path::PathBuf,
+            triggered: bool,
+        }
+        impl ProgressCallback for CancelOnFirstProgress {
+            fn on_progress(
+                &mut self,
+                chunk_index: i32,
+                _total_chunks: i32,
+                bytes_processed: u64,
+                _total_bytes: u64,
+                _speed_bytes_per_sec: u64,
+            ) {
+                if !self.triggered && (chunk_index >= 1 || bytes_processed > 0) {
+                    self.triggered = true;
+                    fs::write(&self.cancel_flag, b"cancel").expect("write mid-stream cancel flag");
+                }
+            }
+        }
+
+        let temp = TempDir::new().expect("tempdir");
+        // 构造 6 MiB 模拟 APK，确保打包进入多轮 FileProgressReader::read 流式复制阶段
+        let big_apk = temp.path().join("base.apk");
+        let payload = vec![0x5Au8; 6 * 1024 * 1024];
+        fs::write(&big_apk, &payload).expect("write big apk");
+
+        let archive_path = temp.path().join("mid_cancel.cbak");
+        let tmp_path = temp.path().join("mid_cancel.cbak.tmp");
+        let cancel_flag = temp.path().join("mid_cancel.flag");
+        let mut cb = CancelOnFirstProgress {
+            cancel_flag: cancel_flag.clone(),
+            triggered: false,
+        };
+
+        let err = create_backup(
+            r#"{"package":"io.cratebackup.midcancel"}"#,
+            &[big_apk.to_string_lossy().into_owned()],
+            &["apks/base.apk".to_string()],
+            &archive_path.to_string_lossy(),
+            1,
+            None,
+            &cancel_flag.to_string_lossy(),
+            &mut cb,
+        )
+        .expect_err("mid-stream cancelled backup must return Cancelled");
+
+        assert!(cb.triggered, "cancel flag must have been triggered mid-stream");
+        assert!(err.is_cancelled(), "expected CoreError::Cancelled, got {:?}", err);
+        assert!(!tmp_path.exists(), "temp file must be deleted after mid-stream cancel");
+        assert!(!archive_path.exists(), "final archive must not exist after mid-stream cancel");
+    }
+
+    /// 验证归档解包恢复中途写入取消标志时，`TrackingReader::read` 会立即中止且返回 `CoreError::Cancelled`。
+    ///
+    /// 回归风险：防止恢复阶段因 `ErrorKind::Interrupted` 被 `zstd`/`tar` 无限重试而卡死。
+    #[test]
+    fn test_mid_stream_restore_cancellation_aborts_immediately() {
+        struct CancelOnRestoreProgress {
+            cancel_flag: std::path::PathBuf,
+            triggered: bool,
+        }
+        impl ProgressCallback for CancelOnRestoreProgress {
+            fn on_progress(
+                &mut self,
+                chunk_index: i32,
+                _total_chunks: i32,
+                _bytes_processed: u64,
+                _total_bytes: u64,
+                _speed_bytes_per_sec: u64,
+            ) {
+                if !self.triggered && chunk_index >= 1 {
+                    self.triggered = true;
+                    fs::write(&self.cancel_flag, b"cancel").expect("write restore cancel flag");
+                }
+            }
+        }
+
+        let temp = TempDir::new().expect("tempdir");
+        let big_apk = temp.path().join("base.apk");
+        // 使用伪随机高熵字节使归档体积足够触发多次流式解码读取
+        let mut payload = vec![0u8; 4 * 1024 * 1024];
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for chunk in payload.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        fs::write(&big_apk, &payload).expect("write random apk");
+
+        let archive_path = temp.path().join("restore_src.cbak");
+        let mut noop = NoopProgressCallback;
+        create_backup(
+            r#"{"package":"io.cratebackup.restorecancel"}"#,
+            &[big_apk.to_string_lossy().into_owned()],
+            &["apks/base.apk".to_string()],
+            &archive_path.to_string_lossy(),
+            1,
+            None,
+            "",
+            &mut noop,
+        )
+        .expect("create archive for restore cancel test");
+
+        let restore_dir = temp.path().join("restored");
+        let cancel_flag = temp.path().join("restore_cancel.flag");
+        let mut cb = CancelOnRestoreProgress {
+            cancel_flag: cancel_flag.clone(),
+            triggered: false,
+        };
+
+        let err = restore_backup(
+            &archive_path.to_string_lossy(),
+            &restore_dir.to_string_lossy(),
+            None,
+            &cancel_flag.to_string_lossy(),
+            &mut cb,
+        )
+        .expect_err("mid-stream cancelled restore must return Cancelled");
+
+        assert!(cb.triggered, "restore cancel flag must have been triggered mid-stream");
+        assert!(err.is_cancelled(), "expected CoreError::Cancelled, got {:?}", err);
+    }
+
     /// 验证预压缩占比启发式与多线程 zstd 256 KiB 缓冲流式打包/校验/恢复的正确性。
     ///
     /// 回归风险：已压缩 `.apk`/`.so` 占比 ≥ 80% 时未降级导致 CPU 空转，或可压缩数据占比较高时

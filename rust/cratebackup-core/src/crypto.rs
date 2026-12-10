@@ -23,7 +23,7 @@ use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
 
-use crate::error::{CoreError, CoreResult};
+use crate::error::{is_io_cancelled_error, CoreError, CoreResult};
 
 /// CBK1 归档魔数前缀。
 pub const CBK1_MAGIC: [u8; 4] = *b"CBK1";
@@ -110,12 +110,21 @@ impl ArchiveHeader {
 
     /// 从输入流读取并校验 CBK1 头部。
     ///
-    /// 若魔数不匹配、保留标志位非零或文件提前结束，返回 `CoreError::InvalidArchive`。
+    /// 若魔数不匹配、保留标志位非零或文件提前结束，返回 `CoreError::InvalidArchive`；
+    /// 若底层流因用户取消而中断，保留 `CoreError::Cancelled` 语义。
     pub fn read_from<R: Read>(reader: &mut R) -> CoreResult<Self> {
+        let map_header_err = |err: io::Error, msg: &str| -> CoreError {
+            if is_io_cancelled_error(&err) {
+                CoreError::Cancelled
+            } else {
+                CoreError::InvalidArchive(msg.into())
+            }
+        };
+
         let mut magic = [0u8; 4];
         reader
             .read_exact(&mut magic)
-            .map_err(|_| CoreError::InvalidArchive("truncated or unreadable CBK1 magic".into()))?;
+            .map_err(|e| map_header_err(e, "truncated or unreadable CBK1 magic"))?;
         if magic != CBK1_MAGIC {
             return Err(CoreError::InvalidArchive(
                 "invalid archive magic header (expected CBK1)".into(),
@@ -125,7 +134,7 @@ impl ArchiveHeader {
         let mut flag_buf = [0u8; 1];
         reader
             .read_exact(&mut flag_buf)
-            .map_err(|_| CoreError::InvalidArchive("truncated CBK1 flags".into()))?;
+            .map_err(|e| map_header_err(e, "truncated CBK1 flags"))?;
         let flags = flag_buf[0];
         if (flags & !FLAG_ENCRYPTED) != 0 {
             return Err(CoreError::InvalidArchive(format!(
@@ -139,10 +148,10 @@ impl ArchiveHeader {
             let mut base_nonce = [0u8; NONCE_LEN];
             reader
                 .read_exact(&mut salt)
-                .map_err(|_| CoreError::InvalidArchive("truncated CBK1 salt".into()))?;
+                .map_err(|e| map_header_err(e, "truncated CBK1 salt"))?;
             reader
                 .read_exact(&mut base_nonce)
-                .map_err(|_| CoreError::InvalidArchive("truncated CBK1 nonce".into()))?;
+                .map_err(|e| map_header_err(e, "truncated CBK1 nonce"))?;
             Ok(Self {
                 flags,
                 salt: Some(salt),

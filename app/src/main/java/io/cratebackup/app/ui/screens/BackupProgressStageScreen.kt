@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,10 +30,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.PermMedia
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,14 +63,23 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppItem
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupStage
+import io.cratebackup.app.domain.ExtendedDataType
+import io.cratebackup.app.domain.ExtendedVisualFrame
+import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.ui.animation.BackupStageCanvas
 import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
+import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
 import io.cratebackup.app.ui.animation.FAST_LANE_SIZE_THRESHOLD_BYTES
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
@@ -67,15 +88,43 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.components.formatSpeed
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import kotlinx.coroutines.delay
 
 /**
- * 专属 2.5D 打包动画舞台界面（解耦生产-消费连续编排版）。
+ * 打包舞台顶部队列中的统一任务项模型（同时承载普通应用与扩展数据类型）。
  *
- * 后端 Rust 以 100% 满速无休眠运行，前端舞台通过 [BackupStageCanvas] 连续动态倍速（1.0x..2.4x）
- * 逐一演示每个应用的「真实 4×4 图标切片 -> 厚实 4×4×4 卡通亚克力立方体 -> 跃入纸箱 -> 封箱盖章 -> 发运」：
- * - 顶部横向轮播仅展示本次选中的待打包应用队列，自动跟随视觉活跃应用平滑滚动并扫描激光。
+ * @property key 与后端 `ActiveBackupState` 对齐的唯一任务键（应用为 `app.appKey`，扩展数据为 `"0:ext.<type>"`）。
+ * @property label 面向用户的中文显示标题。
+ * @property subLabel 卡片底部副标题（应用为空间或体积，扩展数据为类别徽标）。
+ * @property app 普通应用元数据；扩展数据项为 `null`。
+ * @property extendedDataType 扩展数据类型枚举；普通应用项为 `null`。
+ * @property iconPixelGrid 默认 4×4（16 色）像素色阵。
+ * @property accentColors 备用高亮色板。
+ * @property estimatedSizeBytes 估算字节体积（用于底部汇总兜底）。
+ * @property isFastLane 是否进入顶部并行快车道（扩展数据统一走主舞台以完整展示模糊缩略图与色阵切片）。
+ */
+private data class StageBackupQueueEntry(
+    val key: String,
+    val label: String,
+    val subLabel: String,
+    val app: AppItem? = null,
+    val extendedDataType: ExtendedDataType? = null,
+    val iconPixelGrid: List<Int> = emptyList(),
+    val accentColors: List<Int> = emptyList(),
+    val estimatedSizeBytes: Long = 0L,
+    val isFastLane: Boolean = false
+)
+
+/**
+ * 专属 2.5D 打包动画舞台界面（解耦生产-消费连续编排版，完整支持应用与扩展数据）。
+ *
+ * 后端 Rust 以 100% 满速无休眠运行，前端舞台通过 [BackupStageCanvas] 连续动态倍速（1.0x..2.6x）
+ * 逐一演示每个应用及扩展数据项的「真实 4×4 图标/模糊缩略图切片 -> 厚实 4×4×4 卡通亚克力立方体 -> 跃入纸箱 -> 封箱盖章 -> 发运」：
+ * - 顶部横向轮播展示本次选中的应用队列与展开后的扩展数据队列，自动跟随视觉活跃项平滑滚动并扫描激光。
+ * - 相册照片/视频在开启模糊缩略图开关时轮换展示隐私模糊缩略图（视频叠加播放角标），非媒体或关闭开关时展示专属矢量卡通图标与配色底板。
  * - 当后端已完成全部打包而动画仍在收尾播放时，在舞台右下角呈现「后台已全部完成 · 跳过动画」悬浮胶囊。
  * - 底部展示真实速率、已处理/总字节数与压缩结果汇总。
  *
@@ -92,22 +141,115 @@ fun BackupProgressStageScreen(
     onFinishOpenVault: () -> Unit
 ) {
     val active = uiState.activeBackup
-    val batchApps = remember(uiState.apps, uiState.selectedPackages, active.currentApp) {
-        val selected = uiState.apps.filter { it.appKey in uiState.selectedPackages }
-        if (selected.isNotEmpty()) {
-            selected
-        } else {
-            listOfNotNull(active.currentApp)
+    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
+
+    // 合并本次选中的应用与展开后的扩展数据队列，修复纯扩展数据或混合备份时舞台缺失的问题。
+    val batchEntries = remember(
+        uiState.apps,
+        uiState.selectedPackages,
+        uiState.selectedExtendedTypes,
+        active.currentApp
+    ) {
+        val entries = mutableListOf<StageBackupQueueEntry>()
+        val selectedApps = uiState.apps.filter { it.appKey in uiState.selectedPackages }
+        for (app in selectedApps) {
+            entries.add(
+                StageBackupQueueEntry(
+                    key = app.appKey,
+                    label = app.appName,
+                    subLabel = if (app.isClonedApp) app.userLabel else formatBytes(app.estimatedSizeBytes),
+                    app = app,
+                    iconPixelGrid = app.iconPixelGrid,
+                    accentColors = app.accentColors,
+                    estimatedSizeBytes = app.estimatedSizeBytes,
+                    isFastLane = app.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
+                )
+            )
+        }
+
+        // 将勾选的扩展数据展开（兼容历史 PHOTOS_VIDEOS -> PHOTOS / VIDEOS）并去重，key 与 ViewModel 保持一致。
+        val expandedExtended = uiState.selectedExtendedTypes
+            .flatMap { ExtendedDataType.expandLegacyType(it) }
+            .distinct()
+        for (extType in expandedExtended) {
+            val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
+            entries.add(
+                StageBackupQueueEntry(
+                    key = ExtendedAnimationVisualProvider.extendedStageKey(extType),
+                    label = extType.label,
+                    subLabel = spec.badgeLabel,
+                    extendedDataType = extType,
+                    iconPixelGrid = spec.defaultPixelGrid,
+                    accentColors = spec.accentColors,
+                    estimatedSizeBytes = 0L,
+                    isFastLane = false
+                )
+            )
+        }
+
+        // 若外部快捷入口未经过勾选列表直接启动，则兜底展示当前活跃任务项。
+        if (entries.isEmpty()) {
+            val fallbackApp = active.currentApp
+            if (fallbackApp != null) {
+                val detectedExtType = if (fallbackApp.packageName.startsWith("ext.")) {
+                    ExtendedDataType.fromSerializedNameOrNull(fallbackApp.packageName.removePrefix("ext."))
+                } else {
+                    null
+                }
+                if (detectedExtType != null) {
+                    val spec = ExtendedAnimationVisualProvider.visualSpec(detectedExtType)
+                    entries.add(
+                        StageBackupQueueEntry(
+                            key = fallbackApp.appKey,
+                            label = detectedExtType.label,
+                            subLabel = spec.badgeLabel,
+                            extendedDataType = detectedExtType,
+                            iconPixelGrid = fallbackApp.iconPixelGrid.ifEmpty { spec.defaultPixelGrid },
+                            accentColors = fallbackApp.accentColors.ifEmpty { spec.accentColors },
+                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes,
+                            isFastLane = false
+                        )
+                    )
+                } else {
+                    entries.add(
+                        StageBackupQueueEntry(
+                            key = fallbackApp.appKey,
+                            label = fallbackApp.appName,
+                            subLabel = if (fallbackApp.isClonedApp) fallbackApp.userLabel else formatBytes(fallbackApp.estimatedSizeBytes),
+                            app = fallbackApp,
+                            iconPixelGrid = fallbackApp.iconPixelGrid,
+                            accentColors = fallbackApp.accentColors,
+                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes,
+                            isFastLane = fallbackApp.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
+                        )
+                    )
+                }
+            }
+        }
+        entries
+    }
+
+    // 提前在 Compose 层将后台采样的模糊 Bitmap 安全转换为 ImageBitmap，供顶部轮播卡片与 2.5D 舞台共享。
+    val visualFrameCache = remember(active.extendedVisualFrames, showMediaThumbnails) {
+        active.extendedVisualFrames.mapValues { (_, frames) ->
+            convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
         }
     }
-    val choreographyItems = remember(batchApps) {
-        batchApps.map { app ->
+
+    val choreographyItems = remember(batchEntries, visualFrameCache) {
+        batchEntries.map { entry ->
+            val frames = visualFrameCache[entry.key].orEmpty()
+            val isVideo = entry.extendedDataType == ExtendedDataType.VIDEOS ||
+                frames.any { it.isVideo }
             ChoreographyItem(
-                key = app.appKey,
-                label = app.appName,
-                iconPixelGrid = app.iconPixelGrid,
-                accentColors = app.accentColors,
-                isFastLane = app.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
+                key = entry.key,
+                label = entry.label,
+                iconPixelGrid = entry.iconPixelGrid,
+                accentColors = entry.accentColors,
+                isFastLane = entry.isFastLane,
+                extendedDataType = entry.extendedDataType,
+                isVideo = isVideo,
+                visualFrames = frames
             )
         }
     }
@@ -126,10 +268,10 @@ fun BackupProgressStageScreen(
     val carouselState = rememberLazyListState()
     val highlightKey = visualActiveKey ?: active.currentApp?.appKey
 
-    // 自动平滑滚动至当前视觉演示的应用卡片。
-    LaunchedEffect(highlightKey, batchApps) {
+    // 自动平滑滚动至当前视觉演示的应用或扩展数据卡片。
+    LaunchedEffect(highlightKey, batchEntries) {
         val targetKey = highlightKey ?: return@LaunchedEffect
-        val idx = batchApps.indexOfFirst { it.appKey == targetKey }
+        val idx = batchEntries.indexOfFirst { it.key == targetKey }
         if (idx >= 0) {
             carouselState.animateScrollToItem(index = idx)
         }
@@ -170,13 +312,13 @@ fun BackupProgressStageScreen(
                 )
             }
             CartoonChip(
-                text = "已封箱 ${visualCompletedCount.coerceAtMost(batchApps.size)}/${batchApps.size}",
+                text = "已封箱 ${visualCompletedCount.coerceAtMost(batchEntries.size)}/${batchEntries.size}",
                 containerColor = CrateColors.KraftPaperSurface
             )
         }
 
-        // 1. 顶部仅含本次打包队列的横向应用卡片轮播（含激光扫描光束）。
-        if (batchApps.isNotEmpty()) {
+        // 1. 顶部本次打包队列的横向卡片轮播（含普通应用与扩展数据，支持激光扫描光束与模糊缩略图轮换）。
+        if (batchEntries.isNotEmpty()) {
             LazyRow(
                 state = carouselState,
                 modifier = Modifier
@@ -186,15 +328,17 @@ fun BackupProgressStageScreen(
                 contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
             ) {
                 items(
-                    items = batchApps,
-                    key = { it.appKey }
-                ) { app ->
-                    val isCurrent = !isVisuallyFinished && highlightKey == app.appKey
-                    val isDone = app.appKey in active.completedPackages
-                    val isFailed = app.appKey in active.failedPackages
+                    items = batchEntries,
+                    key = { it.key }
+                ) { entry ->
+                    val isCurrent = !isVisuallyFinished && highlightKey == entry.key
+                    val isDone = entry.key in active.completedPackages
+                    val isFailed = entry.key in active.failedPackages
 
                     StageQueueAppCard(
-                        app = app,
+                        entry = entry,
+                        visualFrames = visualFrameCache[entry.key].orEmpty(),
+                        showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
                         isLaserScanning = isCurrent,
                         isCompleted = isDone,
@@ -244,8 +388,8 @@ fun BackupProgressStageScreen(
         }
 
         // 3. 底部实时性能仪表盘与操作按钮（保留完成态总字节数与压缩汇总）。
-        val fallbackBatchBytes = remember(batchApps) {
-            batchApps.sumOf { it.estimatedSizeBytes }
+        val fallbackBatchBytes = remember(batchEntries) {
+            batchEntries.sumOf { it.estimatedSizeBytes }
         }
         val displayTotalBytes = when {
             active.totalBytes > 0L -> active.totalBytes
@@ -281,7 +425,7 @@ fun BackupProgressStageScreen(
                     )
                     StageMetricColumn(
                         label = "后台进度",
-                        value = "${active.completedPackages.size}/${batchApps.size.coerceAtLeast(active.totalApps)}"
+                        value = "${active.completedPackages.size}/${batchEntries.size.coerceAtLeast(active.totalApps)}"
                     )
                     StageMetricColumn(
                         label = "已处理 / 总计",
@@ -346,17 +490,21 @@ fun BackupProgressStageScreen(
 }
 
 /**
- * 打包舞台顶部队列中的单个应用状态卡片（带激光扫描光束动效）。
+ * 打包舞台顶部队列中的单个任务卡片（支持普通应用图标、扩展数据专属卡通图标与相册模糊缩略图轮换）。
  *
- * @param app 应用元数据。
- * @param isCurrent 是否为当前视觉活跃应用。
+ * @param entry 统一队列任务项（应用或扩展数据）。
+ * @param visualFrames 该项可用的视觉帧列表（媒体扩展数据含隐私模糊缩略图）。
+ * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
+ * @param isCurrent 是否为当前视觉活跃项。
  * @param isLaserScanning 是否开启青色激光扫描光束。
  * @param isCompleted 后端是否已打包完成。
  * @param isFailed 后端是否打包失败。
  */
 @Composable
 private fun StageQueueAppCard(
-    app: AppItem,
+    entry: StageBackupQueueEntry,
+    visualFrames: List<ChoreographyVisualFrame>,
+    showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isLaserScanning: Boolean,
     isCompleted: Boolean,
@@ -386,8 +534,8 @@ private fun StageQueueAppCard(
         isCompleted -> CrateColors.StampGreenLight
         else -> CrateColors.CreamCard
     }
-    val accent = remember(app.accentColors) {
-        app.accentColors.firstOrNull()?.let { Color(it) } ?: CrateColors.CardboardLight
+    val accent = remember(entry.accentColors) {
+        entry.accentColors.firstOrNull()?.let { Color(it) } ?: CrateColors.CardboardLight
     }
 
     CartoonCard(
@@ -433,14 +581,26 @@ private fun StageQueueAppCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                AppIconImage(
-                    packageName = app.packageName,
-                    contentDescription = app.appName,
-                    size = 42.dp,
-                    fallbackColor = accent
-                )
+                val extType = entry.extendedDataType
+                if (extType != null) {
+                    ExtendedQueueVisualAvatar(
+                        extendedDataType = extType,
+                        contentDescription = entry.label,
+                        visualFrames = visualFrames,
+                        showMediaThumbnails = showMediaThumbnails,
+                        animateRotation = isCurrent,
+                        size = 42.dp
+                    )
+                } else {
+                    AppIconImage(
+                        packageName = entry.app?.packageName.orEmpty(),
+                        contentDescription = entry.label,
+                        size = 42.dp,
+                        fallbackColor = accent
+                    )
+                }
                 Text(
-                    text = app.appName,
+                    text = entry.label,
                     style = MaterialTheme.typography.labelMedium.copy(
                         color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.ExtraBold
@@ -449,7 +609,7 @@ private fun StageQueueAppCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (app.isClonedApp) app.userLabel else formatBytes(app.estimatedSizeBytes),
+                    text = entry.subLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     ),
@@ -478,6 +638,197 @@ private fun StageQueueAppCard(
             }
         }
     }
+}
+
+/**
+ * 将后端采样的 [ExtendedVisualFrame] 列表安全转换为舞台与轮播可直接绘制的 [ChoreographyVisualFrame] 列表。
+ *
+ * 转换时严格校验 `blurredBitmap != null && !blurredBitmap.isRecycled`，防止后台结束/取消回收位图时
+ * 触发 Canvas 使用已回收位图异常；当 [showThumbnails] 关闭时自动剥离位图但保留真实/专属 4×4 色阵。
+ *
+ * @param frames 后端注入的扩展数据视觉帧列表。
+ * @param showThumbnails 用户是否开启了「动画显示模糊照片缩略图」开关。
+ * @return 可安全复用的舞台视觉帧列表。
+ */
+internal fun convertExtendedVisualFrames(
+    frames: List<ExtendedVisualFrame>?,
+    showThumbnails: Boolean
+): List<ChoreographyVisualFrame> {
+    if (frames.isNullOrEmpty()) return emptyList()
+    return frames.map { frame ->
+        val safeImageBitmap = if (showThumbnails) {
+            val raw = frame.blurredBitmap
+            if (raw != null && !raw.isRecycled) {
+                runCatching { raw.asImageBitmap() }.getOrNull()
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        ChoreographyVisualFrame(
+            imageBitmap = safeImageBitmap,
+            pixelGrid = frame.pixelGrid,
+            isVideo = frame.isVideo,
+            sourceLabel = frame.sourceLabel
+        )
+    }
+}
+
+/**
+ * 打包与恢复顶部队列卡片共用的扩展数据视觉头像组件。
+ *
+ * 展示规则：
+ * - 若开启 [showMediaThumbnails] 且 [visualFrames] 中存在有效模糊缩略图，则展示模糊缩略图；
+ *   当前卡片处于活跃态（[animateRotation] 为 `true`）且有多张帧时，按平稳节拍自动轮换展示；
+ *   视频类型在右下角叠加精致圆形播放角标。
+ * - 若为非媒体扩展数据、开关关闭或尚未解压出媒体文件，则展示该 [extendedDataType] 专属的
+ *   Material Rounded 矢量卡通图标与专属配色底板，兼容四态主题（卡通浅/深、MD3 浅/深）。
+ *
+ * @param extendedDataType 扩展数据类型枚举。
+ * @param contentDescription 无障碍描述文本。
+ * @param visualFrames 已转换好的视觉帧列表。
+ * @param showMediaThumbnails 是否允许展示模糊缩略图。
+ * @param animateRotation 是否启用多张模糊缩略图的自动轮换（仅当前活跃卡片开启以节省功耗）。
+ * @param size 头像正方形边长。
+ */
+@Composable
+internal fun ExtendedQueueVisualAvatar(
+    extendedDataType: ExtendedDataType,
+    contentDescription: String,
+    visualFrames: List<ChoreographyVisualFrame>,
+    showMediaThumbnails: Boolean,
+    animateRotation: Boolean,
+    size: Dp = 42.dp
+) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val semantics = LocalCrateSemanticColors.current
+    val colorScheme = MaterialTheme.colorScheme
+    val avatarShape = RoundedCornerShape(12.dp)
+    val borderColor = if (isMd3) colorScheme.outlineVariant else semantics.borderColor
+    val borderWidth = if (isMd3) 1.dp else 1.5.dp
+
+    val bitmapFrames = remember(visualFrames, showMediaThumbnails) {
+        if (showMediaThumbnails) {
+            visualFrames.filter { it.imageBitmap != null }
+        } else {
+            emptyList()
+        }
+    }
+
+    var activeFrameIdx by remember(bitmapFrames.size) { mutableIntStateOf(0) }
+    LaunchedEffect(animateRotation, bitmapFrames.size) {
+        if (!animateRotation || bitmapFrames.size <= 1) {
+            activeFrameIdx = 0
+            return@LaunchedEffect
+        }
+        while (true) {
+            delay(720L)
+            activeFrameIdx = (activeFrameIdx + 1) % bitmapFrames.size
+        }
+    }
+
+    val activeFrame = bitmapFrames.getOrNull(activeFrameIdx.coerceIn(0, (bitmapFrames.size - 1).coerceAtLeast(0)))
+    val activeBitmap = activeFrame?.imageBitmap
+    val isVideo = extendedDataType == ExtendedDataType.VIDEOS || activeFrame?.isVideo == true
+
+    if (activeBitmap != null) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(avatarShape)
+                .border(borderWidth, borderColor, avatarShape)
+        ) {
+            Image(
+                bitmap = activeBitmap,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (isVideo) {
+                // 视频缩略图右下角叠加高对比度圆形播放角标。
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(2.dp)
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xD91A1C22))
+                        .border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "视频",
+                        tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+        }
+    } else {
+        val spec = remember(extendedDataType) { ExtendedAnimationVisualProvider.visualSpec(extendedDataType) }
+        val primary = Color(spec.primaryColor)
+        val secondary = Color(spec.secondaryColor)
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(avatarShape)
+                .background(
+                    brush = Brush.linearGradient(
+                        colors = listOf(primary, secondary)
+                    )
+                )
+                .border(borderWidth, borderColor, avatarShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = extendedDataRoundedIcon(extendedDataType),
+                contentDescription = contentDescription,
+                tint = Color.White,
+                modifier = Modifier.size(size * 0.56f)
+            )
+            if (isVideo) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(2.dp)
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xCC1A1C22))
+                        .border(1.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "视频",
+                        tint = Color.White,
+                        modifier = Modifier.size(10.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 为每种 [ExtendedDataType] 映射专属的 Material Rounded 矢量卡通图标。
+ *
+ * @param type 扩展数据类型枚举。
+ * @return 对应的圆角矢量图标。
+ */
+internal fun extendedDataRoundedIcon(type: ExtendedDataType): ImageVector = when (type) {
+    ExtendedDataType.CONTACTS -> Icons.Rounded.Contacts
+    ExtendedDataType.SMS -> Icons.Rounded.Sms
+    ExtendedDataType.CALL_LOGS -> Icons.Rounded.Call
+    ExtendedDataType.WIFI_CONFIG -> Icons.Rounded.Wifi
+    ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.GridView
+    ExtendedDataType.NOTES -> Icons.Rounded.Description
+    ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
+    ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
+    @Suppress("DEPRECATION")
+    ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PermMedia
 }
 
 /**
