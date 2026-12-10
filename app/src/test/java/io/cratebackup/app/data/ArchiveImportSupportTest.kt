@@ -1,0 +1,142 @@
+package io.cratebackup.app.data
+
+import io.cratebackup.app.domain.ArchiveManifest
+import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+/** 验证接收归档转为恢复目录记录的元数据、口令降级与索引登记行为。 */
+class ArchiveImportSupportTest {
+
+    /** 提供相互隔离的临时归档和目录索引，避免测试触碰用户备份文件。 */
+    @get:Rule
+    val temporaryFolder = TemporaryFolder()
+
+    /** 确认已验证归档优先采用清单字段，防止恢复列表丢失分身和备份范围信息。 */
+    @Test
+    fun createRecordFromVerifiedArchive_usesManifestMetadata() {
+        val file = temporaryFolder.newFile("demo.cbak").apply { writeBytes(ByteArray(32)) }
+        val manifest = ArchiveManifest(
+            packageName = "com.example.demo",
+            appName = "演示应用",
+            versionName = "2.4.1",
+            versionCode = 20401,
+            backupMode = BackupMode.ROOT,
+            compressionLevel = CompressionLevel.ULTRA,
+            encrypted = false,
+            createdAtEpochMs = 1_765_000_000_000L,
+            apkEntryNames = listOf("base.apk"),
+            includesPrivateData = true,
+            userId = 999,
+            userLabel = "分身 #999",
+            preservesLoginMeta = true
+        )
+
+        val record = ArchiveImportSupport.createRecord(
+            file,
+            NativeVerifyArchiveResult(
+                ok = true,
+                valid = true,
+                actualBlake3 = "verified-hash",
+                manifestJson = manifest.toJsonString(),
+                encrypted = false
+            )
+        )!!
+
+        assertEquals("com.example.demo", record.packageName)
+        assertEquals("演示应用", record.appName)
+        assertEquals("2.4.1", record.versionName)
+        assertEquals(999, record.userId)
+        assertEquals("分身 #999", record.userLabel)
+        assertEquals(VerifyState.VALID, record.verifiedState)
+        assertEquals("verified-hash", record.blake3Hash)
+        assertTrue(record.includesPrivateData)
+        assertTrue(record.preservesLoginMeta)
+    }
+
+    /** 确认缺少正确口令时仍登记加密归档且保持未验证，避免接收文件从恢复入口消失。 */
+    @Test
+    fun createRecordWhenEncryptedArchiveNeedsPassword_usesFilenameAndRemainsUnverified() {
+        val file = temporaryFolder.newFile(
+            "u999_com.example.demo_v2.4.1_20261210_123456.cbak"
+        ).apply { writeBytes(ByteArray(16)) }
+
+        val record = ArchiveImportSupport.createRecord(
+            file,
+            NativeVerifyArchiveResult(
+                ok = false,
+                valid = false,
+                error = "Authentication failed: passphrase required"
+            )
+        )!!
+
+        assertEquals("com.example.demo", record.packageName)
+        assertEquals("2.4.1", record.versionName)
+        assertEquals(999, record.userId)
+        assertTrue(record.encrypted)
+        assertEquals(VerifyState.UNKNOWN, record.verifiedState)
+    }
+
+    /** 确认普通文件不会混入归档目录。 */
+    @Test
+    fun createRecord_rejectsNonArchiveFiles() {
+        val file = temporaryFolder.newFile("notes.txt")
+        assertEquals(null, ArchiveImportSupport.createRecord(file, NativeVerifyArchiveResult(ok = true, valid = true)))
+    }
+
+    /** 确认收到的有效归档写入恢复目录且记录路径和稳定 ID 可查询。 */
+    @Test
+    fun importArchiveFile_registersReceivedArchiveInRestoreCatalog() = kotlinx.coroutines.test.runTest {
+        val directory = temporaryFolder.newFolder("received")
+        val archive = File(directory, "u999_com.example.demo_v2.4.1_20261210_123456.cbak")
+            .apply { writeBytes(ByteArray(16)) }
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "catalog.json"))
+        val repo = BackupPipelineRepository(
+            workCacheDir = temporaryFolder.newFolder("work"),
+            nativeEngine = FakeImportNativeEngine(),
+            rootShellHelper = io.cratebackup.app.data.RootShellHelper(),
+            catalogStore = store
+        )
+
+        val imported = repo.importArchiveFile(archive)
+        val catalog = store.loadRecords(pruneMissing = true)
+
+        assertEquals("com.example.demo", imported?.packageName)
+        assertEquals(1, catalog.size)
+        assertEquals(imported?.id, catalog.single().id)
+    }
+
+    /** 为目录导入测试提供确定性的归档校验结果，避免依赖 JNI 文件内容。 */
+    private class FakeImportNativeEngine : io.cratebackup.app.nativebridge.BackupNativeEngine by
+        io.cratebackup.app.nativebridge.DefaultRustNativeEngine() {
+        /** 返回固定的有效清单，隔离导入目录逻辑与原生解码实现。 */
+        override fun verifyArchive(
+            archivePath: String,
+            expectedBlake3: String?,
+            passphrase: String?
+        ): NativeVerifyArchiveResult = NativeVerifyArchiveResult(
+            ok = true,
+            valid = true,
+            actualBlake3 = "fake-import-hash",
+            manifestJson = ArchiveManifest(
+                packageName = "com.example.demo",
+                appName = "演示应用",
+                versionName = "2.4.1",
+                versionCode = 20401,
+                backupMode = BackupMode.NON_ROOT,
+                compressionLevel = CompressionLevel.BALANCED,
+                encrypted = false,
+                createdAtEpochMs = 1_765_000_000_000L,
+                apkEntryNames = listOf("base.apk"),
+                includesPrivateData = false
+            ).toJsonString()
+        )
+    }
+}

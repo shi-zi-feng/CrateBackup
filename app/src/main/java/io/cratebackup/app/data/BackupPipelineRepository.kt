@@ -25,6 +25,8 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -145,6 +147,69 @@ class BackupPipelineRepository(
     private val pacing: StagePacingConfig = StagePacingConfig(),
     private val nativeLibraryDir: File? = null
 ) {
+
+    /** 串行保护归档导入与目录索引写入，避免并发传输重复登记。 */
+    private val archiveImportMutex = Mutex()
+
+    /**
+     * 验证并登记收到的 `.cbak` 归档；若现有口令无法解密，则以未验证状态登记，供用户之后输入口令。
+     * 文件校验与目录写入在 IO 协程中执行，并通过互斥锁串行化。
+     *
+     * @param file 收到的归档文件。
+     * @param passphrase 用于验证加密归档的口令；为空时按无口令验证。
+     * @return 成功登记的归档记录；文件类型不符或验证失败时返回 `null`。
+     */
+    suspend fun importArchiveFile(file: File, passphrase: String? = null): ArchiveRecord? =
+        withContext(Dispatchers.IO) {
+            archiveImportMutex.withLock {
+                if (!file.isFile || !file.extension.equals("cbak", ignoreCase = true)) {
+                    return@withLock null
+                }
+                val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                val existing = catalogStore.loadRecords(pruneMissing = false).firstOrNull { record ->
+                    runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath) == canonicalPath
+                }
+                val verification = nativeEngine.verifyArchive(
+                    archivePath = canonicalPath,
+                    expectedBlake3 = null,
+                    passphrase = passphrase?.takeIf { it.isNotEmpty() }
+                )
+                val importedRecord = ArchiveImportSupport.createRecord(file, verification)
+                    ?: return@withLock null
+                val record = importedRecord.copy(
+                    id = existing?.id ?: importedRecord.id,
+                    note = existing?.note.orEmpty(),
+                    isLocked = existing?.isLocked ?: false
+                )
+                catalogStore.upsertRecord(record)
+                record
+            }
+        }
+
+    /**
+     * 扫描备份目录中尚未登记的 `.cbak` 文件并刷新归档目录。
+     * 文件枚举、校验与索引读取在 IO 协程中执行；单个无法验证的文件不会阻止其余文件导入。
+     *
+     * @param directory 要扫描的备份目录。
+     * @param passphrase 用于验证加密归档的口令；为空时按无口令验证。
+     * @return 清理失效路径后的完整归档目录记录。
+     */
+    suspend fun importUnindexedArchives(directory: File, passphrase: String? = null): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            val knownPaths = catalogStore.loadRecords(pruneMissing = false)
+                .mapTo(HashSet()) { record ->
+                    runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath)
+                }
+            directory.listFiles()
+                ?.asSequence()
+                ?.filter { it.isFile && it.extension.equals("cbak", ignoreCase = true) }
+                ?.filter { file ->
+                    runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) !in knownPaths
+                }
+                ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+                ?.forEach { importArchiveFile(it, passphrase) }
+            catalogStore.loadRecords(pruneMissing = true)
+        }
 
     /**
      * 解析随 APK 解压到 `nativeLibraryDir` 的 Rust Root 零暂存直读 CLI 可执行文件。

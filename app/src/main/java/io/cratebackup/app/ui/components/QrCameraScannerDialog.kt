@@ -2,6 +2,7 @@ package io.cratebackup.app.ui.components
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Matrix
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
@@ -61,6 +62,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import io.cratebackup.app.ui.theme.CrateColors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 
 /**
  * 基于纯 Android Camera2 API 与 ZXing 的轻量级实时二维码扫描弹窗。
@@ -214,12 +216,17 @@ private fun Camera2QrPreview(
         modifier = modifier,
         factory = { ctx ->
             TextureView(ctx).apply {
+                val previewView = this
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    /** 相机预览纹理可用后启动控制器，并按当前视图尺寸初始化方向变换。 */
                     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                        controller.start(surface)
+                        controller.start(surface, previewView)
                     }
 
-                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+                    /** 预览区域尺寸变化时重新计算居中裁切，避免画面旋转后横竖方向错置。 */
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                        controller.updateTransform(previewView)
+                    }
 
                     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                         controller.release()
@@ -247,14 +254,26 @@ private class Camera2QrController(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    /** YUV 分析缓冲区尺寸；预览变换据此保持宽高比例。 */
+    private var previewWidth = 640
+    /** YUV 分析缓冲区高度；预览变换据此保持宽高比例。 */
+    private var previewHeight = 480
+    /** 当前镜头的传感器安装角度，用于补偿显示旋转。 */
+    private var sensorOrientation = 0
+    /** 当前镜头朝向，用于计算前后摄像头的相对旋转方向。 */
+    private var lensFacing = CameraCharacteristics.LENS_FACING_BACK
     private val reader = MultiFormatReader()
     private val mainHandler = Handler(context.mainLooper)
 
     /**
-     * 启动后置（或首个可用）相机并开启 640×480 YUV 帧实时解码。
+     * 启动后置（或首个可用）相机、配置竖屏适配预览并开启 640×480 YUV 帧实时解码。
+     * 相机访问与会话配置在专用后台线程执行，失败时通过主线程回调报告；销毁纹理时由 [release] 结束资源。
+     *
+     * @param surfaceTexture Camera2 输出预览帧的纹理。
+     * @param textureView 显示预览并承载方向与等比缩放变换的视图。
      */
     @SuppressLint("MissingPermission")
-    fun start(surfaceTexture: SurfaceTexture) {
+    fun start(surfaceTexture: SurfaceTexture, textureView: TextureView) {
         runCatching {
             val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
             val cameraId = manager.cameraIdList.firstOrNull { id ->
@@ -267,6 +286,12 @@ private class Camera2QrController(
                 mainHandler.post { onError("未检测到可用摄像头，请改用「从相册选择二维码」") }
                 return
             }
+
+            val characteristics = manager.getCameraCharacteristics(cameraId)
+            sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            lensFacing = characteristics.get(CameraCharacteristics.LENS_FACING)
+                ?: CameraCharacteristics.LENS_FACING_BACK
+            updateTransform(textureView)
 
             val thread = HandlerThread("CrateBackupQrCamera").apply { start() }
             val handler = Handler(thread.looper)
@@ -340,6 +365,56 @@ private class Camera2QrController(
         }.onFailure { err ->
             mainHandler.post { onError("无法访问相机：${err.message ?: "请检查权限"}") }
         }
+    }
+
+    /**
+     * 根据传感器安装角度、镜头朝向和显示旋转更新预览矩阵，使画面保持正向并等比填满视图。
+     * 视图尚未布局时不写入矩阵，后续纹理尺寸回调会再次计算；该变换只作用于显示，不改变 YUV 解码帧。
+     *
+     * @param textureView 当前 Camera2 预览视图。
+     */
+    fun updateTransform(textureView: TextureView) {
+        val viewWidth = textureView.width.toFloat()
+        val viewHeight = textureView.height.toFloat()
+        if (viewWidth <= 0f || viewHeight <= 0f) return
+
+        val displayRotation = textureView.display?.rotation ?: Surface.ROTATION_0
+        val displayRotationDegrees = displayRotation * 90
+        val sign = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) 1 else -1
+        val relativeRotation = (sensorOrientation - displayRotationDegrees * sign + 360) % 360
+        val isRotationRequired = relativeRotation % 180 != 0
+
+        val scaleX = if (sensorOrientation == 0) {
+            if (!isRotationRequired) viewWidth / previewHeight else viewWidth / previewWidth
+        } else {
+            if (isRotationRequired) viewWidth / previewHeight else viewWidth / previewWidth
+        }
+        val scaleY = if (sensorOrientation == 0) {
+            if (!isRotationRequired) viewHeight / previewWidth else viewHeight / previewHeight
+        } else {
+            if (isRotationRequired) viewHeight / previewWidth else viewHeight / previewHeight
+        }
+        val finalScale = max(scaleX, scaleY)
+        val centerX = viewWidth / 2f
+        val centerY = viewHeight / 2f
+        val transform = Matrix()
+        if (isRotationRequired) {
+            transform.setScale(
+                1f / scaleX * finalScale,
+                1f / scaleY * finalScale,
+                centerX,
+                centerY
+            )
+        } else {
+            transform.setScale(
+                viewHeight / viewWidth / scaleY * finalScale,
+                viewWidth / viewHeight / scaleX * finalScale,
+                centerX,
+                centerY
+            )
+        }
+        transform.postRotate(-displayRotationDegrees.toFloat(), centerX, centerY)
+        textureView.setTransform(transform)
     }
 
     /**
