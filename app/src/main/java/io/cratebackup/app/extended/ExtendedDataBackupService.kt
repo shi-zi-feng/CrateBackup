@@ -15,6 +15,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.RootShellHelper
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedBackupResult
 import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
@@ -379,23 +380,26 @@ class ExtendedDataBackupService(
      *
      * @param types 需要恢复的扩展数据类型集合。
      * @param backupDirPath 本地备份根目录绝对路径。
+     * @param mode 本次恢复的运行模式，Root 模式允许写入小米录音机目录。
      * @return 按枚举声明顺序排列的单项恢复结果列表。
      */
     suspend fun restoreSelected(
         types: Set<ExtendedDataType>,
-        backupDirPath: String
+        backupDirPath: String,
+        mode: BackupMode = BackupMode.NON_ROOT
     ): List<ExtendedBackupResult> = withContext(Dispatchers.IO) {
         val ordered = ExtendedDataType.entries.filter { it in types }
-        ordered.map { type -> restoreSingle(type, backupDirPath) }
+        ordered.map { type -> restoreSingle(type, backupDirPath, mode = mode) }
     }
 
     /**
-     * 执行单个扩展数据类型的恢复。
+     * 在 IO 协程中执行单个扩展数据类型的恢复，操作失败时返回错误结果，取消时继续传播异常。
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
      * @param selectedMediaFolders 可选的相册文件夹白名单（仅对 [ExtendedDataType.PHOTOS] / [ExtendedDataType.VIDEOS] 生效；
      * 为 `null` 时恢复归档内该分类的全部文件夹）。
+     * @param mode 本次恢复的运行模式，Root 模式允许写入小米录音机目录。
      * @param shouldCancel 取消状态检测回调。
      * @return 结构化恢复结果 [ExtendedBackupResult]。
      */
@@ -403,6 +407,7 @@ class ExtendedDataBackupService(
         type: ExtendedDataType,
         backupDirPath: String,
         selectedMediaFolders: Set<String>? = null,
+        mode: BackupMode = BackupMode.NON_ROOT,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
@@ -416,8 +421,13 @@ class ExtendedDataBackupService(
                 ExtendedDataType.WIFI_CONFIG -> restoreWifiConfig(extendedDir)
                 ExtendedDataType.LAUNCHER_LAYOUT -> restoreLauncherLayout(extendedDir)
                 ExtendedDataType.NOTES,
-                ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.restoreSelectedFolder(context, type, extendedDir, isCancelled)
-                    .toBackupResult(type, extendedDir)
+                ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.restoreSelectedFolder(
+                    context = context,
+                    type = type,
+                    extendedDir = extendedDir,
+                    rootShellHelper = rootShellHelper.takeIf { mode == BackupMode.ROOT },
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
                 ExtendedDataType.PHOTOS -> ExtendedArchiveContent.restorePhotos(
                     context = context,
                     extendedDir = extendedDir,

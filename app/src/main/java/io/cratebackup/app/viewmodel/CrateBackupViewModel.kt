@@ -2257,13 +2257,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 恢复指定的单个扩展数据类型。
+     * 在 IO 协程中按当前设置恢复单个扩展数据类型，并把结果反馈给页面。
      *
      * @param type 目标扩展数据类型。
      */
     fun restoreExtendedData(type: ExtendedDataType) {
         if (_uiState.value.extendedBackupState.isRunning) return
-        val backupDir = _uiState.value.settings.backupDirPath
+        val settings = _uiState.value.settings
 
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { state ->
@@ -2274,7 +2274,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 )
             }
-            val result = extendedDataBackupService.restoreSingle(type, backupDir)
+            val result = extendedDataBackupService.restoreSingle(type, settings.backupDirPath, mode = settings.mode)
             val resultMap = _uiState.value.extendedBackupState.results.toMutableMap()
             resultMap[type] = result
             _uiState.update { state ->

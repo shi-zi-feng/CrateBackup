@@ -2,18 +2,26 @@ package io.cratebackup.app.extended
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.data.ExtendedDataSourceStore
+import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.GalleryManifest
 import io.cratebackup.app.domain.GalleryManifestFolderEntry
 import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CancellationException
 
@@ -172,18 +180,20 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 从归档恢复用户之前备份的笔记或录音文件夹到公共媒体目录。
+     * 在调用方的 IO 协程中恢复笔记或录音目录，通过媒体库或已授权的 Root 写入。
      *
      * @param context 应用上下文。
      * @param type 目标类型（[ExtendedDataType.NOTES] 或 [ExtendedDataType.RECORDINGS]）。
      * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param rootShellHelper 仅当用户选择 Root 模式时传入的特权命令执行器。
      * @param shouldCancel 取消状态检测回调。
      * @return 结构化恢复结果。
      */
-    fun restoreSelectedFolder(
+    suspend fun restoreSelectedFolder(
         context: Context,
         type: ExtendedDataType,
         extendedDir: File,
+        rootShellHelper: RootShellHelper? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
@@ -212,7 +222,7 @@ internal object ExtendedArchiveContent {
                 }
             }
 
-            ExtendedDataType.RECORDINGS -> restoreRecordings(context, source, shouldCancel)
+            ExtendedDataType.RECORDINGS -> restoreRecordings(context, source, rootShellHelper, shouldCancel)
             else -> ExtendedContentResult(false, 0, "不支持恢复${type.label}文件夹")
         }
     }
@@ -787,41 +797,63 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 分类恢复录音文件（音频写回 Music 目录，非音频附件写回 Download 目录）。
+     * 在调用方的 IO 线程上按目标品牌恢复录音，将非音频附件单独写入 Download。
+     * OPPO 录音在核验字节后由 MediaStore 移入原生录音目录，再申请媒体扫描。
+     * vivo 录音直接归入录音目录，避免沿用源手机的子目录结构。
+     * 小米在 Root 模式下将音频写入录音机的外部应用目录，并在发布前核对原始字节。
      *
      * @param context 应用上下文。
      * @param source 归档内录音源目录。
+     * @param rootShellHelper Root 模式的特权执行器，空值时使用公共目录。
      * @param shouldCancel 取消状态检测回调。
-     * @return 录音恢复结果。
+     * @return 录音与附件的实际恢复数量和目录。
+     * @throws IOException 当录音无法完整写入或发布时抛出。
+     * @throws CancellationException 当调用方取消恢复时抛出。
      */
-    private fun restoreRecordings(
+    private suspend fun restoreRecordings(
         context: Context,
         source: File,
+        rootShellHelper: RootShellHelper?,
         shouldCancel: () -> Boolean
     ): ExtendedContentResult {
+        val audioRelativePath = RecordingRestoreDestinationResolver.resolveRelativePath(
+            Build.MANUFACTURER,
+            Build.BRAND,
+            useRoot = rootShellHelper != null
+        )
         val audioFiles = ArrayList<File>()
         val attachmentFiles = ArrayList<File>()
-        source.walkTopDown().forEach { file ->
+        // Root 进程仅接收普通文件，避免跟随本地备份目录中的符号链接。
+        source.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.forEach { file ->
             checkCancelled(shouldCancel)
-            if (file.isFile) {
+            if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 when (ExtendedFileOperations.recordingFileKind(mimeTypeFor(file.name))) {
                     RecordingFileKind.AUDIO -> audioFiles.add(file)
                     RecordingFileKind.ATTACHMENT -> attachmentFiles.add(file)
                 }
             }
         }
-        val totalAudio = if (audioFiles.isNotEmpty()) {
-            copyFilesToMediaStore(
+        if (audioFiles.any { it.length() == 0L }) {
+            throw IOException("归档包含空录音，无法恢复播放")
+        }
+        val totalAudio = when {
+            audioFiles.isEmpty() -> 0
+            rootShellHelper != null && audioRelativePath == RecordingRestoreDestinationResolver.XIAOMI_RELATIVE_PATH ->
+                XiaomiRecordingRestore.restore(rootShellHelper, audioFiles, shouldCancel)
+            else -> copyFilesToMediaStore(
                 context,
                 source,
                 RestoreTarget(
-                    MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
-                    "${Environment.DIRECTORY_MUSIC}/CrateBackup/Recordings"
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    audioRelativePath.trimEnd('/'),
+                    verifyRecordingBytes = true,
+                    moveRecordingOnPublish = audioRelativePath == RecordingRestoreDestinationResolver.OPPO_RELATIVE_PATH,
+                    flattenDirectories = audioRelativePath == RecordingRestoreDestinationResolver.VIVO_RELATIVE_PATH
                 ),
                 shouldCancel,
                 explicitFiles = audioFiles
             )
-        } else 0
+        }
         val totalAttachments = if (attachmentFiles.isNotEmpty()) {
             copyFilesToMediaStore(
                 context,
@@ -838,7 +870,14 @@ internal object ExtendedArchiveContent {
         if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的录音或附件")
 
         val destinations = buildList {
-            if (totalAudio > 0) add("音频 $totalAudio 个（Music/CrateBackup/Recordings）")
+            if (totalAudio > 0) {
+                val displayedPath = if (audioRelativePath == RecordingRestoreDestinationResolver.XIAOMI_RELATIVE_PATH) {
+                    "/storage/emulated/0/$audioRelativePath"
+                } else {
+                    audioRelativePath
+                }
+                add("音频 $totalAudio 个（$displayedPath）")
+            }
             if (totalAttachments > 0) {
                 add("其他附件 $totalAttachments 个（Download/CrateBackup/RecordingAttachments）")
             }
@@ -847,13 +886,16 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 递归复制 SAF 文档目录中的所有子文件到目标本地目录。
+     * 递归复制 SAF 文档目录中的所有子文件到目标本地目录，并在提供者报告非零长度时校验已读取字节数。
+     * 文件内容通过 IO 流按原始字节写入，发生取消或读写异常时由底层复制函数清理未完成文件。
      *
      * @param context 应用上下文。
      * @param source SAF 源目录节点。
      * @param destination 本地目标目录。
      * @param shouldCancel 取消状态检测回调。
-     * @return 成功复制的文件总数。
+     * @return 成功复制且通过可用长度校验的文件总数。
+     * @throws IOException 当 SAF 流不可读或已读取字节数与提供者报告长度不匹配时抛出。
+     * @throws CancellationException 当复制过程被取消时抛出。
      */
     private fun copyDocumentChildren(
         context: Context,
@@ -871,26 +913,36 @@ internal object ExtendedArchiveContent {
                 target.mkdirs()
                 count += copyDocumentChildren(context, child, target, shouldCancel)
             } else if (child.isFile) {
-                count += ExtendedFileOperations.copyToFile(
+                val expectedBytes = child.length()
+                val copiedBytes = ExtendedFileOperations.copyToFile(
                     sourceName = childName,
                     target = target,
                     shouldCancel = shouldCancel,
                     openInput = { context.contentResolver.openInputStream(child.uri) }
-                ).let { 1 }
+                )
+                if (expectedBytes > 0L && copiedBytes != expectedBytes) {
+                    target.delete()
+                    throw IOException("备份文件字节数校验失败")
+                }
+                count++
             }
         }
         return count
     }
 
     /**
-     * 将本地目录中的文件写入 Android 公共 MediaStore 集合并保持相对子目录层级。
+     * 将本地目录中的文件写入 Android 公共 MediaStore 集合，子目录按恢复目标的规则处理。
+     * 在调用方的 IO 线程上复制原始字节，录音发布前回读核对摘要。
+     * 遇到取消或读写错误时删除尚未完成的媒体条目。
      *
      * @param context 应用上下文。
      * @param sourceDirectory 源本地根目录。
      * @param target 公共媒体库目标描述。
      * @param shouldCancel 取消状态检测回调。
      * @param explicitFiles 可选的显式文件列表（为空时自动遍历 [sourceDirectory] 全部文件）。
-     * @return 成功发布的文件数量。
+     * @return 成功发布且字节数与源文件一致的文件数量。
+     * @throws IOException 当 MediaStore 创建、写入、发布失败或复制字节数不一致时抛出。
+     * @throws CancellationException 当复制过程被取消时抛出。
      */
     private fun copyFilesToMediaStore(
         context: Context,
@@ -912,37 +964,109 @@ internal object ExtendedArchiveContent {
                     ?.let(ExtendedFileOperations::safeSegments)
                     ?.joinToString("/")
             }.orEmpty()
-            val relativePath = listOf(target.relativePath, relativeParent)
-                .filter { it.isNotBlank() }
-                .joinToString("/") + "/"
+            val outputParent = when {
+                target.moveRecordingOnPublish -> RecordingRestoreDestinationResolver.oppoCategory(relativeParent)
+                target.flattenDirectories -> ""
+                else -> relativeParent
+            }
+            val relativeSuffix = if (outputParent.isEmpty()) "/" else "/$outputParent/"
+            val relativePath = target.relativePath + relativeSuffix
             val mimeType = mimeTypeFor(file.name)
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, ExtendedFileOperations.safeSegment(file.name))
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                // OPPO 录音机可能依赖文件移入事件，因此先在同一存储卷写入暂存目录。
+                val initialPath = if (target.moveRecordingOnPublish) {
+                    RecordingRestoreDestinationResolver.GENERIC_RELATIVE_PATH.trimEnd('/') + relativeSuffix
+                } else {
+                    relativePath
+                }
+                put(MediaStore.MediaColumns.RELATIVE_PATH, initialPath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val outputUri = context.contentResolver.insert(target.collection, values)
-                ?: throw IOException("无法在公共存储中创建 ${file.name}")
+                ?: throw IOException("无法在公共存储中创建恢复文件")
             try {
-                context.contentResolver.openOutputStream(outputUri, "w")?.use { output ->
+                val expectedBytes = file.length()
+                val sourceDigest = if (target.verifyRecordingBytes) MessageDigest.getInstance("SHA-256") else null
+                val copiedBytes = context.contentResolver.openOutputStream(outputUri, "wt")?.use { output ->
                     file.inputStream().use { input ->
-                        ExtendedFileOperations.copyWithCancellation(input, output, shouldCancel)
+                        val source = if (sourceDigest == null) input else DigestInputStream(input, sourceDigest)
+                        ExtendedFileOperations.copyWithCancellation(source, output, shouldCancel)
                     }
-                } ?: throw IOException("无法写入 ${file.name}")
+                } ?: throw IOException("无法写入恢复文件")
+                if (copiedBytes != expectedBytes) {
+                    throw IOException("恢复文件字节数校验失败")
+                }
+                if (sourceDigest != null) {
+                    val restoredDigest = context.contentResolver.openInputStream(outputUri)?.use { input ->
+                        recordingDigest(input, shouldCancel)
+                    }
+                    if (restoredDigest == null || !restoredDigest.contentEquals(sourceDigest.digest())) {
+                        throw IOException("恢复录音内容校验失败")
+                    }
+                }
                 checkCancelled(shouldCancel)
-                val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                val published = ContentValues().apply {
+                    if (target.moveRecordingOnPublish) put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
                 val updatedRows = context.contentResolver.update(outputUri, published, null, null)
                 if (updatedRows <= 0) {
-                    throw IOException("无法发布恢复文件 ${file.name}（媒体库未更新）")
+                    throw IOException("无法发布恢复文件（媒体库未更新）")
                 }
                 count++
             } catch (error: Throwable) {
                 runCatching { context.contentResolver.delete(outputUri, null, null) }
                 throw error
             }
+            if (target.moveRecordingOnPublish) scanPublishedRecording(context, outputUri, mimeType)
         }
         return count
+    }
+
+    /**
+     * 在调用方的 IO 线程上分块读取已写入的录音，计算内容摘要用于发布前核验。
+     *
+     * @param input 待读取的录音流，由调用方关闭。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 录音字节的 SHA-256 摘要。
+     * @throws IOException 当读取失败时抛出。
+     * @throws CancellationException 当校验被取消时抛出。
+     */
+    private fun recordingDigest(input: InputStream, shouldCancel: () -> Boolean): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(ExtendedFileOperations.COPY_BUFFER_BYTES)
+        while (true) {
+            checkCancelled(shouldCancel)
+            val read = input.read(buffer)
+            if (read < 0) return digest.digest()
+            digest.update(buffer, 0, read)
+        }
+    }
+
+    /**
+     * 在调用方的 IO 线程上查询已发布录音的实际路径，然后异步请求系统扫描。
+     * 厂商媒体库可能在重命名时调整文件名，必须使用查询结果。查询或扫描申请失败时保留已验证的文件。
+     *
+     * @param context 应用上下文，用于查询媒体条目并申请扫描。
+     * @param uri 已发布的录音条目 URI。
+     * @param mimeType 已写入媒体库的录音 MIME 类型。
+     */
+    @Suppress("DEPRECATION")
+    private fun scanPublishedRecording(context: Context, uri: Uri, mimeType: String) {
+        runCatching {
+            val path = context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null,
+                null,
+                null
+            )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            if (!path.isNullOrBlank()) {
+                MediaScannerConnection.scanFile(context.applicationContext, arrayOf(path), arrayOf(mimeType), null)
+            }
+        }
     }
 
     /**
@@ -1018,8 +1142,17 @@ internal object ExtendedArchiveContent {
      *
      * @property collection 目标 MediaStore 集合 URI。
      * @property relativePath 目标公共目录相对路径前缀。
+     * @property verifyRecordingBytes 是否在发布前回读并校验录音字节。
+     * @property moveRecordingOnPublish 是否将暂存录音移入目标目录并立即请求扫描。
+     * @property flattenDirectories 是否将文件直接写入目标目录根层，由 MediaStore 分配同名文件的唯一文件名。
      */
-    private data class RestoreTarget(val collection: Uri, val relativePath: String)
+    private data class RestoreTarget(
+        val collection: Uri,
+        val relativePath: String,
+        val verifyRecordingBytes: Boolean = false,
+        val moveRecordingOnPublish: Boolean = false,
+        val flattenDirectories: Boolean = false
+    )
 
     /**
      * 单次媒体分类过滤复制的汇总结果。

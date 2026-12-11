@@ -1732,7 +1732,11 @@ class BackupPipelineRepository(
                         message = "扩展数据恢复服务未初始化"
                     )
                 onProgress(0.75f, "正在恢复 ${archive.extendedDataType.label}...")
-                val extRes = service.restoreSingle(archive.extendedDataType, restoreDir.absolutePath) { cancelFlag.exists() }
+                val extRes = service.restoreSingle(
+                    archive.extendedDataType,
+                    restoreDir.absolutePath,
+                    mode = activeMode
+                ) { cancelFlag.exists() }
                 onProgress(1f, extRes.message)
                 return@withContext RestoreOutcome(
                     success = extRes.success,

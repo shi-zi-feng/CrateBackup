@@ -13,7 +13,7 @@ import java.util.concurrent.CancellationException
  * 录音目录中的文件归类枚举，用于恢复时将音频与非音频附件路由至不同公共媒体目录。
  */
 internal enum class RecordingFileKind {
-    /** 音频文件（恢复至 `Music/CrateBackup/Recordings`）。 */
+    /** 音频文件，恢复至目标品牌的录音目录。 */
     AUDIO,
 
     /** 非音频附件（恢复至 `Download/CrateBackup/RecordingAttachments`）。 */
