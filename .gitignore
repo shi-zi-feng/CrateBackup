@@ -1,5 +1,11 @@
 *.iml
 .gradle
+/.gradle-cache/
+/.android-sdk/
+/.android-user/
+/.toolchain/
+/.cargo-home/
+/.rustup-home/
 /local.properties
 /.idea/caches
 /.idea/libraries
