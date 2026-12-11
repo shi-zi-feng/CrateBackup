@@ -2,6 +2,7 @@ package io.cratebackup.app.data
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Process
 import androidx.core.content.FileProvider
 import io.cratebackup.app.domain.ActiveBackupState
@@ -21,6 +22,9 @@ import io.cratebackup.app.extended.ExtendedExportProgressCallback
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
 import io.cratebackup.app.nativebridge.RustJsonResultParser
+import io.cratebackup.app.note.CrossBrandNoteRestore
+import io.cratebackup.app.note.NoteMigrationException
+import io.cratebackup.app.note.NoteVendor
 import io.cratebackup.app.shizuku.ShizukuShellHelper
 import java.io.File
 import java.text.SimpleDateFormat
@@ -1585,7 +1589,7 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 还原指定归档。
+     * 还原指定归档。跨品牌 Root 笔记归档按目标库格式追加，其余归档沿用原有恢复流程。
      *
      * @param archive 待还原的归档记录。
      * @param activeMode 当前选中的运行模式（Root 或无 Root）。
@@ -1747,6 +1751,39 @@ class BackupPipelineRepository(
             val targetUserId = manifest?.userId ?: archive.userId
             val isSystemApp = manifest?.isSystemApp ?: archive.isSystemApp
             val includesApk = manifest?.includesApk ?: archive.includesApk
+
+            val sourceNotes = NoteVendor.entries.firstOrNull { it.packageName == archive.packageName }
+            val targetNotes = sourceNotes?.let { NoteVendor.forDevice(Build.BRAND, Build.MANUFACTURER) }
+            if (sourceNotes != null && targetNotes != null && sourceNotes != targetNotes) {
+                val sourceDb = CrossBrandNoteRestore.sourceDatabase(restoreDir, sourceNotes)
+                if (sourceDb != null || (manifest?.includesPrivateData ?: archive.includesPrivateData)) {
+                    // 必须在 APK 安装前分流，避免把源厂商应用或完整私有目录写到目标设备。
+                    if (activeMode != BackupMode.ROOT || targetUserId != 0) {
+                        return@withContext RestoreOutcome(false, "跨品牌笔记迁移需要 Root 模式和主空间备份")
+                    }
+                    if (manifest?.packageName != sourceNotes.packageName || manifest.versionName != sourceNotes.versionName ||
+                        sourceDb == null
+                    ) {
+                        return@withContext RestoreOutcome(false, "笔记备份版本不受支持或缺少数据库")
+                    }
+                    onProgress(0.72f, "正在转换并恢复到${targetNotes.label}笔记...")
+                    val result = try {
+                        CrossBrandNoteRestore.restore(rootShellHelper, restoreDir, sourceDb, sourceNotes, targetNotes) {
+                            cancelFlag.exists()
+                        }
+                    } catch (_: CancellationException) {
+                        return@withContext RestoreOutcome(false, "已取消笔记迁移")
+                    } catch (error: NoteMigrationException) {
+                        // 只显示受控的迁移提示，底层文件路径和 SQLite 内容留在应用内部。
+                        return@withContext RestoreOutcome(false, error.message ?: "笔记迁移失败")
+                    } catch (_: Exception) {
+                        return@withContext RestoreOutcome(false, "无法读写笔记迁移数据")
+                    }
+                    val message = result.message()
+                    onProgress(1f, message)
+                    return@withContext RestoreOutcome(result.hasRestoredNotes, message)
+                }
+            }
 
             val apksDir = File(restoreDir, "apks")
             val apkFiles = apksDir.listFiles()
