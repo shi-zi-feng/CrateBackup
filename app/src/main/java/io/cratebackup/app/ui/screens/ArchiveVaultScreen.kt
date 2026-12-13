@@ -2,6 +2,7 @@ package io.cratebackup.app.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.VerifyState
@@ -52,6 +54,7 @@ import io.cratebackup.app.ui.components.PassphraseDialog
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.components.formatTimestamp
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -173,6 +176,23 @@ fun ArchiveVaultScreen(
     // 删除批次二次确认弹窗。
     val deleteTarget = deleteConfirmSession
     if (deleteTarget != null) {
+        // 深色模式的确认框仍使用奶油色底，标题需按外观风格改用深色前景保持对比度。
+        val deleteTitleColor = if (isSystemInDarkTheme()) {
+            when (LocalAppThemeStyle.current) {
+                AppThemeStyle.CARTOON_CRAFT -> Color.Black
+                AppThemeStyle.MATERIAL_YOU -> MaterialTheme.colorScheme.onSurface.let { color ->
+                    val darkeningFactor = 0.42f
+                    Color(
+                        red = color.red * darkeningFactor,
+                        green = color.green * darkeningFactor,
+                        blue = color.blue * darkeningFactor,
+                        alpha = color.alpha
+                    )
+                }
+            }
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        }
         AlertDialog(
             onDismissRequest = { deleteConfirmSession = null },
             containerColor = CrateColors.CreamCard,
@@ -180,7 +200,8 @@ fun ArchiveVaultScreen(
             title = {
                 Text(
                     text = "确认删除此备份批次？",
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    color = deleteTitleColor
                 )
             },
             text = {
