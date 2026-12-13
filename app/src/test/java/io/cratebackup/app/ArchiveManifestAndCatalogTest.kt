@@ -33,7 +33,8 @@ class ArchiveManifestAndCatalogTest {
     val tempFolder = TemporaryFolder()
 
     /**
-     * 验证包含中文应用名、分身空间、登录态元信息（权限与 SSAID）及 Split APK 的清单 JSON 往返完全一致。
+     * 验证包含中文应用名、分身空间、登录态元信息（权限与 SSAID）、Split APK 和可移植备份批次的清单 JSON 往返完全一致，
+     * 防止归档跨设备传输后丢失同批归组信息。
      */
     @Test
     fun archiveManifest_utf8RoundTripWithLoginMeta_preservesAllFields() {
@@ -59,7 +60,9 @@ class ArchiveManifestAndCatalogTest {
                 "android.permission.CAMERA",
                 "android.permission.POST_NOTIFICATIONS"
             ),
-            ssaid = "0123456789abcdef"
+            ssaid = "0123456789abcdef",
+            sessionId = "batch_portable_1735000000000",
+            sessionLabel = "2024-12-24 18:13 备份"
         )
 
         val json = original.toJsonString()
@@ -76,6 +79,18 @@ class ArchiveManifestAndCatalogTest {
     fun archiveManifest_invalidJson_returnsNull() {
         assertNull(ArchiveManifest.fromJsonString("{}"))
         assertNull(ArchiveManifest.fromJsonString("not-json"))
+    }
+
+    /** 确认旧版归档清单缺少可移植批次字段时仍可读取，并回落为空批次元数据。 */
+    @Test
+    fun archiveManifest_withoutPortableSessionFields_usesEmptyDefaults() {
+        val parsed = ArchiveManifest.fromJsonString(
+            """{"schemaVersion":2,"packageName":"com.example.legacy"}"""
+        )
+
+        assertNotNull(parsed)
+        assertEquals("", parsed?.sessionId)
+        assertEquals("", parsed?.sessionLabel)
     }
 
     /**

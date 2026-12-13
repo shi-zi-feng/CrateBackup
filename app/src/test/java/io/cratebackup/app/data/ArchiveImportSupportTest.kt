@@ -19,7 +19,7 @@ class ArchiveImportSupportTest {
     @get:Rule
     val temporaryFolder = TemporaryFolder()
 
-    /** 确认已验证归档优先采用清单字段，防止恢复列表丢失分身和备份范围信息。 */
+    /** 确认已验证归档优先采用清单字段并恢复可移植批次，防止跨设备后同批备份散落成单项。 */
     @Test
     fun createRecordFromVerifiedArchive_usesManifestMetadata() {
         val file = temporaryFolder.newFile("demo.cbak").apply { writeBytes(ByteArray(32)) }
@@ -36,7 +36,9 @@ class ArchiveImportSupportTest {
             includesPrivateData = true,
             userId = 999,
             userLabel = "分身 #999",
-            preservesLoginMeta = true
+            preservesLoginMeta = true,
+            sessionId = "batch_cross_device_1765000000000",
+            sessionLabel = "2026-12-06 10:00 备份"
         )
 
         val record = ArchiveImportSupport.createRecord(
@@ -59,6 +61,8 @@ class ArchiveImportSupportTest {
         assertEquals("verified-hash", record.blake3Hash)
         assertTrue(record.includesPrivateData)
         assertTrue(record.preservesLoginMeta)
+        assertEquals("batch_cross_device_1765000000000", record.sessionId)
+        assertEquals("2026-12-06 10:00 备份", record.sessionLabel)
     }
 
     /** 确认缺少正确口令时仍登记加密归档且保持未验证，避免接收文件从恢复入口消失。 */
@@ -82,6 +86,7 @@ class ArchiveImportSupportTest {
         assertEquals(999, record.userId)
         assertTrue(record.encrypted)
         assertEquals(VerifyState.UNKNOWN, record.verifiedState)
+        assertTrue(record.sessionId.startsWith("import_"))
     }
 
     /** 确认普通文件不会混入归档目录。 */
@@ -91,7 +96,7 @@ class ArchiveImportSupportTest {
         assertEquals(null, ArchiveImportSupport.createRecord(file, NativeVerifyArchiveResult(ok = true, valid = true)))
     }
 
-    /** 确认收到的有效归档写入恢复目录且记录路径和稳定 ID 可查询。 */
+    /** 确认收到的有效归档恢复清单批次信息并写入可查询的恢复目录记录。 */
     @Test
     fun importArchiveFile_registersReceivedArchiveInRestoreCatalog() = kotlinx.coroutines.test.runTest {
         val directory = temporaryFolder.newFolder("received")
@@ -109,8 +114,32 @@ class ArchiveImportSupportTest {
         val catalog = store.loadRecords(pruneMissing = true)
 
         assertEquals("com.example.demo", imported?.packageName)
+        assertEquals("batch_import_fixture", imported?.sessionId)
         assertEquals(1, catalog.size)
         assertEquals(imported?.id, catalog.single().id)
+    }
+
+    /** 确认分别导入的归档只要携带同一可移植批次 ID，就仍保留在同一恢复批次中。 */
+    @Test
+    fun importArchiveFiles_withSharedPortableSession_keepsBatchGrouping() = kotlinx.coroutines.test.runTest {
+        val directory = temporaryFolder.newFolder("received_batch")
+        val firstArchive = File(directory, "first.cbak").apply { writeBytes(ByteArray(16)) }
+        val secondArchive = File(directory, "second.cbak").apply { writeBytes(ByteArray(24)) }
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "batch_catalog.json"))
+        val repo = BackupPipelineRepository(
+            workCacheDir = temporaryFolder.newFolder("batch_work"),
+            nativeEngine = FakeImportNativeEngine(),
+            rootShellHelper = io.cratebackup.app.data.RootShellHelper(),
+            catalogStore = store
+        )
+
+        assertTrue(repo.importArchiveFile(firstArchive) != null)
+        assertTrue(repo.importArchiveFile(secondArchive) != null)
+        val importedRecords = store.loadRecords(pruneMissing = true)
+
+        assertEquals(2, importedRecords.size)
+        assertTrue(importedRecords.all { it.sessionId == "batch_import_fixture" })
+        assertTrue(importedRecords.all { it.sessionLabel == "跨设备导入批次" })
     }
 
     /** 为目录导入测试提供确定性的归档校验结果，避免依赖 JNI 文件内容。 */
@@ -135,7 +164,9 @@ class ArchiveImportSupportTest {
                 encrypted = false,
                 createdAtEpochMs = 1_765_000_000_000L,
                 apkEntryNames = listOf("base.apk"),
-                includesPrivateData = false
+                includesPrivateData = false,
+                sessionId = "batch_import_fixture",
+                sessionLabel = "跨设备导入批次"
             ).toJsonString()
         )
     }

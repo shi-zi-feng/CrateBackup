@@ -29,6 +29,8 @@ import org.json.JSONObject
  * @property grantedPermissions 备份时该应用在目标用户空间已授予的运行时权限列表。
  * @property ssaid 若系统 `settings_ssaid.xml` 为可读明文 XML 时记录的该应用 SSAID（Android 12+ ABX 二进制格式下为空，避免破坏系统文件）。
  * @property includesApk 归档中是否包含应用本体 APK（仅数据备份时为 `false`，还原时将跳过 APK 安装步骤）。
+ * @property sessionId 生成该归档的备份批次 ID，用于跨设备导入后恢复同批归档的分组；旧归档可能为空。
+ * @property sessionLabel 生成该归档的备份批次标题，供跨设备导入后显示；旧归档可能为空。
  */
 data class ArchiveManifest(
     val schemaVersion: Int = 2,
@@ -50,11 +52,13 @@ data class ArchiveManifest(
     val preservesLoginMeta: Boolean = false,
     val grantedPermissions: List<String> = emptyList(),
     val ssaid: String? = null,
-    val includesApk: Boolean = true
+    val includesApk: Boolean = true,
+    val sessionId: String = "",
+    val sessionLabel: String = ""
 ) {
 
     /**
-     * 将当前清单对象序列化为规范的 UTF-8 JSON 字符串。
+     * 将当前清单对象序列化为规范的 UTF-8 JSON 字符串，并在存在时携带可移植的批次分组信息。
      *
      * @return 序列化后的 JSON 文本。
      */
@@ -78,6 +82,12 @@ data class ArchiveManifest(
         obj.put("includesApk", includesApk)
         obj.put("userId", userId)
         obj.put("userLabel", userLabel)
+        if (sessionId.isNotBlank()) {
+            obj.put("sessionId", sessionId)
+        }
+        if (sessionLabel.isNotBlank()) {
+            obj.put("sessionLabel", sessionLabel)
+        }
         obj.put("isSystemApp", isSystemApp)
         obj.put("preservesLoginMeta", preservesLoginMeta)
         val permsArray = JSONArray()
@@ -92,10 +102,10 @@ data class ArchiveManifest(
     companion object {
 
         /**
-         * 从 JSON 字符串反序列化 [ArchiveManifest]（向下兼容 schemaVersion = 1）。
+         * 从 JSON 字符串反序列化 [ArchiveManifest]（向下兼容 schemaVersion = 1 及缺少批次字段的旧清单）。
          *
          * @param rawJson 待解析的 JSON 文本。
-         * @return 解析成功返回 [ArchiveManifest]，结构损坏或缺少包名时返回 `null`。
+         * @return 解析成功返回 [ArchiveManifest]，可选批次字段缺失时回落为空串；结构损坏或缺少包名时返回 `null`。
          */
         fun fromJsonString(rawJson: String): ArchiveManifest? {
             return try {
@@ -141,7 +151,9 @@ data class ArchiveManifest(
                     preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false),
                     grantedPermissions = grantedPerms,
                     ssaid = ssaid,
-                    includesApk = obj.optBoolean("includesApk", true)
+                    includesApk = obj.optBoolean("includesApk", true),
+                    sessionId = obj.optString("sessionId", "").trim(),
+                    sessionLabel = obj.optString("sessionLabel", "").trim()
                 )
             } catch (_: Exception) {
                 null

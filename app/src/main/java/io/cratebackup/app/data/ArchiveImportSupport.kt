@@ -27,6 +27,7 @@ internal object ArchiveImportSupport {
 
     /**
      * 根据归档文件与原生校验结果生成可持久化的目录记录。
+     * 若清单包含批次字段则沿用原批次以恢复跨设备归组，旧清单继续按单个归档建立导入批次。
      * 方法会读取文件属性但不修改文件；只有校验成功或明确的口令认证失败才允许登记。
      *
      * @param file 待导入的归档文件。
@@ -51,7 +52,10 @@ internal object ArchiveImportSupport {
         val appName = manifest?.appName?.takeIf { it.isNotBlank() }
             ?: filename?.packageName
             ?: "待识别的传输归档"
-        val sessionLabel = "导入归档 · ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(createdAt))}"
+        val importedSessionId = manifest?.sessionId?.takeIf { it.isNotBlank() }
+            ?: "import_$stableId"
+        val sessionLabel = manifest?.sessionLabel?.takeIf { it.isNotBlank() }
+            ?: "导入归档 · ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(createdAt))}"
         val authFailure = verification.error?.contains("Authentication failed", ignoreCase = true) == true
         if ((!verification.ok || !verification.valid) && !authFailure) return null
 
@@ -76,7 +80,7 @@ internal object ArchiveImportSupport {
             isSystemApp = manifest?.isSystemApp ?: false,
             includesPrivateData = manifest?.let { it.includesPrivateData || it.includesDeviceEncryptedData } ?: false,
             preservesLoginMeta = manifest?.preservesLoginMeta ?: false,
-            sessionId = "import_$stableId",
+            sessionId = importedSessionId,
             sessionLabel = sessionLabel,
             includesApk = manifest?.includesApk ?: true
         )

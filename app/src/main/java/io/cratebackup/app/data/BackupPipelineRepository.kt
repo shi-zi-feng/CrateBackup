@@ -656,7 +656,9 @@ class BackupPipelineRepository(
                 preservesLoginMeta = prepared.preservesLoginMeta,
                 grantedPermissions = prepared.grantedPermissions,
                 ssaid = prepared.plaintextSsaid,
-                includesApk = includesApk
+                includesApk = includesApk,
+                sessionId = sessionId,
+                sessionLabel = sessionLabel
             )
 
             val fileName = buildArchiveFileName(app.userId, app.packageName, app.versionName, createdAt)
@@ -1225,7 +1227,9 @@ class BackupPipelineRepository(
                 includesPrivateData = true,
                 includesApk = false,
                 userId = 0,
-                userLabel = "扩展数据"
+                userLabel = "扩展数据",
+                sessionId = sessionId,
+                sessionLabel = sessionLabel
             )
 
             val fileName = buildArchiveFileName(0, syntheticPkg, "ext", createdAt)

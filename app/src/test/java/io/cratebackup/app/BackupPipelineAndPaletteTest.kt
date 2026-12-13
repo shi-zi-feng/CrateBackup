@@ -54,8 +54,8 @@ class BackupPipelineAndPaletteTest {
     val tempFolder = TemporaryFolder()
 
     /**
-     * 验证备份单应用时阶段严格按 `SCANNING -> SLICING -> PACKING_BOX -> SEALING -> DISPATCHING` 推进，
-     * 并正确落盘归档索引记录。
+     * 验证备份单应用时阶段推进、归档索引落盘及批次元数据写入归档清单，
+     * 防止备份经其他设备中转后无法恢复原始批次分组。
      */
     @Test
     fun backupSingleApp_emitsOrderedStagesAndWritesCatalog() = runTest {
@@ -104,6 +104,8 @@ class BackupPipelineAndPaletteTest {
             cancelFlagFile = cancelFlag,
             completedPackages = emptySet(),
             failedPackages = emptyMap(),
+            sessionId = "batch_portable_test",
+            sessionLabel = "跨设备批次测试",
             onStateUpdate = { state ->
                 if (observedStages.lastOrNull() != state.stage) {
                     observedStages.add(state.stage)
@@ -125,6 +127,10 @@ class BackupPipelineAndPaletteTest {
         assertEquals(1, saved.size)
         assertEquals("blake3_fake_hash_001", saved.first().blake3Hash)
         assertEquals(VerifyState.VALID, saved.first().verifiedState)
+        assertEquals("batch_portable_test", saved.first().sessionId)
+        val manifest = ArchiveManifest.fromJsonString(fakeEngine.lastManifestJson.orEmpty())
+        assertEquals("batch_portable_test", manifest?.sessionId)
+        assertEquals("跨设备批次测试", manifest?.sessionLabel)
     }
 
     /**
@@ -773,7 +779,8 @@ class BackupPipelineAndPaletteTest {
          */
         var lastArchiveEntries: List<String> = emptyList()
 
-        private var lastManifestJson: String? = null
+        /** 最近一次归档打包收到的清单 JSON，用于验证流水线传入元数据。 */
+        var lastManifestJson: String? = null
 
         /**
          * 返回测试替身引擎版本标识。
