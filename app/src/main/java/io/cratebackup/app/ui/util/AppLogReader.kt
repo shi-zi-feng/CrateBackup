@@ -2,6 +2,7 @@ package io.cratebackup.app.ui.util
 
 import android.content.Context
 import android.net.Uri
+import android.os.Process
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
@@ -15,16 +16,24 @@ internal object AppLogReader {
     private const val COMMAND = "/system/bin/logcat"
 
     /**
-     * 在 I/O 调度器读取有限数量的日志行，并过滤包含敏感字段名称的内容。
+     * 在 I/O 调度器读取当前应用进程的有限日志行，并过滤包含敏感字段名称的内容。
      *
-     * Android 仅向普通应用进程开放其自身 UID 可见的 Logcat 记录。读取失败或命令不可用时返回空列表，
+     * 通过当前进程 PID 限定读取范围，避免混入本应用其他进程或系统组件的记录。读取失败或命令不可用时返回空列表，
      * 不影响设置页面生命周期，也不记录任何日志内容或异常详情。
      *
      * @return 按系统输出顺序排列的近期非敏感日志行，最多返回 160 行。
      */
     suspend fun readRecentLogs(): List<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val process = ProcessBuilder(COMMAND, "-d", "-t", "160", "-v", "time")
+            val process = ProcessBuilder(
+                COMMAND,
+                "-d",
+                "-t",
+                "160",
+                "-v",
+                "time",
+                "--pid=${Process.myPid()}"
+            )
                 .redirectErrorStream(true)
                 .start()
             val lines = process.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
