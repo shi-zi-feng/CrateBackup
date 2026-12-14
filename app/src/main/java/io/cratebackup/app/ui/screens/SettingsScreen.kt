@@ -2,6 +2,7 @@ package io.cratebackup.app.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -16,15 +17,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.ListAlt
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
@@ -32,6 +37,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Refresh
@@ -44,6 +50,7 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -52,10 +59,13 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +73,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -81,6 +92,8 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.util.AppLogReader
+import kotlinx.coroutines.launch
 
 /**
  * 工坊设置界面（5 大分组卡片重构版，完整适配卡通纸箱工坊与 Material Design 3 浅/深色四态主题）。
@@ -95,6 +108,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
  * 性能与状态约定：
  * - 采用 [LazyColumn] 并为每组设置稳定 `key` 与 `contentType`，静态分组卡片不订阅按压态动画；
  * - 仅接收设置页直接依赖的细粒度状态字段，隔离后台扫描与进度更新导致的无效重组。
+ * - 进入页面时异步读取当前应用可见的有限 Logcat 记录，并允许用户手动刷新。
  *
  * @param settings 当前持久化的全局备份设置。
  * @param rootAvailable 当前设备是否检测到可用 Root 权限。
@@ -150,6 +164,32 @@ fun SettingsScreen(
         mutableStateOf(settings.defaultPassphrase)
     }
     var passphraseVisible by remember { mutableStateOf(false) }
+    var recentLogLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isLoadingLogs by remember { mutableStateOf(false) }
+    var showLogsDialog by remember { mutableStateOf(false) }
+    val logRefreshScope = rememberCoroutineScope()
+    val displayedLogLines = recentLogLines.takeLast(40).asReversed()
+
+    val logExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            logRefreshScope.launch {
+                val exported = AppLogReader.exportLogs(context, uri, recentLogLines)
+                Toast.makeText(
+                    context,
+                    if (exported) "日志已导出为 TXT" else "日志导出失败",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        isLoadingLogs = true
+        recentLogLines = AppLogReader.readRecentLogs()
+        isLoadingLogs = false
+    }
 
     val dirPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -767,9 +807,110 @@ fun SettingsScreen(
             }
         }
 
+        item(key = "settings_logs", contentType = "settings_group") {
+            CartoonCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = CrateColors.KraftPaperSurface,
+                onClick = { showLogsDialog = true },
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(
+                            text = "运行日志",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = scheme.onSurface
+                        )
+                        Text(
+                            text = if (isLoadingLogs) "正在读取近期记录…" else "最近 ${recentLogLines.size} 条应用记录",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ListAlt,
+                        contentDescription = "打开运行日志",
+                        tint = scheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         item(key = "settings_bottom_spacer", contentType = "spacer") {
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    if (showLogsDialog) {
+        AlertDialog(
+            onDismissRequest = { showLogsDialog = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("运行日志", style = MaterialTheme.typography.titleLarge)
+                    IconButton(
+                        enabled = !isLoadingLogs,
+                        onClick = {
+                            logRefreshScope.launch {
+                                isLoadingLogs = true
+                                recentLogLines = AppLogReader.readRecentLogs()
+                                isLoadingLogs = false
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新日志")
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (isLoadingLogs) "正在读取…" else "显示最近 ${displayedLogLines.size} 条 · 可导出最多 ${recentLogLines.size} 条",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant
+                    )
+                    if (displayedLogLines.isEmpty()) {
+                        Text(
+                            text = if (isLoadingLogs) "" else "暂无可显示的应用日志",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = displayedLogLines.joinToString("\n\n"),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !isLoadingLogs && recentLogLines.isNotEmpty(),
+                    onClick = { logExportLauncher.launch("cratebackup-logs.txt") }
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null)
+                    Text("导出 TXT")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLogsDialog = false }) {
+                    Text("关闭")
+                }
+            },
+            containerColor = CrateColors.CreamCard
+        )
     }
 }
 
