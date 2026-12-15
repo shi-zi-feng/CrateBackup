@@ -785,28 +785,6 @@ fun SettingsScreen(
             }
         }
 
-        // 底部简洁版本信息页脚。
-        item(key = "settings_footer", contentType = "footer") {
-            CartoonCard(
-                modifier = Modifier.fillMaxWidth(),
-                containerColor = CrateColors.KraftPaperSurface,
-                contentPadding = PaddingValues(14.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "CrateBackup v1.0",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = scheme.onSurface
-                    )
-                    Text(
-                        text = "高级备份 · 安全、极速、温暖的本地备份工坊",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = scheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
         item(key = "settings_logs", contentType = "settings_group") {
             CartoonCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -835,6 +813,28 @@ fun SettingsScreen(
                         imageVector = Icons.AutoMirrored.Rounded.ListAlt,
                         contentDescription = "打开运行日志",
                         tint = scheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // 运行日志位于版本信息卡片之前，便于在设置页底部快速查阅。
+        item(key = "settings_footer", contentType = "footer") {
+            CartoonCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = CrateColors.KraftPaperSurface,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "CrateBackup v1.0",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface
+                    )
+                    Text(
+                        text = "高级备份 · 安全、极速、温暖的本地备份工坊",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant
                     )
                 }
             }
