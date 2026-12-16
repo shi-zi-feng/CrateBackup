@@ -717,7 +717,7 @@ open class RootShellHelper {
     /**
      * 在还原完成后为目标用户空间重新授予归档清单中记录的运行时权限。
      *
-     * 单条权限授予失败不会中断整体流程（部分系统版本可能已移除旧权限）。
+     * 单条权限授予失败不会中断整体流程（部分系统版本可能已移除旧权限）。设备日志访问权限由系统单独确认，旧归档中的 `READ_LOGS` 也会在此过滤。
      *
      * @param userId 目标用户 ID。
      * @param packageName 目标应用包名。
@@ -732,7 +732,7 @@ open class RootShellHelper {
         if (userId < 0 || !isValidPackageName(packageName) || permissions.isEmpty()) {
             return ShellCommandResult(exitCode = 0, stdout = "", stderr = "")
         }
-        val validPerms = permissions.filter { PERMISSION_REGEX.matches(it) }
+        val validPerms = filterRestorableRuntimePermissions(permissions)
         if (validPerms.isEmpty()) {
             return ShellCommandResult(exitCode = 0, stdout = "", stderr = "")
         }
@@ -926,12 +926,28 @@ open class RootShellHelper {
     companion object {
         private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
         private val PERMISSION_REGEX = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
+        /** 全设备日志访问权限由系统单独确认，不应随应用归档跨设备重新授予。 */
+        private const val DEVICE_LOGS_PERMISSION = "android.permission.READ_LOGS"
         private val USER_INFO_REGEX = Regex("""UserInfo\{(\d+):([^:]*):([0-9a-fA-F]+)\}""")
         private val SETTING_TAG_REGEX = Regex("""<setting\b[^>]*>""")
         private val ATTR_PACKAGE_REGEX = Regex("""\bpackage="([^"]+)"""")
         private val ATTR_VALUE_REGEX = Regex("""\bvalue="([^"]+)"""")
         private val DU_USER_DATA_REGEX = Regex("""^/data/user(?:_de)?/(\d+)/([^/\s]+)$""")
         private val DU_EXTERNAL_MEDIA_REGEX = Regex("""^/data/media/(\d+)/Android/(?:data|obb|media)/([^/\s]+)$""")
+
+        /**
+         * 过滤可跨恢复流程重新授予的普通运行时权限，阻止旧归档携带的设备日志访问权限进入 `pm grant`。
+         *
+         * @param permissions 归档或系统包信息中记录的权限名称列表。
+         * @return 去重后的合法权限列表，排除设备日志访问等不应由普通运行时权限恢复流程授予的权限。
+         */
+        fun filterRestorableRuntimePermissions(permissions: List<String>): List<String> {
+            return permissions.asSequence()
+                .filter { PERMISSION_REGEX.matches(it) }
+                .filterNot { it == DEVICE_LOGS_PERMISSION }
+                .distinct()
+                .toList()
+        }
 
         /**
          * 构造单次 `du -sk` 批量统计多个用户空间下全部应用数据目录（CE + DE + 外部 data/obb/media）的 Shell 脚本。
@@ -1118,11 +1134,12 @@ open class RootShellHelper {
         }
 
         /**
-         * 从 `dumpsys package <pkg>` 输出中提取指定用户空间已授予的运行时权限列表。
+         * 从 `dumpsys package <pkg>` 输出中提取指定用户空间已授予且可安全恢复的运行时权限列表。
+         * 全设备日志权限由系统单独确认，因此不会写入新归档的权限快照。
          *
          * @param dumpsysOutput `dumpsys package` 输出全文。
          * @param userId 目标用户 ID。
-         * @return 去重后的已授权运行时权限列表。
+         * @return 去重后的可恢复运行时权限列表，排除设备日志访问特权。
          */
         fun parseGrantedRuntimePermissions(dumpsysOutput: String, userId: Int): List<String> {
             val granted = LinkedHashSet<String>()
@@ -1151,7 +1168,7 @@ open class RootShellHelper {
                     val colonIdx = trimmed.indexOf(':')
                     if (colonIdx > 0 && trimmed.contains("granted=true")) {
                         val perm = trimmed.substring(0, colonIdx).trim()
-                        if (PERMISSION_REGEX.matches(perm)) {
+                        if (PERMISSION_REGEX.matches(perm) && perm != DEVICE_LOGS_PERMISSION) {
                             granted.add(perm)
                         }
                     }

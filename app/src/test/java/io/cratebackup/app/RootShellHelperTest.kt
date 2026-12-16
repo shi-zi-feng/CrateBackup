@@ -87,7 +87,9 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证 `dumpsys package` 输出按目标用户段准确提取已授予的运行时权限，排除未授予权限与其他用户权限。
+     * 验证 `dumpsys package` 输出按目标用户段提取可恢复的已授予运行时权限，排除未授予权限、其他用户权限和设备日志特权。
+     *
+     * @return 无，断言失败时由 JUnit 将测试标记为失败。
      */
     @Test
     fun parseGrantedRuntimePermissions_scopesToTargetUserAndGrantedOnly() {
@@ -96,6 +98,7 @@ class RootShellHelperTest {
               runtime permissions:
                 android.permission.CAMERA: granted=true, flags=[ USER_SET ]
                 android.permission.READ_CONTACTS: granted=false, flags=[ USER_SET ]
+                android.permission.READ_LOGS: granted=true, flags=[ USER_SET ]
             User 999: ceDataInode=67890 installed=true
               runtime permissions:
                 android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SET ]
@@ -110,6 +113,26 @@ class RootShellHelperTest {
         assertEquals(
             listOf("android.permission.ACCESS_FINE_LOCATION", "android.permission.RECORD_AUDIO"),
             RootShellHelper.parseGrantedRuntimePermissions(dumpsys, 999)
+        )
+    }
+
+    /**
+     * 验证权限恢复过滤器兼容旧归档并排除 `READ_LOGS`，防止恢复流程重新授予设备日志访问权限。
+     *
+     * @return 无；断言合法权限去重保留且日志特权与非法权限被过滤。
+     */
+    @Test
+    fun filterRestorableRuntimePermissions_excludesDeviceLogPermissionFromLegacyArchives() {
+        assertEquals(
+            listOf("android.permission.CAMERA"),
+            RootShellHelper.filterRestorableRuntimePermissions(
+                listOf(
+                    "android.permission.CAMERA",
+                    "android.permission.READ_LOGS",
+                    "android.permission.CAMERA",
+                    "invalid permission"
+                )
+            )
         )
     }
 
