@@ -239,10 +239,10 @@ class ArchiveCatalogStore(private val indexFile: File) {
         }
 
         /**
-         * 从 JSON 数组文本反序列化归档记录列表（向下兼容旧版未含多用户字段的索引）。
+         * 从 JSON 数组文本反序列化归档记录列表，并为旧索引中的扩展归档补回照片或视频类型标记。
          *
          * @param rawJson 原始 JSON 文本。
-         * @return 成功解析的 [ArchiveRecord] 列表。
+         * @return 成功解析的 [ArchiveRecord] 列表；旧版媒体归档按保留元信息归入扩展数据。
          */
         fun parseRecordsJson(rawJson: String): List<ArchiveRecord> {
             val array = JSONArray(rawJson)
@@ -251,6 +251,10 @@ class ArchiveCatalogStore(private val indexFile: File) {
                 val obj = array.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "")
                 val packageName = obj.optString("packageName", "")
+                val appName = obj.optString("appName", packageName)
+                val versionName = obj.optString("versionName", "1.0")
+                val userLabel = obj.optString("userLabel", "主空间").ifBlank { "主空间" }
+                val includesApk = obj.optBoolean("includesApk", true)
                 val archivePath = obj.optString("archivePath", "")
                 if (id.isBlank() || packageName.isBlank() || archivePath.isBlank()) continue
 
@@ -295,13 +299,20 @@ class ArchiveCatalogStore(private val indexFile: File) {
                 } else {
                     null
                 }
+                val inferredExtendedType = ArchiveImportSupport.inferExtendedDataType(
+                    packageName = packageName,
+                    appName = appName,
+                    versionName = versionName,
+                    userLabel = userLabel,
+                    includesApk = includesApk
+                )
 
                 result.add(
                     ArchiveRecord(
                         id = id,
                         packageName = packageName,
-                        appName = obj.optString("appName", packageName),
-                        versionName = obj.optString("versionName", "1.0"),
+                        appName = appName,
+                        versionName = versionName,
                         backupMode = mode,
                         archivePath = archivePath,
                         archiveSizeBytes = obj.optLong("archiveSizeBytes", 0L),
@@ -311,14 +322,14 @@ class ArchiveCatalogStore(private val indexFile: File) {
                         compressionLevel = compression,
                         verifiedState = verifyState,
                         userId = obj.optInt("userId", 0),
-                        userLabel = obj.optString("userLabel", "主空间").ifBlank { "主空间" },
+                        userLabel = userLabel,
                         isSystemApp = obj.optBoolean("isSystemApp", false),
                         includesPrivateData = obj.optBoolean("includesPrivateData", false),
                         preservesLoginMeta = obj.optBoolean("preservesLoginMeta", false),
                         sessionId = obj.optString("sessionId", ""),
                         sessionLabel = obj.optString("sessionLabel", ""),
                         iconPixelGrid = iconPixelGrid,
-                        includesApk = obj.optBoolean("includesApk", true),
+                        includesApk = includesApk,
                         isIncremental = obj.optBoolean("isIncremental", false),
                         parentArchiveId = parentId,
                         indexPath = idxPath,
@@ -326,8 +337,8 @@ class ArchiveCatalogStore(private val indexFile: File) {
                         note = obj.optString("note", ""),
                         isLocked = obj.optBoolean("isLocked", false),
                         isCdcSnapshot = obj.optBoolean("isCdcSnapshot", false),
-                        isExtendedData = obj.optBoolean("isExtendedData", false),
-                        extendedDataType = extType
+                        isExtendedData = obj.optBoolean("isExtendedData", false) || inferredExtendedType != null,
+                        extendedDataType = extType ?: inferredExtendedType
                     )
                 )
             }

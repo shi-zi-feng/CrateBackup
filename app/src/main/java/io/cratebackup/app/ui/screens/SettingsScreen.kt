@@ -131,6 +131,7 @@ import kotlinx.coroutines.launch
  * @param onUpdateIncludeSystemApps 切换是否显示系统应用回调。
  * @param onUpdateBackupDirectory 更新备份目录与 SAF Tree URI 回调。
  * @param onOpenTransferHub 打开局域网互传 / FTP / 性能压测实验室回调。
+ * @return 设置页 Compose 内容；备份目录选取通过参数回调交由上层处理。
  */
 @Composable
 fun SettingsScreen(
@@ -515,10 +516,10 @@ fun SettingsScreen(
 
                         SettingsGroupDivider()
 
-                        // 3.5 备份目录与 SAF 镜像选择器。
+                        // 3.5 本地备份目录与 SAF 归档来源选择器。
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "备份目录与 SAF 镜像",
+                                text = "备份目录与 SAF 导入/镜像",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
                                 color = scheme.onSurface
                             )
@@ -532,11 +533,16 @@ fun SettingsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             CartoonButton(
-                                text = "选择自定义目录",
+                                text = "选择备份或恢复目录",
                                 leadingIcon = Icons.Rounded.FolderOpen,
                                 containerColor = CrateColors.KraftPaperSurface,
                                 shadowOffset = 2.dp,
                                 onClick = { dirPicker.launch(null) }
+                            )
+                            Text(
+                                text = "卸载重装后，Android 会清除目录授权。重新选择原备份文件夹，应用会自动扫描其中的 .cbak 归档。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant
                             )
                         }
                     }

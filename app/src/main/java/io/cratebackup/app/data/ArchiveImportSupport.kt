@@ -4,6 +4,7 @@ import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
 import java.io.File
@@ -27,7 +28,8 @@ internal object ArchiveImportSupport {
 
     /**
      * 根据归档文件与原生校验结果生成可持久化的目录记录。
-     * 若清单包含批次字段则沿用原批次以恢复跨设备归组，旧清单继续按单个归档建立导入批次。
+     * 若清单包含批次字段则沿用原批次以恢复跨设备归组，并从扩展归档的保留标记恢复照片、视频等数据类型。
+     * 旧清单继续按单个归档建立导入批次。
      * 方法会读取文件属性但不修改文件；只有校验成功或明确的口令认证失败才允许登记。
      *
      * @param file 待导入的归档文件。
@@ -52,6 +54,19 @@ internal object ArchiveImportSupport {
         val appName = manifest?.appName?.takeIf { it.isNotBlank() }
             ?: filename?.packageName
             ?: "待识别的传输归档"
+        val versionName = manifest?.versionName?.takeIf { it.isNotBlank() }
+            ?: filename?.versionName
+            ?: "未知"
+        val userLabel = manifest?.userLabel
+            ?: (filename?.userId?.takeIf { it != 0 }?.let { "用户 #$it" } ?: "主空间")
+        val includesApk = manifest?.includesApk ?: true
+        val extendedDataType = inferExtendedDataType(
+            packageName = packageName,
+            appName = appName,
+            versionName = versionName,
+            userLabel = userLabel,
+            includesApk = includesApk
+        )
         val importedSessionId = manifest?.sessionId?.takeIf { it.isNotBlank() }
             ?: "import_$stableId"
         val sessionLabel = manifest?.sessionLabel?.takeIf { it.isNotBlank() }
@@ -63,9 +78,7 @@ internal object ArchiveImportSupport {
             id = id,
             packageName = packageName,
             appName = appName,
-            versionName = manifest?.versionName?.takeIf { it.isNotBlank() }
-                ?: filename?.versionName
-                ?: "未知",
+            versionName = versionName,
             backupMode = manifest?.backupMode ?: BackupMode.NON_ROOT,
             archivePath = canonicalPath,
             archiveSizeBytes = file.length(),
@@ -75,15 +88,41 @@ internal object ArchiveImportSupport {
             compressionLevel = manifest?.compressionLevel ?: CompressionLevel.BALANCED,
             verifiedState = if (verification.ok && verification.valid) VerifyState.VALID else VerifyState.UNKNOWN,
             userId = manifest?.userId ?: filename?.userId ?: 0,
-            userLabel = manifest?.userLabel
-                ?: (filename?.userId?.takeIf { it != 0 }?.let { "用户 #$it" } ?: "主空间"),
+            userLabel = userLabel,
             isSystemApp = manifest?.isSystemApp ?: false,
             includesPrivateData = manifest?.let { it.includesPrivateData || it.includesDeviceEncryptedData } ?: false,
             preservesLoginMeta = manifest?.preservesLoginMeta ?: false,
             sessionId = importedSessionId,
             sessionLabel = sessionLabel,
-            includesApk = manifest?.includesApk ?: true
+            includesApk = includesApk,
+            isExtendedData = extendedDataType != null,
+            extendedDataType = extendedDataType
         )
+    }
+
+    /**
+     * 从本应用扩展归档的保留元信息恢复其扩展数据类型。
+     * 仅接受 `ext.<类型>` 包名、扩展归档版本标签、扩展空间标签和无 APK 标记同时匹配的记录，避免误分类同名普通应用。
+     *
+     * @param packageName 归档清单或文件名解析出的合成包名。
+     * @param appName 归档清单记录的扩展数据中文名称。
+     * @param versionName 归档清单记录的版本名称。
+     * @param userLabel 归档清单记录的空间标签。
+     * @param includesApk 归档是否包含应用 APK。
+     * @return 匹配的扩展数据类型；不满足扩展归档标记时返回 `null`。
+     */
+    internal fun inferExtendedDataType(
+        packageName: String,
+        appName: String,
+        versionName: String,
+        userLabel: String,
+        includesApk: Boolean
+    ): ExtendedDataType? {
+        if (versionName != "扩展数据" || userLabel != "扩展数据" || includesApk) return null
+        if (!packageName.startsWith("ext.")) return null
+        val typeName = packageName.removePrefix("ext.")
+        val type = ExtendedDataType.fromSerializedNameOrNull(typeName) ?: return null
+        return type.takeIf { it.label == appName }
     }
 
     /**

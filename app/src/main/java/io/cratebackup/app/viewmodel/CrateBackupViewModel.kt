@@ -158,8 +158,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var benchmarkJob: Job? = null
     private var verificationJob: Job? = null
     private var lastIncludeSystemApps: Boolean? = null
-    /** 记录最近处理的备份目录；目录切换时触发目录扫描与恢复列表刷新。 */
+    /** 记录最近处理的本地目录与 SAF 来源；任一变化都会刷新归档恢复列表。 */
     private var lastBackupDirPath: String? = null
+    /** 记录最近授权的 SAF 目录；重新选择外部目录后同步导入其中的归档。 */
+    private var lastBackupDirTreeUri: String? = null
 
     init {
         observeSettings()
@@ -169,7 +171,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 订阅 DataStore 配置变更，并在系统应用过滤条件变化时自动重新扫描应用列表。
+     * 订阅 DataStore 配置变更；系统应用过滤条件变化时重扫应用列表，本地备份目录或 SAF 来源变化时刷新归档列表。
+     * 收集工作由 ViewModel 生命周期内的协程执行，界面销毁后随作用域取消。
+     *
+     * @return 无返回值；协程由 ViewModel 作用域管理。
      */
     private fun observeSettings() {
         viewModelScope.launch {
@@ -179,9 +184,11 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     val shouldRefreshApps = lastIncludeSystemApps == null ||
                         lastIncludeSystemApps != settings.includeSystemApps
                     val shouldRefreshArchives = lastBackupDirPath == null ||
-                        lastBackupDirPath != settings.backupDirPath
+                        lastBackupDirPath != settings.backupDirPath ||
+                        lastBackupDirTreeUri != settings.backupDirTreeUri
                     lastIncludeSystemApps = settings.includeSystemApps
                     lastBackupDirPath = settings.backupDirPath
+                    lastBackupDirTreeUri = settings.backupDirTreeUri
 
                     _uiState.update { state ->
                         state.copy(settings = settings)
@@ -371,8 +378,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 在 IO 协程中刷新历史归档和备份批次；无传输任务时也扫描备份目录，将遗漏的 `.cbak` 纳入恢复仓库。
-     * 接收或传输仍在进行时只读现有索引，避免登记尚未写完的文件；索引及目录访问失败由底层存储逻辑降级处理。
+     * 在 IO 协程中刷新历史归档和备份批次；无传输任务时扫描本地目录及已授权的 SAF 目录，将遗漏的 `.cbak` 纳入恢复仓库。
+     * 接收或传输仍在进行时只读现有索引，避免登记尚未写完的文件；索引、授权及目录访问失败由底层存储逻辑降级处理。
+     *
+     * @return 无返回值；异步任务由 ViewModel 作用域管理。
      */
     fun refreshArchives() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -383,6 +392,25 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val records = if (transferInProgress) {
                 catalogStore.loadRecords(pruneMissing = true)
             } else {
+                val importedSafArchives = safMirrorHelper.importArchivesFromTree(
+                    treeUriString = settings.backupDirTreeUri,
+                    importRoot = File(getApplication<Application>().filesDir, "saf_archive_cache")
+                )
+                val knownPaths = catalogStore.loadRecords(pruneMissing = false)
+                    .mapTo(HashSet()) { record ->
+                        runCatching { File(record.archivePath).canonicalPath }
+                            .getOrDefault(record.archivePath)
+                    }
+                importedSafArchives
+                    .filter { file ->
+                        runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) !in knownPaths
+                    }
+                    .forEach { file ->
+                        pipelineRepository.importArchiveFile(
+                            file = file,
+                            passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+                        )
+                    }
                 pipelineRepository.importUnindexedArchives(
                     directory = File(settings.backupDirPath),
                     passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }

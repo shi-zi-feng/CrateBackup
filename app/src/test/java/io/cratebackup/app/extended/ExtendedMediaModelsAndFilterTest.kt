@@ -178,4 +178,21 @@ class ExtendedMediaModelsAndFilterTest {
             tempDir.deleteRecursively()
         }
     }
+
+    /**
+     * 验证照片和视频恢复路径保留备份中的多级目录结构，防止图集文件夹丢失并将图片混入照片总览目录。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun resolveBackupFolderRelativePath_preservesAlbumHierarchy() {
+        assertEquals(
+            "DCIM/Camera/",
+            ExtendedArchiveContent.resolveBackupFolderRelativePath("DCIM/Camera", "Pictures")
+        )
+        assertEquals(
+            "Pictures/",
+            ExtendedArchiveContent.resolveBackupFolderRelativePath("", "Pictures")
+        )
+    }
 }

@@ -5,19 +5,66 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Storage Access Framework (SAF) 归档镜像同步助手。
+ * Storage Access Framework (SAF) 归档导入与镜像同步助手。
  *
  * 当用户在引导页或设置中通过 `OpenDocumentTree` 选定了外部目录树 URI 时，
- * 在 Rust 原生引擎完成本地原子归档写入后，由本类将归档副本流式拷贝至 SAF 目标目录，
- * 并在权限失效或空间不足时安全降级（不破坏本地已完成的归档）。
+ * 支持从用户授权的 SAF 目录将归档缓存到应用私有目录，也支持把本地归档流式镜像至 SAF 目标目录。
+ * 所有操作均在 IO 调度器执行；权限失效或空间不足时跳过对应文件，不修改有效的本地归档。
  *
  * @property context 应用上下文，用于访问 [android.content.ContentResolver]。
  */
 class SafMirrorHelper(private val context: Context) {
+
+    /**
+     * 将 SAF 目录树中的备份归档缓存到应用私有目录，供 Rust 文件接口校验和还原。
+     *
+     * @param treeUriString 用户通过系统文件选择器授权的目录树 URI；授权失效时返回空列表。
+     * @param importRoot 应用私有缓存根目录；按目录树 URI 的摘要分隔来源并保留原文件名。
+     * @return 成功缓存的归档文件；单个文件读取失败时跳过该文件，其余文件继续处理。
+     */
+    suspend fun importArchivesFromTree(
+        treeUriString: String?,
+        importRoot: File
+    ): List<File> = withContext(Dispatchers.IO) {
+        if (treeUriString.isNullOrBlank()) return@withContext emptyList()
+        runCatching {
+            val treeUri = Uri.parse(treeUriString)
+            val treeDir = DocumentFile.fromTreeUri(context, treeUri)
+                ?: return@runCatching emptyList()
+            val sourceFiles = runCatching { treeDir.listFiles().asList() }
+                .getOrDefault(emptyList())
+                .filter { document ->
+                    document.isFile &&
+                        document.name?.isSafeArchiveName() == true
+                }
+            val sourceCacheDir = File(importRoot, treeUriString.sha256Hex())
+            if (!sourceCacheDir.exists() && !sourceCacheDir.mkdirs()) {
+                return@runCatching emptyList()
+            }
+            sourceFiles.mapNotNull { document ->
+                runCatching {
+                    val name = document.name ?: return@runCatching null
+                    SafArchiveImportSupport.copyArchive(
+                        name = name,
+                        expectedSizeBytes = document.length(),
+                        destinationDirectory = sourceCacheDir
+                    ) {
+                        context.contentResolver.openInputStream(document.uri)
+                    }
+                }.getOrNull()
+            }
+        }.getOrDefault(emptyList())
+    }
 
     /**
      * 将本地归档文件复制到指定的 SAF 目录树 URI 中。
@@ -61,5 +108,97 @@ class SafMirrorHelper(private val context: Context) {
 
     companion object {
         private const val DEFAULT_BUFFER_SIZE = 64 * 1024
+
+        /**
+         * 检查文档名是否为无路径分隔符的 .cbak 文件名。
+         *
+         * @return 文件名安全且扩展名匹配时返回 true。
+         */
+        private fun String.isSafeArchiveName(): Boolean =
+            isNotBlank() &&
+                this != "." &&
+                this != ".." &&
+                '/' !in this &&
+                '\\' !in this &&
+                substringAfterLast('.', "").equals("cbak", ignoreCase = true)
+
+        /**
+         * 为目录树 URI 生成稳定的十六进制摘要，避免把 URI 原文写入文件路径。
+         *
+         * @return URI UTF-8 字节的 SHA-256 小写十六进制字符串。
+         */
+        private fun String.sha256Hex(): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(toByteArray(Charsets.UTF_8))
+                .joinToString("") { byte -> "%02x".format(Locale.ROOT, byte) }
+    }
+}
+
+/**
+ * 为原生归档接口准备 SAF 文件副本，并在复制完成后原子落盘。
+ */
+internal object SafArchiveImportSupport {
+
+    /**
+     * 将 SAF 输入流复制为应用可直接访问的本地 .cbak 文件。
+     *
+     * @param name SAF 文档显示名。
+     * @param expectedSizeBytes SAF 提供的文件长度；未知时为非正数。
+     * @param destinationDirectory 当前授权目录对应的私有缓存目录。
+     * @param openInput 打开 SAF 输入流的惰性回调。
+     * @return 成功缓存的归档文件；名称、长度或 I/O 无效时返回 null。
+     */
+    fun copyArchive(
+        name: String,
+        expectedSizeBytes: Long,
+        destinationDirectory: File,
+        openInput: () -> InputStream?
+    ): File? {
+        if (
+            name.isBlank() ||
+            name == "." ||
+            name == ".." ||
+            '/' in name ||
+            '\\' in name ||
+            !name.substringAfterLast('.', "").equals("cbak", ignoreCase = true) ||
+            !destinationDirectory.isDirectory
+        ) {
+            return null
+        }
+
+        val destination = File(destinationDirectory, name)
+        if (destination.isFile && expectedSizeBytes > 0 && destination.length() == expectedSizeBytes) {
+            return destination
+        }
+
+        val temporary = File(destinationDirectory, "." + name + "." + System.nanoTime() + ".tmp")
+        return try {
+            val input = openInput() ?: return null
+            input.use { source ->
+                FileOutputStream(temporary).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                    output.fd.sync()
+                }
+            }
+            if (expectedSizeBytes > 0 && temporary.length() != expectedSizeBytes) {
+                return null
+            }
+            Files.move(
+                temporary.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+            destination
+        } catch (_: Exception) {
+            null
+        } finally {
+            temporary.delete()
+        }
     }
 }

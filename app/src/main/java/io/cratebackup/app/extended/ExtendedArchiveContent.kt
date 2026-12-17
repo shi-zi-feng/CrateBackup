@@ -327,13 +327,16 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 独立恢复归档中的「相册照片」，支持按可选文件夹白名单细选恢复。
+     * 独立恢复归档中的「相册照片」，支持按可选文件夹白名单细选恢复，并按备份时记录的相对目录写入公共媒体库。
+     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部照片文件夹）。
      * @param shouldCancel 取消状态检测回调。
-     * @return 照片恢复结果。
+     * @return 照片恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @throws IOException 当 MediaStore 创建、写入或发布照片失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
      */
     fun restorePhotos(
         context: Context,
@@ -353,7 +356,9 @@ internal object ExtendedArchiveContent {
             sourceDirectory = photosDir,
             target = RestoreTarget(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                "${Environment.DIRECTORY_PICTURES}/CrateBackup/Restored"
+                Environment.DIRECTORY_PICTURES,
+                restoreToBackupFolders = true,
+                scanAfterPublish = true
             ),
             shouldCancel = shouldCancel,
             explicitFiles = targetFiles
@@ -362,13 +367,16 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 独立恢复归档中的「相册视频」，支持按可选文件夹白名单细选恢复。
+     * 独立恢复归档中的「相册视频」，支持按可选文件夹白名单细选恢复，并按备份时记录的相对目录写入公共媒体库。
+     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部视频文件夹）。
      * @param shouldCancel 取消状态检测回调。
-     * @return 视频恢复结果。
+     * @return 视频恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @throws IOException 当 MediaStore 创建、写入或发布视频失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
      */
     fun restoreVideos(
         context: Context,
@@ -388,7 +396,9 @@ internal object ExtendedArchiveContent {
             sourceDirectory = videosDir,
             target = RestoreTarget(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                "${Environment.DIRECTORY_MOVIES}/CrateBackup/Restored"
+                Environment.DIRECTORY_MOVIES,
+                restoreToBackupFolders = true,
+                scanAfterPublish = true
             ),
             shouldCancel = shouldCancel,
             explicitFiles = targetFiles
@@ -397,12 +407,15 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的相册恢复入口。
+     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的相册恢复入口，并按备份时记录的相对目录写入公共媒体库。
+     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param shouldCancel 取消状态检测回调。
-     * @return 恢复结果。
+     * @return 恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @throws IOException 当 MediaStore 创建、写入或发布照片/视频失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
      */
     fun restoreGallery(
         context: Context,
@@ -421,7 +434,9 @@ internal object ExtendedArchiveContent {
                 photos,
                 RestoreTarget(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    "${Environment.DIRECTORY_PICTURES}/CrateBackup/Restored"
+                    Environment.DIRECTORY_PICTURES,
+                    restoreToBackupFolders = true,
+                    scanAfterPublish = true
                 ),
                 shouldCancel
             )
@@ -432,7 +447,9 @@ internal object ExtendedArchiveContent {
                 videos,
                 RestoreTarget(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    "${Environment.DIRECTORY_MOVIES}/CrateBackup/Restored"
+                    Environment.DIRECTORY_MOVIES,
+                    restoreToBackupFolders = true,
+                    scanAfterPublish = true
                 ),
                 shouldCancel
             )
@@ -797,6 +814,22 @@ internal object ExtendedArchiveContent {
     }
 
     /**
+     * 将归档中照片或视频文件的父目录转换为 MediaStore `RELATIVE_PATH`。
+     * 若文件位于归档根目录，则使用媒体集合对应的公共目录作为回退路径；空路径会抛出异常以阻止意外写入存储根目录。
+     * 本函数只计算路径，不执行文件 I/O，适合在调用方线程同步使用。
+     *
+     * @param outputParent 经过安全路径段过滤的备份相对父目录。
+     * @param fallbackPath 归档根目录文件应使用的公共目录。
+     * @return 以斜杠结尾的 MediaStore 相对目录。
+     * @throws IOException 当归档目录与回退目录均为空时抛出。
+     */
+    internal fun resolveBackupFolderRelativePath(outputParent: String, fallbackPath: String): String {
+        val directory = outputParent.ifBlank { fallbackPath }.trim('/')
+        if (directory.isBlank()) throw IOException("备份目录清单缺少可用的恢复目录")
+        return "$directory/"
+    }
+
+    /**
      * 在调用方的 IO 线程上按目标品牌恢复录音，将非音频附件单独写入 Download。
      * OPPO 录音在核验字节后由 MediaStore 移入原生录音目录，再申请媒体扫描。
      * vivo 录音直接归入录音目录，避免沿用源手机的子目录结构。
@@ -931,8 +964,8 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 将本地目录中的文件写入 Android 公共 MediaStore 集合，子目录按恢复目标的规则处理。
-     * 在调用方的 IO 线程上复制原始字节，录音发布前回读核对摘要。
+     * 将本地目录中的文件写入 Android 公共 MediaStore 集合。照片和视频沿用备份目录清单中的相对路径，其他类型按目标目录规则处理。
+     * 在调用方的 IO 线程上复制原始字节，录音发布前回读核对摘要；发布后的媒体扫描异步触发且失败不回滚文件。
      * 遇到取消或读写错误时删除尚未完成的媒体条目。
      *
      * @param context 应用上下文。
@@ -970,7 +1003,11 @@ internal object ExtendedArchiveContent {
                 else -> relativeParent
             }
             val relativeSuffix = if (outputParent.isEmpty()) "/" else "/$outputParent/"
-            val relativePath = target.relativePath + relativeSuffix
+            val relativePath = if (target.restoreToBackupFolders) {
+                resolveBackupFolderRelativePath(outputParent, target.relativePath)
+            } else {
+                target.relativePath + relativeSuffix
+            }
             val mimeType = mimeTypeFor(file.name)
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, ExtendedFileOperations.safeSegment(file.name))
@@ -1020,7 +1057,9 @@ internal object ExtendedArchiveContent {
                 runCatching { context.contentResolver.delete(outputUri, null, null) }
                 throw error
             }
-            if (target.moveRecordingOnPublish) scanPublishedRecording(context, outputUri, mimeType)
+            if (target.moveRecordingOnPublish || target.scanAfterPublish) {
+                scanPublishedMedia(context, outputUri, mimeType)
+            }
         }
         return count
     }
@@ -1046,15 +1085,16 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 在调用方的 IO 线程上查询已发布录音的实际路径，然后异步请求系统扫描。
+     * 在调用方的 IO 线程上查询已发布媒体的实际路径，然后异步请求系统扫描。
      * 厂商媒体库可能在重命名时调整文件名，必须使用查询结果。查询或扫描申请失败时保留已验证的文件。
      *
      * @param context 应用上下文，用于查询媒体条目并申请扫描。
-     * @param uri 已发布的录音条目 URI。
-     * @param mimeType 已写入媒体库的录音 MIME 类型。
+     * @param uri 已发布的媒体条目 URI。
+     * @param mimeType 已写入媒体库的媒体 MIME 类型。
+     * @return 无返回值；扫描请求失败时不影响已发布媒体。
      */
     @Suppress("DEPRECATION")
-    private fun scanPublishedRecording(context: Context, uri: Uri, mimeType: String) {
+    private fun scanPublishedMedia(context: Context, uri: Uri, mimeType: String) {
         runCatching {
             val path = context.contentResolver.query(
                 uri,
@@ -1141,17 +1181,21 @@ internal object ExtendedArchiveContent {
      * 公共媒体库恢复目标描述。
      *
      * @property collection 目标 MediaStore 集合 URI。
-     * @property relativePath 目标公共目录相对路径前缀。
+     * @property relativePath 目标公共目录相对路径前缀，按备份目录恢复时作为归档根目录文件的回退位置。
      * @property verifyRecordingBytes 是否在发布前回读并校验录音字节。
      * @property moveRecordingOnPublish 是否将暂存录音移入目标目录并立即请求扫描。
      * @property flattenDirectories 是否将文件直接写入目标目录根层，由 MediaStore 分配同名文件的唯一文件名。
+     * @property restoreToBackupFolders 是否直接使用归档中的相对目录，适用于照片和视频。
+     * @property scanAfterPublish 是否在发布完成后异步请求系统扫描，扫描失败不影响已恢复文件。
      */
     private data class RestoreTarget(
         val collection: Uri,
         val relativePath: String,
         val verifyRecordingBytes: Boolean = false,
         val moveRecordingOnPublish: Boolean = false,
-        val flattenDirectories: Boolean = false
+        val flattenDirectories: Boolean = false,
+        val restoreToBackupFolders: Boolean = false,
+        val scanAfterPublish: Boolean = false
     )
 
     /**

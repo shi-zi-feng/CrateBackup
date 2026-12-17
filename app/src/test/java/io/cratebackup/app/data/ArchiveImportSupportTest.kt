@@ -3,7 +3,9 @@ package io.cratebackup.app.data
 import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.domain.isMediaArchive
 import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -63,6 +65,83 @@ class ArchiveImportSupportTest {
         assertTrue(record.preservesLoginMeta)
         assertEquals("batch_cross_device_1765000000000", record.sessionId)
         assertEquals("2026-12-06 10:00 备份", record.sessionLabel)
+    }
+
+    /**
+     * 验证导入的照片与视频扩展归档恢复类型标记，防止跨设备后媒体范围被误判为空。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun createRecordFromVerifiedExtendedMediaArchive_restoresMediaType() {
+        listOf(ExtendedDataType.PHOTOS, ExtendedDataType.VIDEOS).forEach { type ->
+            val file = temporaryFolder.newFile(
+                "ext.${type.name.lowercase()}_vext_20261218_005033.cbak"
+            ).apply { writeBytes(ByteArray(32)) }
+            val manifest = ArchiveManifest(
+                packageName = "ext.${type.name.lowercase()}",
+                appName = type.label,
+                versionName = "扩展数据",
+                versionCode = 1L,
+                backupMode = BackupMode.ROOT,
+                compressionLevel = CompressionLevel.BALANCED,
+                encrypted = false,
+                createdAtEpochMs = 1_797_526_233_106L,
+                apkEntryNames = emptyList(),
+                includesPrivateData = true,
+                userLabel = "扩展数据",
+                includesApk = false
+            )
+
+            val record = ArchiveImportSupport.createRecord(
+                file,
+                NativeVerifyArchiveResult(
+                    ok = true,
+                    valid = true,
+                    actualBlake3 = "verified-hash",
+                    manifestJson = manifest.toJsonString(),
+                    encrypted = false
+                )
+            )!!
+
+            assertTrue(record.isExtendedData)
+            assertEquals(type, record.extendedDataType)
+            assertTrue(!record.includesApk)
+            assertTrue(record.isMediaArchive())
+        }
+    }
+
+    /**
+     * 验证旧索引中的扩展照片归档可按保留元信息补回类型，防止已导入备份仍显示为普通应用。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun parseLegacyCatalogRecord_infersExtendedMediaType() {
+        val rawCatalog = """
+            [{
+              "id":"import_photo",
+              "packageName":"ext.photos",
+              "appName":"相册照片",
+              "versionName":"扩展数据",
+              "backupMode":"ROOT",
+              "archivePath":"/tmp/ext.photos.cbak",
+              "archiveSizeBytes":32,
+              "blake3Hash":"hash",
+              "encrypted":false,
+              "createdAtEpochMs":1797526233106,
+              "compressionLevel":"BALANCED",
+              "userLabel":"扩展数据",
+              "includesApk":false,
+              "isExtendedData":false
+            }]
+        """.trimIndent()
+
+        val record = ArchiveCatalogStore.parseRecordsJson(rawCatalog).single()
+
+        assertTrue(record.isExtendedData)
+        assertEquals(ExtendedDataType.PHOTOS, record.extendedDataType)
+        assertTrue(record.isMediaArchive())
     }
 
     /** 确认缺少正确口令时仍登记加密归档且保持未验证，避免接收文件从恢复入口消失。 */
