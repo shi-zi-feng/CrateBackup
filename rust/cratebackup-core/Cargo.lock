@@ -149,6 +149,7 @@ dependencies = [
  "jni",
  "rand",
  "rayon",
+ "rustix",
  "serde",
  "serde_json",
  "tar",

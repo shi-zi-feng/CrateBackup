@@ -380,7 +380,7 @@ class ExtendedDataBackupService(
      *
      * @param types 需要恢复的扩展数据类型集合。
      * @param backupDirPath 本地备份根目录绝对路径。
-     * @param mode 本次恢复的运行模式，Root 模式允许写入小米录音机目录。
+     * @param mode 本次恢复的运行模式，Root 模式使用 Rust 写入相册文件，也可写入小米录音机目录。
      * @return 按枚举声明顺序排列的单项恢复结果列表。
      */
     suspend fun restoreSelected(
@@ -413,6 +413,7 @@ class ExtendedDataBackupService(
         val extendedDir = resolveExtendedDir(backupDirPath)
         val coroutineContext = currentCoroutineContext()
         val isCancelled = { shouldCancel() || !coroutineContext.isActive }
+        val rootRestoreShell = rootShellHelper.takeIf { mode == BackupMode.ROOT }
         try {
             when (type) {
                 ExtendedDataType.CONTACTS -> restoreContacts(extendedDir)
@@ -425,23 +426,29 @@ class ExtendedDataBackupService(
                     context = context,
                     type = type,
                     extendedDir = extendedDir,
-                    rootShellHelper = rootShellHelper.takeIf { mode == BackupMode.ROOT },
+                    rootShellHelper = rootRestoreShell,
                     shouldCancel = isCancelled
                 ).toBackupResult(type, extendedDir)
                 ExtendedDataType.PHOTOS -> ExtendedArchiveContent.restorePhotos(
                     context = context,
                     extendedDir = extendedDir,
                     selectedFolders = selectedMediaFolders,
+                    rootShellHelper = rootRestoreShell,
                     shouldCancel = isCancelled
                 ).toBackupResult(type, extendedDir)
                 ExtendedDataType.VIDEOS -> ExtendedArchiveContent.restoreVideos(
                     context = context,
                     extendedDir = extendedDir,
                     selectedFolders = selectedMediaFolders,
+                    rootShellHelper = rootRestoreShell,
                     shouldCancel = isCancelled
                 ).toBackupResult(type, extendedDir)
-                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.restoreGallery(context, extendedDir, isCancelled)
-                    .toBackupResult(type, extendedDir)
+                ExtendedDataType.PHOTOS_VIDEOS -> ExtendedArchiveContent.restoreGallery(
+                    context = context,
+                    extendedDir = extendedDir,
+                    rootShellHelper = rootRestoreShell,
+                    shouldCancel = isCancelled
+                ).toBackupResult(type, extendedDir)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

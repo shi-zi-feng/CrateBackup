@@ -327,21 +327,22 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 独立恢复归档中的「相册照片」，支持按可选文件夹白名单细选恢复，并按备份时记录的相对目录写入公共媒体库。
-     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
+     * 在调用方的 IO 协程中恢复所选相册照片，保留备份时记录的目录层级。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部照片文件夹）。
      * @param shouldCancel 取消状态检测回调。
+     * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
      * @return 照片恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
-     * @throws IOException 当 MediaStore 创建、写入或发布照片失败时抛出。
-     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
+     * @throws IOException 当文件创建、写入或发布失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
-    fun restorePhotos(
+    suspend fun restorePhotos(
         context: Context,
         extendedDir: File,
         selectedFolders: Set<String>? = null,
+        rootShellHelper: RootShellHelper? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
@@ -351,37 +352,27 @@ internal object ExtendedArchiveContent {
         if (targetFiles.isEmpty()) {
             return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的照片")
         }
-        val restored = copyFilesToMediaStore(
-            context = context,
-            sourceDirectory = photosDir,
-            target = RestoreTarget(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                Environment.DIRECTORY_PICTURES,
-                restoreToBackupFolders = true,
-                scanAfterPublish = true
-            ),
-            shouldCancel = shouldCancel,
-            explicitFiles = targetFiles
-        )
+        val restored = publishGalleryFiles(context, photosDir, MediaKind.PHOTOS, targetFiles, rootShellHelper, shouldCancel)
         return ExtendedContentResult(true, restored, "已恢复相册照片 $restored 张")
     }
 
     /**
-     * 独立恢复归档中的「相册视频」，支持按可选文件夹白名单细选恢复，并按备份时记录的相对目录写入公共媒体库。
-     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
+     * 在调用方的 IO 协程中恢复所选相册视频，保留备份时记录的目录层级。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部视频文件夹）。
      * @param shouldCancel 取消状态检测回调。
+     * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
      * @return 视频恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
-     * @throws IOException 当 MediaStore 创建、写入或发布视频失败时抛出。
-     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
+     * @throws IOException 当文件创建、写入或发布失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
-    fun restoreVideos(
+    suspend fun restoreVideos(
         context: Context,
         extendedDir: File,
         selectedFolders: Set<String>? = null,
+        rootShellHelper: RootShellHelper? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
@@ -391,72 +382,75 @@ internal object ExtendedArchiveContent {
         if (targetFiles.isEmpty()) {
             return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的视频")
         }
-        val restored = copyFilesToMediaStore(
-            context = context,
-            sourceDirectory = videosDir,
-            target = RestoreTarget(
-                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                Environment.DIRECTORY_MOVIES,
-                restoreToBackupFolders = true,
-                scanAfterPublish = true
-            ),
-            shouldCancel = shouldCancel,
-            explicitFiles = targetFiles
-        )
+        val restored = publishGalleryFiles(context, videosDir, MediaKind.VIDEOS, targetFiles, rootShellHelper, shouldCancel)
         return ExtendedContentResult(true, restored, "已恢复相册视频 $restored 个")
     }
 
     /**
-     * 兼容历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并项的相册恢复入口，并按备份时记录的相对目录写入公共媒体库。
-     * 本方法在调用线程同步复制并发布文件，不切换协程；由调用方放在 IO 调度器执行，发布后的系统扫描异步进行。
+     * 在调用方的 IO 协程中恢复历史 [ExtendedDataType.PHOTOS_VIDEOS] 合并归档，分别按原目录发布照片和视频。
      *
      * @param context 应用上下文。
      * @param extendedDir `<backupDir>/extended/` 目录。
+     * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
      * @param shouldCancel 取消状态检测回调。
      * @return 恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
-     * @throws IOException 当 MediaStore 创建、写入或发布照片/视频失败时抛出。
-     * @throws CancellationException 当复制期间检测到取消时抛出，已完成文件保留，未完成媒体条目删除。
+     * @throws IOException 当文件创建、写入或发布失败时抛出。
+     * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
-    fun restoreGallery(
+    suspend fun restoreGallery(
         context: Context,
         extendedDir: File,
+        rootShellHelper: RootShellHelper? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedContentResult {
         checkCancelled(shouldCancel)
         val galleryDir = File(extendedDir, "gallery")
         if (!galleryDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有照片或视频")
 
-        val photos = File(galleryDir, MediaKind.PHOTOS.archiveSubDir)
-        val videos = File(galleryDir, MediaKind.VIDEOS.archiveSubDir)
-        val imageCount = if (photos.isDirectory) {
-            copyFilesToMediaStore(
-                context,
-                photos,
-                RestoreTarget(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    Environment.DIRECTORY_PICTURES,
-                    restoreToBackupFolders = true,
-                    scanAfterPublish = true
-                ),
-                shouldCancel
-            )
-        } else 0
-        val videoCount = if (videos.isDirectory) {
-            copyFilesToMediaStore(
-                context,
-                videos,
-                RestoreTarget(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    Environment.DIRECTORY_MOVIES,
-                    restoreToBackupFolders = true,
-                    scanAfterPublish = true
-                ),
-                shouldCancel
-            )
-        } else 0
+        val imageCount = restorePhotos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel).itemCount
+        val videoCount = restoreVideos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel).itemCount
         val total = imageCount + videoCount
         if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的照片或视频")
         return ExtendedContentResult(true, total, "已恢复照片 $imageCount 张、视频 $videoCount 个")
+    }
+
+    /**
+     * 在调用方的 IO 协程中将单类相册文件写入共享存储，发布后请求系统异步扫描。
+     *
+     * @param context 应用上下文。
+     * @param sourceDirectory 解包后的媒体源目录。
+     * @param kind 媒体分类，用于选择对应的 Rust 源目录或 MediaStore 集合。
+     * @param files 已按恢复选项筛选出的文件列表。
+     * @param rootShellHelper Root 特权执行器；为空时通过公共媒体库发布文件。
+     * @param shouldCancel 取消状态检测回调。
+     * @return 已完整发布的文件数；取消和 I/O 异常由调用方处理。
+     */
+    private suspend fun publishGalleryFiles(
+        context: Context,
+        sourceDirectory: File,
+        kind: MediaKind,
+        files: List<File>,
+        rootShellHelper: RootShellHelper?,
+        shouldCancel: () -> Boolean
+    ): Int {
+        if (rootShellHelper != null) {
+            return RootMediaRestore.restore(context, rootShellHelper, sourceDirectory, kind, files, shouldCancel)
+        }
+        val target = when (kind) {
+            MediaKind.PHOTOS -> RestoreTarget(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                Environment.DIRECTORY_PICTURES,
+                restoreToBackupFolders = true,
+                scanAfterPublish = true
+            )
+            MediaKind.VIDEOS -> RestoreTarget(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                Environment.DIRECTORY_MOVIES,
+                restoreToBackupFolders = true,
+                scanAfterPublish = true
+            )
+        }
+        return copyFilesToMediaStore(context, sourceDirectory, target, shouldCancel, explicitFiles = files)
     }
 
     /**
@@ -783,7 +777,7 @@ internal object ExtendedArchiveContent {
     }
 
     /**
-     * 收集归档照片/视频目录中符合可选文件夹白名单的待恢复文件列表。
+     * 在调用方的 IO 线程收集符合文件夹白名单的普通文件，遍历时跳过符号链接并检查取消。
      *
      * @param mediaRootDir 归档内的 `photos/` 或 `videos/` 根目录。
      * @param selectedFolders 可选的文件夹相对路径白名单（为 `null` 时返回全部文件）。
@@ -796,9 +790,9 @@ internal object ExtendedArchiveContent {
         shouldCancel: () -> Boolean = { false }
     ): List<File> {
         val result = ArrayList<File>()
-        mediaRootDir.walkTopDown().forEach { file ->
+        mediaRootDir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.forEach { file ->
             checkCancelled(shouldCancel)
-            if (!file.isFile) return@forEach
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return@forEach
             val relativeParent = file.parentFile?.let { parent ->
                 mediaRootDir.toPath()
                     .relativize(parent.toPath())

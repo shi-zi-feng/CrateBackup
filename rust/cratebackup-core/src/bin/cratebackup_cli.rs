@@ -1,4 +1,4 @@
-//! CrateBackup Root 零暂存原生 CLI 执行入口。
+//! CrateBackup Root 原生备份与相册恢复 CLI 执行入口。
 //!
 //! 打包为 `jniLibs/<abi>/libcratebackup_cli.so` 随 APK 自动解压至 `nativeLibraryDir`（带可执行权限）。
 //! 在 Root 模式下由 `su --mount-master` 直接以 `uid=0` 启动，零拷贝流式读取目标应用的
@@ -19,6 +19,8 @@ use cratebackup_core::incremental::{
 };
 use cratebackup_core::progress::ProgressCallback;
 use serde::{Deserialize, Serialize};
+
+mod media_restore;
 
 /// 进度行前缀，供 Kotlin 层逐行解析实时驱动 UI 进度与速率。
 const PROGRESS_PREFIX: &str = "@@PROGRESS:";
@@ -199,8 +201,9 @@ fn collect_cli_flag_values(args: &[String], flag: &str) -> Vec<String> {
     values
 }
 
-/// CLI 主入口：解析 `--request <json_path>` 及可选 `--include-ext`/`--exclude-dir`/`--archive-prefix`
-/// 并执行对应的零暂存原生备份流水线。
+/// CLI 主入口：从 UTF-8 请求文件读取任务，按参数执行备份或相册恢复。
+///
+/// `--restore-media` 使用独立请求结构；备份可附带目录过滤参数。参数或 I/O 失败时返回非零退出码，执行结果通过标准输出回传。
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let req_path = collect_cli_flag_values(&args, "--request").into_iter().last();
@@ -217,6 +220,10 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+
+    if args.get(1).is_some_and(|arg| arg == "--restore-media") {
+        return media_restore::run(&raw);
+    }
 
     let req: CliBackupRequest = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
