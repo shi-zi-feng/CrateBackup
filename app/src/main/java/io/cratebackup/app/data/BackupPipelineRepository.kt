@@ -282,7 +282,11 @@ class BackupPipelineRepository(
      * @param cacheDir 当前任务的私有暂存目录。
      * @return 应用可读取的归档文件，或无法准备时的原始路径。
      */
-    private suspend fun materializeRootArchive(sourcePath: String, cacheDir: File): File {
+    private suspend fun materializeRootArchive(
+        sourcePath: String,
+        cacheDir: File,
+        cancelCheck: (() -> Boolean)? = null
+    ): File {
         val source = File(sourcePath)
         if (source.isFile || !RootStoragePathResolver.isRootManagedPath(sourcePath)) return source
         if (!cacheDir.exists() && !cacheDir.mkdirs()) return source
@@ -290,7 +294,7 @@ class BackupPipelineRepository(
             cacheDir,
             "archive_${uniqueSequence.incrementAndGet()}_${source.name.ifBlank { "restore.cbak" }}"
         )
-        return if (rootShellHelper.copyRootFileToApp(sourcePath, target)) target else source
+        return if (rootShellHelper.copyRootFileToApp(sourcePath, target, cancelCheck)) target else source
     }
 
     /**
@@ -1681,7 +1685,8 @@ class BackupPipelineRepository(
         try {
             val archiveFile = materializeRootArchive(
                 sourcePath = archive.archivePath,
-                cacheDir = File(restoreDir, "root_archive_cache")
+                cacheDir = File(restoreDir, "root_archive_cache"),
+                cancelCheck = { cancelFlag.exists() }
             )
             if (!archiveFile.exists()) {
                 return@withContext RestoreOutcome(
@@ -1723,7 +1728,8 @@ class BackupPipelineRepository(
                     val localVaultDir = File(restoreDir, CDC_VAULT_DIR_NAME)
                     val copied = sourceVaultDir != null && rootShellHelper.copyRootDirectoryToApp(
                         sourceDir = sourceVaultDir.absolutePath,
-                        destinationDir = localVaultDir
+                        destinationDir = localVaultDir,
+                        cancelCheck = { cancelFlag.exists() }
                     )
                     if (!copied) {
                         return@withContext RestoreOutcome(
@@ -1755,7 +1761,7 @@ class BackupPipelineRepository(
                     if (chainRecord.id == archive.id) {
                         archiveFile.absolutePath
                     } else {
-                        materializeRootArchive(chainRecord.archivePath, chainCacheDir).absolutePath
+                        materializeRootArchive(chainRecord.archivePath, chainCacheDir) { cancelFlag.exists() }.absolutePath
                     }
                 }
                 val incRestore = nativeEngine.restoreIncrementalChain(

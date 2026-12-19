@@ -5,6 +5,17 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,11 +33,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.ListAlt
@@ -59,7 +69,6 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,6 +80,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -80,6 +90,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.BuildConfig
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
@@ -160,6 +171,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
 
     var passphraseDraft by remember(settings.defaultPassphrase) {
         mutableStateOf(settings.defaultPassphrase)
@@ -186,10 +198,13 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        isLoadingLogs = true
-        recentLogLines = AppLogReader.readRecentLogs()
-        isLoadingLogs = false
+    // 每次进入设置页预读一次；重新打开日志弹窗时自动刷新以呈现最新记录。
+    LaunchedEffect(showLogsDialog) {
+        if (showLogsDialog || recentLogLines.isEmpty()) {
+            isLoadingLogs = true
+            recentLogLines = AppLogReader.readRecentLogs()
+            isLoadingLogs = false
+        }
     }
 
     val dirPicker = rememberLauncherForActivityResult(
@@ -792,34 +807,70 @@ fun SettingsScreen(
         }
 
         item(key = "settings_logs", contentType = "settings_group") {
-            CartoonCard(
-                modifier = Modifier.fillMaxWidth(),
-                containerColor = CrateColors.KraftPaperSurface,
-                onClick = { showLogsDialog = true },
-                contentPadding = PaddingValues(14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroupHeader(
+                    icon = Icons.AutoMirrored.Rounded.ListAlt,
+                    title = "运行日志与诊断",
+                    subtitle = "查看当前应用进程可见的近期记录或导出文本"
+                )
+                CartoonCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(animationSpec = tween(durationMillis = 220)),
+                    containerColor = CrateColors.CreamCard,
+                    onClick = { showLogsDialog = true },
+                    contentPadding = PaddingValues(14.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text(
-                            text = "运行日志",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = scheme.onSurface
-                        )
-                        Text(
-                            text = if (isLoadingLogs) "正在读取近期记录…" else "最近 ${recentLogLines.size} 条应用记录",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = scheme.onSurfaceVariant
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(semantics.cyanContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ListAlt,
+                                    contentDescription = null,
+                                    tint = semantics.onCyanContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    text = "运行日志",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = scheme.onSurface
+                                )
+                                AnimatedContent(
+                                    targetState = isLoadingLogs to recentLogLines.size,
+                                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                                    label = "settingsLogSubtitle"
+                                ) { (loading, count) ->
+                                    Text(
+                                        text = if (loading) "正在读取近期记录…" else "最近 $count 条应用记录 · 点击查看或导出 TXT",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "打开运行日志",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ListAlt,
-                        contentDescription = "打开运行日志",
-                        tint = scheme.onSurfaceVariant
-                    )
                 }
             }
         }
@@ -833,7 +884,7 @@ fun SettingsScreen(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = "CrateBackup v1.0",
+                        text = "CrateBackup v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.titleMedium,
                         color = scheme.onSurface
                     )
@@ -852,15 +903,37 @@ fun SettingsScreen(
     }
 
     if (showLogsDialog) {
+        val refreshSpinTransition = rememberInfiniteTransition(label = "logRefreshSpin")
+        val refreshRotation by refreshSpinTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "logRefreshAngle"
+        )
+        val dialogStateKey = when {
+            isLoadingLogs && displayedLogLines.isEmpty() -> "loading"
+            displayedLogLines.isEmpty() -> "empty"
+            else -> "content"
+        }
+
         AlertDialog(
             onDismissRequest = { showLogsDialog = false },
+            shape = RoundedCornerShape(22.dp),
+            containerColor = scheme.surfaceContainerHigh,
             title = {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("运行日志", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        text = "运行日志",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = scheme.onSurface
+                    )
                     IconButton(
                         enabled = !isLoadingLogs,
                         onClick = {
@@ -871,51 +944,112 @@ fun SettingsScreen(
                             }
                         }
                     ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新日志")
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "刷新日志",
+                            tint = scheme.onSurface,
+                            modifier = Modifier.graphicsLayer {
+                                rotationZ = if (isLoadingLogs) refreshRotation else 0f
+                            }
+                        )
                     }
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = if (isLoadingLogs) "正在读取…" else "显示最近 ${displayedLogLines.size} 条 · 可导出最多 ${recentLogLines.size} 条",
+                        text = if (isLoadingLogs) {
+                            "正在读取当前进程日志…"
+                        } else {
+                            "显示最近 ${displayedLogLines.size} 条 · 可导出最多 ${recentLogLines.size} 条"
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         color = scheme.onSurfaceVariant
                     )
-                    if (displayedLogLines.isEmpty()) {
-                        Text(
-                            text = if (isLoadingLogs) "" else "暂无可显示的应用日志",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
-                    } else {
-                        Text(
-                            text = displayedLogLines.joinToString("\n\n"),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 420.dp)
-                                .verticalScroll(rememberScrollState()),
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = scheme.onSurfaceVariant
-                        )
+                    AnimatedContent(
+                        targetState = dialogStateKey,
+                        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) },
+                        label = "logsDialogContentState"
+                    ) { stateKey ->
+                        when (stateKey) {
+                            "loading" -> Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(120.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "正在加载近期运行记录…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant
+                                )
+                            }
+
+                            "empty" -> Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(120.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "暂无可显示的应用日志",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurfaceVariant
+                                )
+                            }
+
+                            else -> Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 380.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                color = scheme.surfaceContainerLow,
+                                border = if (isMd3) null else BorderStroke(1.dp, semantics.borderColor.copy(alpha = 0.45f))
+                            ) {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    itemsIndexed(
+                                        items = displayedLogLines,
+                                        key = { index, line -> "${index}_${line.hashCode()}" }
+                                    ) { _, line ->
+                                        Text(
+                                            text = line,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace
+                                            ),
+                                            color = scheme.onSurfaceVariant
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(top = 6.dp),
+                                            color = scheme.outlineVariant.copy(alpha = 0.35f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             },
             confirmButton = {
-                TextButton(
+                CartoonButton(
+                    text = "导出 TXT",
+                    leadingIcon = Icons.Rounded.Download,
                     enabled = !isLoadingLogs && recentLogLines.isNotEmpty(),
+                    containerColor = CrateColors.TapeAmber,
+                    shadowOffset = 2.dp,
                     onClick = { logExportLauncher.launch("cratebackup-logs.txt") }
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = null)
-                    Text("导出 TXT")
-                }
+                )
             },
             dismissButton = {
-                TextButton(onClick = { showLogsDialog = false }) {
-                    Text("关闭")
-                }
-            },
-            containerColor = CrateColors.CreamCard
+                CartoonButton(
+                    text = "关闭",
+                    containerColor = CrateColors.KraftPaperSurface,
+                    shadowOffset = 2.dp,
+                    onClick = { showLogsDialog = false }
+                )
+            }
         )
     }
 }

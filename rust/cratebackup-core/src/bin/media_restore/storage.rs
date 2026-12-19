@@ -8,8 +8,8 @@ use cratebackup_core::error::{CoreError, CoreResult};
 use cratebackup_core::progress::CancelChecker;
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    fchmod, fchown, fstat, mkdirat, openat, renameat_with, unlinkat, AtFlags, Gid, Mode, OFlags,
-    RenameFlags, Uid, CWD,
+    fchmod, fchown, fstat, linkat, mkdirat, openat, renameat_with, unlinkat, AtFlags, Gid, Mode,
+    OFlags, RenameFlags, Uid, CWD,
 };
 use rustix::io::Errno;
 use serde::Deserialize;
@@ -214,6 +214,23 @@ fn publish_file(
             ) {
                 Ok(()) => return Ok(candidate),
                 Err(Errno::EXIST) => continue,
+                // 部分旧内核或 FUSE/sdcardfs 挂载不支持 RENAME_NOREPLACE，降级到同样原子且防覆盖的 linkat+unlinkat。
+                Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    match linkat(
+                        target,
+                        temp_name.as_str(),
+                        target,
+                        candidate.as_str(),
+                        AtFlags::empty(),
+                    ) {
+                        Ok(()) => {
+                            let _ = unlinkat(target, temp_name.as_str(), AtFlags::empty());
+                            return Ok(candidate);
+                        }
+                        Err(Errno::EXIST) => continue,
+                        Err(error) => return fs_result(Err(error)),
+                    }
+                }
                 Err(error) => return fs_result(Err(error)),
             }
         }

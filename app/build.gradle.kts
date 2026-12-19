@@ -13,7 +13,7 @@ android {
         applicationId = "io.cratebackup.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 5
+        versionCode = 6
         versionName = "1.0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -34,6 +34,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // 启用传统 jniLibs 解压，使随包分发的 Rust Root 零暂存 CLI（libcratebackup_cli.so）自动解压至 nativeLibraryDir 并具备可执行权限。

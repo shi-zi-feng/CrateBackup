@@ -49,8 +49,8 @@ internal object NoteDatabaseWriter {
                         continue
                     }
                     val inserted = when (vendor) {
-                        NoteVendor.XIAOMI -> xiaomi(db, note, files)
-                        NoteVendor.OPPO -> oppo(db, note, files)
+                        NoteVendor.XIAOMI -> xiaomi(db, note, files, checkActive)
+                        NoteVendor.OPPO -> oppo(db, note, files, checkActive)
                         NoteVendor.VIVO -> vivo(db, note, staging, files)
                     }
                     if (inserted) {
@@ -84,8 +84,13 @@ internal object NoteDatabaseWriter {
      * @param files 待发布的文件路径映射。
      * @return 新增为真，发现已有完整笔记为假。
      */
-    private fun xiaomi(db: SQLiteDatabase, n: PortableNote, files: MutableMap<String, File>): Boolean {
-        val photoHashes = n.photos.map { it.file.noteDigest("SHA-1") }
+    private fun xiaomi(
+        db: SQLiteDatabase,
+        n: PortableNote,
+        files: MutableMap<String, File>,
+        checkActive: () -> Unit
+    ): Boolean {
+        val photoHashes = n.photos.map { it.file.noteDigest("SHA-1", checkActive) }
         val folder = db.scalarText(
             "SELECT _id FROM note WHERE type=1 AND parent_id=0 AND deletion_tag=0 AND subject=?",
             n.destinationFolder
@@ -106,27 +111,24 @@ internal object NoteDatabaseWriter {
             n.title, n.body, n.removed.toString(), photoHashes.joinToString(",")
         )
         if (existing != null) return false
+        // 使用 Rust 生成有界 snippet，避免超长正文撑爆小米笔记列表 CursorWindow。
+        val encoded = NativeNoteCodec.encodeXiaomi(n.body, photoHashes)
         val id = db.add(
             "note", "type" to 0, "parent_id" to parent, "origin_parent_id" to origin,
             "created_date" to n.created, "modified_date" to n.updated, "moved_date" to n.removed.orTime(n.updated),
-            "stick_date" to n.pinned, "title" to n.title, "plain_text" to n.body, "snippet" to n.body
+            "stick_date" to n.pinned, "title" to n.title, "plain_text" to n.body, "snippet" to encoded.snippet
         )
-        val body = buildString {
-            append(n.body)
-            for ((index, photo) in n.photos.withIndex()) {
-                val hash = photoHashes[index]
-                val key = n.id("image:${photo.key}")
-                val bits = UUID.fromString(key).leastSignificantBits
-                val number = java.lang.Long.remainderUnsigned(bits, 10_000_000_000)
-                val fileId = "%010d.%s".format(Locale.ROOT, number, key.replace("-", "").take(22))
-                db.add("data", "note_id" to id, "mime_type" to photo.mime, "content" to hash,
-                    "created_date" to n.created, "modified_date" to n.updated, "file_id" to fileId)
-                if (isNotEmpty()) append('\n')
-                append("☺ $hash<0/></>\r\n\r\n")
-                files[hash] = photo.file
-            }
+        for ((index, photo) in n.photos.withIndex()) {
+            val hash = photoHashes[index]
+            val key = n.id("image:${photo.key}")
+            val bits = UUID.fromString(key).leastSignificantBits
+            val number = java.lang.Long.remainderUnsigned(bits, 10_000_000_000)
+            val fileId = "%010d.%s".format(Locale.ROOT, number, key.replace("-", "").take(22))
+            db.add("data", "note_id" to id, "mime_type" to photo.mime, "content" to hash,
+                "created_date" to n.created, "modified_date" to n.updated, "file_id" to fileId)
+            files[hash] = photo.file
         }
-        db.add("data", "note_id" to id, "mime_type" to XIAOMI_NOTE_TEXT, "content" to body,
+        db.add("data", "note_id" to id, "mime_type" to XIAOMI_NOTE_TEXT, "content" to encoded.dataBody,
             "created_date" to n.created, "modified_date" to n.updated)
         verify(db.scalarText("SELECT 1 FROM note WHERE _id=? AND parent_id=? AND origin_parent_id=? AND moved_date=?",
             id.toString(), parent.toString(), origin.toString(), n.removed.orTime(n.updated).toString()))
@@ -140,9 +142,14 @@ internal object NoteDatabaseWriter {
      * @param files 待发布的文件路径映射。
      * @return 新增为真，稳定标识已存在为假。
      */
-    private fun oppo(db: SQLiteDatabase, n: PortableNote, files: MutableMap<String, File>): Boolean {
+    private fun oppo(
+        db: SQLiteDatabase,
+        n: PortableNote,
+        files: MutableMap<String, File>,
+        checkActive: () -> Unit
+    ): Boolean {
         val id = n.id("note")
-        val photoHashes = n.photos.map { it.file.noteDigest("MD5") }
+        val photoHashes = n.photos.map { it.file.noteDigest("MD5", checkActive) }
         if (db.scalarText("SELECT 1 FROM rich_notes WHERE local_id=?", id) != null ||
             db.scalarText(
                 """SELECT 1 FROM rich_notes n JOIN folders f ON f.guid=n.folder_id
@@ -159,14 +166,12 @@ internal object NoteDatabaseWriter {
             db.add("folders", "guid" to folder, "name" to n.destinationFolder, "state" to 0,
                 "created_time" to n.folderCreated.orTime(n.created), "modify_time" to n.folderUpdated.orTime(n.updated))
         }
-        val rich = n.body.noteHtmlEscape().replace("\n", "<br>")
-        val media = n.photos.joinToString("") { photo ->
-            val idPhoto = n.id("image:${photo.key}")
-            """<div class="media-attachment"><img src="$idPhoto" width="${photo.width}" height="${photo.height}"/></div>"""
-        }
-        db.add("rich_notes", "local_id" to id, "text" to n.body, "raw_text" to "<div>$rich</div>$media",
-            "html_text" to ("<html><head><meta name=\"html_type\" content=\"HTML\">" +
-                "<meta name=\"html_version\" content=\"1\"></head><body>$rich$media</body></html>"),
+        val encoded = NativeNoteCodec.encodeOppo(
+            body = n.body,
+            photos = n.photos.map { photo -> Triple(n.id("image:${photo.key}"), photo.width, photo.height) }
+        )
+        db.add("rich_notes", "local_id" to id, "text" to n.body, "raw_text" to encoded.rawText,
+            "html_text" to encoded.htmlText,
             "folder_id" to folder, "timestamp" to n.updated, "create_time" to n.created,
             "update_time" to n.updated, "top_time" to n.pinned, "recycle_time" to n.removed,
             "title" to n.title, "raw_title" to n.title, "skin_id" to "color_skin_white",
@@ -211,39 +216,27 @@ internal object NoteDatabaseWriter {
                 "folder_name" to n.destinationFolder, "new_folder_name" to n.destinationFolder,
                 "create_time" to n.folderCreated.orTime(n.created), "update_time" to n.folderUpdated.orTime(n.updated),
                 "item_order" to 0)
-        val lines = n.body.split('\n')
-        val xhtml = StringBuilder(lines.joinToString("") { line ->
-            val inner = if (line.isEmpty()) "<br/>" else "<span style=\"font-size:16px;\">${line.noteHtmlEscape()}</span>"
-            "<p style=\"text-align:left;\">$inner</p>"
-        })
-        val oldBody = StringBuilder("__END_OF_CONTENT__")
-        lines.forEach { oldBody.append("_TAG_OF_NORMAL_").append(it).append("__END_OF_CONTENT__") }
-        val newBody = StringBuilder(n.body)
         val names = n.photos.mapIndexed { index, photo ->
             val key = n.id("image:${photo.key}").replace("-", "")
             val stem = "IMG_${stamp(n.created, "yyyyMMdd_HHmmss")}00_${index}_guid($key)_gallery"
             val name = "$stem.${photo.extension}"
-            val marker = "__END_OF_PART__${name}__END_OF_PART__"
-            oldBody.append(marker).append("__END_OF_CONTENT___TAG_OF_NORMAL___END_OF_CONTENT__")
-            newBody.append('\n').append(marker).append('\n')
-            xhtml.append("<vnote-image filename=\"$name\"></vnote-image>")
             val preview = preview(staging, photo, key)
             files[name] = photo.file
             files["${stem}_thumb.${photo.extension}"] = preview
             files["${stem}_widget.${photo.extension}"] = preview
             name to key
         }
-        val id = db.add("notestable", "date" to stamp(moved, "yyyyMMddHHmmss"), "content" to oldBody.toString(),
+        val encoded = NativeNoteCodec.encodeVivo(n.body, names.map { it.first })
+        val id = db.add("notestable", "date" to stamp(moved, "yyyyMMddHHmmss"), "content" to encoded.oldBody,
             "color" to 101, "has_passwd" to recycled, "curtimemillis" to moved, "createtime" to n.created,
             "content_no_tag" to (n.body + "\n"), "folderID" to folder, "reachable_encrypted_content" to "",
-            "new_content" to newBody.toString(), "font_style_position" to
-                (if (n.body.isEmpty()) "" else "FONTSIZE,0,${n.body.length},16,-1"),
+            "new_content" to encoded.newBody, "font_style_position" to encoded.fontStylePosition,
             "is_stick_top" to (if (n.pinned > 0) 1 else 0), "time_for_top_sort" to n.pinned.orTime(n.updated),
             "note_title" to n.title, "picture_ext_info" to "", "has_photo" to (if (names.isEmpty()) 0 else 1),
             "paper_margin" to byteArrayOf(0, 4, 0, 4), "guid" to guid, "note_book_guid" to folderKey,
-            "come_type" to 1, "xhtml_content" to xhtml.toString(),
+            "come_type" to 1, "xhtml_content" to encoded.xhtml,
             "style_configs" to """{"d":{"a":0,"c":"red","s":1},"f":{"a":0,"c":"red","s":0},"s":{"a":0,"c":"red","s":1}}""",
-            "content_digest" to n.body.take(140), "attr_update_time" to n.removed.orTime(n.created),
+            "content_digest" to encoded.digest, "attr_update_time" to n.removed.orTime(n.created),
             "content_update_time" to n.updated, "auid" to n.id("note:auid").replace("-", ""))
         for ((index, nameAndKey) in names.withIndex()) {
             val (name, key) = nameAndKey

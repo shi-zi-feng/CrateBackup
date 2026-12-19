@@ -35,37 +35,50 @@ object RootStoragePathResolver {
             return normalizedRaw.takeIf { isRootManagedPath(it) }
         }
         val separator = documentId.indexOf(':')
-        if (separator <= 0 || separator == documentId.lastIndex) return null
+        if (separator <= 0) return null
 
         val volumeId = documentId.substring(0, separator)
-        val relativePath = documentId.substring(separator + 1)
+        val relativePath = if (separator == documentId.lastIndex) "" else documentId.substring(separator + 1)
         val segments = relativePath.split('/').filter { it.isNotEmpty() }
-        if (segments.any { it == "." || it == ".." || it.contains('\u0000') }) return null
+        if (segments.any { it == "." || it == ".." || it.contains('\u0000') || '\\' in it }) return null
 
         val root = when {
-            volumeId.equals("primary", ignoreCase = true) ->
-                File("/storage/emulated/0")
-            volumeId.matches(Regex("[A-Za-z0-9_-]+")) ->
-                File("/storage/$volumeId")
+            volumeId.equals("primary", ignoreCase = true) -> "/storage/emulated/0"
+            volumeId.matches(Regex("[A-Za-z0-9_-]+")) -> "/storage/$volumeId"
             else -> return null
         }
-        val resolved = segments.fold(root) { parent, segment -> File(parent, segment) }
-        val normalized = runCatching { resolved.canonicalPath }.getOrNull() ?: return null
-        val rootPath = runCatching { root.canonicalPath }.getOrNull() ?: return null
-        if (normalized != rootPath && !normalized.startsWith("$rootPath${File.separator}")) {
-            return null
-        }
-        return normalized
+        val combined = if (segments.isEmpty()) root else "$root/${segments.joinToString("/")}"
+        return normalizePosixPath(combined)?.takeIf { it == root || it.startsWith("$root/") }
     }
 
     /**
-     * 判断路径是否属于 Root 直写外置存储范围。
+     * 判断路径是否属于合法且不含路径穿越的 Root 直写外置存储范围。
+     *
+     * 采用纯 POSIX 词法校验，严格拒绝空字节、反斜杠及 `.` / `..` 路径段，避免特权拷贝或删除脚本被越界路径劫持，
+     * 同时确保不依赖宿主操作系统盘符语义。
      *
      * @param path 待判断的绝对路径。
-     * @return 路径位于 `/storage` 或 `/mnt/media_rw` 下时返回 `true`。
+     * @return 路径规范且位于 `/storage/` 或 `/mnt/media_rw/` 之下时返回 `true`。
      */
     fun isRootManagedPath(path: String): Boolean {
-        val normalized = path.trim().replace('\\', '/')
-        return normalized.startsWith("/storage/") || normalized.startsWith("/mnt/media_rw/")
+        val raw = path.trim()
+        val normalized = normalizePosixPath(raw) ?: return false
+        return (normalized.startsWith("/storage/") && normalized.length > "/storage/".length) ||
+            (normalized.startsWith("/mnt/media_rw/") && normalized.length > "/mnt/media_rw/".length)
+    }
+
+    /**
+     * 对 POSIX 绝对路径执行纯词法规范化，拒绝空字节、反斜杠以及 `.` / `..` 越界段。
+     *
+     * @param path 待校验的原始路径。
+     * @return 规范化后的绝对路径；格式非法或含路径穿越时返回 `null`。
+     */
+    private fun normalizePosixPath(path: String): String? {
+        if (path.isEmpty() || !path.startsWith("/") || path.contains('\u0000') || '\\' in path) {
+            return null
+        }
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." }) return null
+        return if (segments.isEmpty()) "/" else "/${segments.joinToString("/")}"
     }
 }

@@ -10,6 +10,9 @@ import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
@@ -26,6 +29,9 @@ internal object RootMediaRestore {
 
     /** 特权进程逐个输出已完成文件的 JSON 字符串所用的前缀。 */
     private const val MEDIA_PREFIX = "@@MEDIA:"
+
+    /** 写入取消标志后等待 Rust 协作退出的最长宽限时间（毫秒），超时后强制终止子进程避免永久挂起。 */
+    private const val CANCEL_GRACE_MS = 5_000L
 
     /** 特权进程最终状态 JSON 所用的前缀。 */
     private const val RESULT_PREFIX = "@@RESULT:"
@@ -58,13 +64,16 @@ internal object RootMediaRestore {
         val taskDir = Files.createTempDirectory(context.cacheDir.toPath(), "media-restore-").toFile()
         val cancelFlag = File(taskDir, "cancel")
         val pendingScan = ArrayList<String>(SCAN_BATCH_SIZE)
-        var published = 0
-        var status: JSONObject? = null
+        val published = AtomicInteger(0)
+        val status = AtomicReference<JSONObject?>(null)
+        val cancelFlagCreatedAtMs = AtomicLong(0L)
         try {
-            // 主用户的数据目录可能经系统符号链接映射，仅解析备份根目录，归档载荷由 Rust 逐段检查。
-            val backupDir = source.parentFile?.parentFile?.parentFile?.canonicalFile
-                ?: throw IOException("相册载荷目录无效")
-            val sourcePath = File(backupDir, "extended/gallery/" + kind.archiveSubDir)
+            // 优先直接解析源目录并核验标准后缀，避免写死父级层数导致布局变化时错位。
+            val sourcePath = source.canonicalFile
+            val expectedSuffix = "extended/gallery/${kind.archiveSubDir}"
+            if (!sourcePath.invariantSeparatorsPath.endsWith(expectedSuffix)) {
+                throw IOException("相册载荷目录无效")
+            }
             val request = JSONObject()
                 .put("sourceDir", sourcePath.absolutePath)
                 .put("kind", kind.archiveSubDir)
@@ -76,14 +85,25 @@ internal object RootMediaRestore {
 
             val command = "exec " + RootShellHelper.quoteShellArg(cli.absolutePath) +
                 " --restore-media --request " + RootShellHelper.quoteShellArg(requestFile.absolutePath)
-            // 即使父协程被取消，也等待 Rust 处理标志并清理未完成文件，再释放任务目录。
+            // 即使父协程被取消，也等待 Rust 处理标志并清理未完成文件；超过宽限时间则允许强杀防止卡死。
             val result = withContext(NonCancellable) {
                 rootShellHelper.execSu(
                     command = command,
                     timeoutMs = 1_800_000L,
                     cancelCheck = {
-                        shouldCancel() && !runCatching { cancelFlag.exists() || cancelFlag.createNewFile() }
-                            .getOrDefault(false)
+                        if (!shouldCancel()) {
+                            false
+                        } else {
+                            val created = runCatching { cancelFlag.exists() || cancelFlag.createNewFile() }
+                                .getOrDefault(false)
+                            if (!created) {
+                                true
+                            } else {
+                                val now = System.currentTimeMillis()
+                                val first = cancelFlagCreatedAtMs.compareAndSet(0L, now)
+                                !first && (now - cancelFlagCreatedAtMs.get() >= CANCEL_GRACE_MS)
+                            }
+                        }
                     },
                     onStdoutLine = { line ->
                         when {
@@ -92,42 +112,54 @@ internal object RootMediaRestore {
                                     JSONTokener(line.removePrefix(MEDIA_PREFIX)).nextValue() as? String
                                 }.getOrNull()
                                 if (relative != null && relative.split('/').all { it.isNotEmpty() && it != "." && it != ".." }) {
-                                    pendingScan.add(File(storageRoot, relative).absolutePath)
-                                    published++
-                                    if (pendingScan.size >= SCAN_BATCH_SIZE) scan(context, pendingScan)
+                                    val batchToScan = synchronized(pendingScan) {
+                                        pendingScan.add(File(storageRoot, relative).absolutePath)
+                                        published.incrementAndGet()
+                                        if (pendingScan.size >= SCAN_BATCH_SIZE) {
+                                            ArrayList(pendingScan).also { pendingScan.clear() }
+                                        } else {
+                                            null
+                                        }
+                                    }
+                                    if (batchToScan != null) scanBatch(context, batchToScan)
                                 }
                             }
 
                             line.startsWith(RESULT_PREFIX) -> {
-                                status = runCatching { JSONObject(line.removePrefix(RESULT_PREFIX)) }.getOrNull()
+                                status.set(runCatching { JSONObject(line.removePrefix(RESULT_PREFIX)) }.getOrNull())
                             }
                         }
                     }
                 )
             }
-            if (shouldCancel() || status?.optBoolean("cancelled") == true) {
+            val finalStatus = status.get()
+            val finalPublished = published.get()
+            if (shouldCancel() || finalStatus?.optBoolean("cancelled") == true) {
                 throw CancellationException("相册恢复已取消")
             }
-            if (!result.isSuccess || status?.optBoolean("ok") != true || published != files.size) {
-                throw IOException("Rust 相册恢复中断（已写入 $published/" + files.size + " 个文件）")
+            if (!result.isSuccess || finalStatus?.optBoolean("ok") != true || finalPublished != files.size) {
+                val reason = finalStatus?.optString("error").orEmpty().takeIf { it.isNotBlank() }
+                val suffix = if (reason != null) "：$reason" else ""
+                throw IOException("Rust 相册恢复中断（已写入 $finalPublished/${files.size} 个文件）$suffix")
             }
-            return published
+            return finalPublished
         } finally {
-            scan(context, pendingScan)
+            val remaining = synchronized(pendingScan) {
+                ArrayList(pendingScan).also { pendingScan.clear() }
+            }
+            scanBatch(context, remaining)
             taskDir.deleteRecursively()
         }
     }
 
     /**
-     * 将已完成的一批全路径异步交给系统媒体扫描器并清空本批。
+     * 将已完成的一批全路径异步交给系统媒体扫描器。
      *
      * @param context 应用上下文，供扫描器绑定到系统媒体服务。
-     * @param paths 由当前读取线程持有、可清空的路径列表。
-     * @return 无返回值，系统服务异常时保留已发布的相册文件。
+     * @param paths 已从缓冲队列快照出的待扫描绝对路径列表。
      */
-    private fun scan(context: Context, paths: MutableList<String>) {
+    private fun scanBatch(context: Context, paths: List<String>) {
         if (paths.isEmpty()) return
         runCatching { MediaScannerConnection.scanFile(context.applicationContext, paths.toTypedArray(), null, null) }
-        paths.clear()
     }
 }

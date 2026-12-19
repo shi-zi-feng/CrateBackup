@@ -9,11 +9,15 @@ use serde::Serialize;
 
 /// 相册恢复 CLI 返回的脱敏状态，已发布文件通过逐行事件单独回传。
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RestoreResult {
     /// 请求中的所有文件是否都已发布。
     ok: bool,
     /// 是否收到任务取消信号。
     cancelled: bool,
+    /// 失败时的脱敏原因描述（不含媒体文件路径），便于定位兼容问题。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 /// 同步解析 UTF-8 任务、调用共享存储写入器，并输出最终状态。
@@ -32,9 +36,24 @@ pub(super) fn run(raw: &str) -> std::process::ExitCode {
             "当前平台不支持 Android 共享存储".into(),
         ))
     };
-    let status = RestoreResult {
-        ok: result.is_ok(),
-        cancelled: result.is_err_and(|error| error.is_cancelled()),
+    let status = match result {
+        Ok(()) => RestoreResult {
+            ok: true,
+            cancelled: false,
+            error: None,
+        },
+        Err(error) => {
+            let cancelled = error.is_cancelled();
+            RestoreResult {
+                ok: false,
+                cancelled,
+                error: if cancelled {
+                    None
+                } else {
+                    Some(sanitize_restore_error(&error))
+                },
+            }
+        }
     };
     let json = serde_json::to_string(&status).expect("布尔状态可序列化为 JSON");
     if emit(super::RESULT_PREFIX, &json).is_ok() {
@@ -51,6 +70,16 @@ fn emit(prefix: &str, json: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "{prefix}{json}")?;
     out.flush()
+}
+
+/// 将底层错误收敛为不含媒体文件路径的中文诊断摘要。
+fn sanitize_restore_error(error: &cratebackup_core::error::CoreError) -> String {
+    match error {
+        cratebackup_core::error::CoreError::InvalidArgument(msg) => msg.clone(),
+        cratebackup_core::error::CoreError::Io(_) => "共享存储读写失败".to_string(),
+        cratebackup_core::error::CoreError::Cancelled => "相册恢复已取消".to_string(),
+        _ => "相册恢复引擎执行失败".to_string(),
+    }
 }
 
 /// 把归档相对路径拆成共享存储父目录和文件名。

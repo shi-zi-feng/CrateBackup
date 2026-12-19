@@ -30,7 +30,14 @@ internal object CrossBrandNoteRestore {
     fun sourceDatabase(directory: File, vendor: NoteVendor): File? {
         val root = directory.canonicalFile
         return listOf("data_ce", "data").firstNotNullOfOrNull { relative ->
-            File(root, "$relative/databases/${vendor.databaseName}").takeIf { it.isFile && it.canonicalFile == it }
+            val db = File(root, "$relative/databases/${vendor.databaseName}")
+            if (!db.isFile || db.canonicalFile != db) return@firstNotNullOfOrNull null
+            // 拒绝符号链接形式存在的 SQLite 附属日志，防止 SQLite 打开主库时跨目录读取。
+            val sidecarUnsafe = sidecars.drop(1).any { suffix ->
+                val sidecar = File(root, "$relative/databases/${vendor.databaseName}$suffix")
+                sidecar.exists() && sidecar.canonicalFile != sidecar
+            }
+            db.takeUnless { sidecarUnsafe }
         }
     }
 
@@ -92,6 +99,9 @@ internal object CrossBrandNoteRestore {
         checkActive()
         val snapshotResult = root.execSu(snapshotCommand(targetApp, targetDb, snapshot), 90_000L)
         if (!snapshotResult.isSuccess) {
+            if (snapshotResult.exitCode == 42) {
+                throw NoteMigrationException("检测到上次异常中断留下的回滚目录，请确认原厂笔记正常后清理回滚目录再重试")
+            }
             throw NoteMigrationException("无法读取目标笔记数据库，请先在目标设备打开一次原厂笔记")
         }
         // 写副本前保留未经 SQLite 打开的原始文件，用于检测真机是否发生了并发修改。
@@ -150,7 +160,7 @@ internal object CrossBrandNoteRestore {
             stage=${quoteShellArg(stage.path)}
             am force-stop --user 0 $app
             test -f "${d}db" && test ! -L "${d}db"
-            test ! -e "${d}db.crate-note-rollback"
+            if [ -e "${d}db.crate-note-rollback" ]; then exit 42; fi
             uidgid=${d}(stat -c '%u:%g' "${d}stage")
             for s in '' -wal -shm -journal; do
                 file="${d}db${d}s"
@@ -256,7 +266,7 @@ internal object CrossBrandNoteRestore {
             trap 'exit 1' HUP INT TERM
             owner=${d}(stat -c '%u:%g' "${d}db")
             mode=${d}(stat -c '%a' "${d}db")
-            label=${d}(ls -Zd "${d}db" | cut -d ' ' -f 1)
+            label=${d}(ls -Zd "${d}db" | awk '{print ${d}1}')
             case "${d}label" in u:object_r:app_data_file:s0*) ;; *) exit 1 ;; esac
             media_owner="${d}owner"
             media_label="${d}label"

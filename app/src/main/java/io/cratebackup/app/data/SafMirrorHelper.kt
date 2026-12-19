@@ -7,11 +7,15 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -37,10 +41,11 @@ class SafMirrorHelper(private val context: Context) {
         importRoot: File
     ): List<File> = withContext(Dispatchers.IO) {
         if (treeUriString.isNullOrBlank()) return@withContext emptyList()
-        runCatching {
+        val activeContext = coroutineContext
+        try {
             val treeUri = Uri.parse(treeUriString)
             val treeDir = DocumentFile.fromTreeUri(context, treeUri)
-                ?: return@runCatching emptyList()
+                ?: return@withContext emptyList()
             val sourceFiles = runCatching { treeDir.listFiles().asList() }
                 .getOrDefault(emptyList())
                 .filter { document ->
@@ -49,21 +54,31 @@ class SafMirrorHelper(private val context: Context) {
                 }
             val sourceCacheDir = File(importRoot, treeUriString.sha256Hex())
             if (!sourceCacheDir.exists() && !sourceCacheDir.mkdirs()) {
-                return@runCatching emptyList()
+                return@withContext emptyList()
             }
             sourceFiles.mapNotNull { document ->
-                runCatching {
-                    val name = document.name ?: return@runCatching null
+                activeContext.ensureActive()
+                try {
+                    val name = document.name ?: return@mapNotNull null
                     SafArchiveImportSupport.copyArchive(
                         name = name,
                         expectedSizeBytes = document.length(),
-                        destinationDirectory = sourceCacheDir
+                        destinationDirectory = sourceCacheDir,
+                        shouldCancel = { !activeContext.isActive }
                     ) {
                         context.contentResolver.openInputStream(document.uri)
                     }
-                }.getOrNull()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
             }
-        }.getOrDefault(emptyList())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     /**
@@ -152,6 +167,7 @@ internal object SafArchiveImportSupport {
         name: String,
         expectedSizeBytes: Long,
         destinationDirectory: File,
+        shouldCancel: () -> Boolean = { false },
         openInput: () -> InputStream?
     ): File? {
         if (
@@ -178,6 +194,7 @@ internal object SafArchiveImportSupport {
                 FileOutputStream(temporary).use { output ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
+                        if (shouldCancel()) throw CancellationException("SAF 归档导入已取消")
                         val count = source.read(buffer)
                         if (count < 0) break
                         output.write(buffer, 0, count)
@@ -188,13 +205,24 @@ internal object SafArchiveImportSupport {
             if (expectedSizeBytes > 0 && temporary.length() != expectedSizeBytes) {
                 return null
             }
-            Files.move(
-                temporary.toPath(),
-                destination.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE
-            )
+            try {
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                // 部分文件系统不支持原子重命名标记，降级为普通覆盖移动。
+                Files.move(
+                    temporary.toPath(),
+                    destination.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
             destination
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
         } finally {

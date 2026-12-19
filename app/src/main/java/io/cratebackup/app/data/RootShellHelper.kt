@@ -780,13 +780,18 @@ open class RootShellHelper {
      * 通过 Root 将外置存储卷上的单个文件复制到应用私有暂存目录。
      *
      * 该方法只用于外置卷直写归档在校验或还原前的短时读取，源文件始终保留在原位置。
-     * 复制脚本在 Root 进程中执行，完成后把目标文件属主交还给当前应用，目标文件由调用方负责清理。
+     * 复制脚本在 Root 进程中执行，完成后把目标文件属主交还给当前应用；失败或取消时清理半成品副本。
      *
      * @param sourcePath Root 可读的源文件绝对路径。
      * @param destination 私有暂存目录中的目标文件。
+     * @param cancelCheck 可选取消状态检查回调。
      * @return 复制成功且目标文件存在时返回 `true`。
      */
-    open suspend fun copyRootFileToApp(sourcePath: String, destination: File): Boolean {
+    open suspend fun copyRootFileToApp(
+        sourcePath: String,
+        destination: File,
+        cancelCheck: (() -> Boolean)? = null
+    ): Boolean {
         if (!RootStoragePathResolver.isRootManagedPath(sourcePath)) return false
         val parent = destination.parentFile ?: return false
         if (!parent.exists() && !parent.mkdirs()) return false
@@ -794,23 +799,32 @@ open class RootShellHelper {
         if (uid < 0) return false
         val qSource = quoteShellArg(sourcePath)
         val qDestination = quoteShellArg(destination.absolutePath)
-        val script = "test -f $qSource || exit 2; cp -f $qSource $qDestination || exit 3; " +
-            "chown $uid:$uid $qDestination 2>/dev/null || true; chmod u+rw $qDestination 2>/dev/null || true"
-        val result = execSu(script, timeoutMs = 180_000L)
-        return result.isSuccess && destination.isFile
+        val script = "test -f $qSource && test ! -L $qSource || exit 2; cp -f -- $qSource $qDestination || exit 3; " +
+            "chown $uid:$uid -- $qDestination 2>/dev/null || true; chmod u+rw -- $qDestination 2>/dev/null || true"
+        val result = execSu(script, timeoutMs = 180_000L, cancelCheck = cancelCheck, onStdoutLine = null)
+        val ok = result.isSuccess && destination.isFile
+        if (!ok) {
+            runCatching { destination.delete() }
+        }
+        return ok
     }
 
     /**
      * 通过 Root 将外置存储卷上的目录复制到应用私有暂存目录。
      *
      * CDC 去重归档需要同时读取快照和块仓，本方法用于把整个去重仓临时复制到还原工作目录。
-     * 源目录不会被删除，复制失败时调用方应丢弃不完整的目标目录。
+     * 源目录不会被删除，复制失败或取消时立即清理不完整的目标目录。
      *
      * @param sourceDir Root 可读的源目录绝对路径。
      * @param destinationDir 应用私有暂存目标目录。
+     * @param cancelCheck 可选取消状态检查回调。
      * @return 复制成功且目标目录存在时返回 `true`。
      */
-    open suspend fun copyRootDirectoryToApp(sourceDir: String, destinationDir: File): Boolean {
+    open suspend fun copyRootDirectoryToApp(
+        sourceDir: String,
+        destinationDir: File,
+        cancelCheck: (() -> Boolean)? = null
+    ): Boolean {
         if (!RootStoragePathResolver.isRootManagedPath(sourceDir)) return false
         val parent = destinationDir.parentFile ?: return false
         if (!parent.exists() && !parent.mkdirs()) return false
@@ -818,11 +832,15 @@ open class RootShellHelper {
         if (uid < 0) return false
         val qSource = quoteShellArg(sourceDir)
         val qDestination = quoteShellArg(destinationDir.absolutePath)
-        val script = "test -d $qSource || exit 2; rm -rf $qDestination || exit 3; " +
-            "mkdir -p $qDestination || exit 4; cp -R $qSource/. $qDestination/ || exit 5; " +
-            "chown -R $uid:$uid $qDestination 2>/dev/null || true; chmod -R u+rwX $qDestination 2>/dev/null || true"
-        val result = execSu(script, timeoutMs = 300_000L)
-        return result.isSuccess && destinationDir.isDirectory
+        val script = "test -d $qSource && test ! -L $qSource || exit 2; rm -rf -- $qDestination || exit 3; " +
+            "mkdir -p -- $qDestination || exit 4; cp -R -- $qSource/. $qDestination/ || exit 5; " +
+            "chown -R $uid:$uid -- $qDestination 2>/dev/null || true; chmod -R u+rwX -- $qDestination 2>/dev/null || true"
+        val result = execSu(script, timeoutMs = 300_000L, cancelCheck = cancelCheck, onStdoutLine = null)
+        val ok = result.isSuccess && destinationDir.isDirectory
+        if (!ok) {
+            runCatching { destinationDir.deleteRecursively() }
+        }
+        return ok
     }
 
     /**

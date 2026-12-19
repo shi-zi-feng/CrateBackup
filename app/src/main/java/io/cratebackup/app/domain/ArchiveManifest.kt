@@ -152,13 +152,25 @@ data class ArchiveManifest(
                     grantedPermissions = grantedPerms,
                     ssaid = ssaid,
                     includesApk = obj.optBoolean("includesApk", true),
-                    sessionId = obj.optString("sessionId", "").trim(),
-                    sessionLabel = obj.optString("sessionLabel", "").trim()
+                    sessionId = sanitizeBatchMeta(obj.optString("sessionId", ""), maxLength = 128),
+                    sessionLabel = sanitizeBatchMeta(obj.optString("sessionLabel", ""), maxLength = 96)
                 )
             } catch (_: Exception) {
                 null
             }
         }
+
+        /**
+         * 清洗跨设备导入清单中的批次元数据，剔除控制字符并限制长度以防异常归档破坏 UI 或索引。
+         *
+         * @param value 原始批次标识或标题。
+         * @param maxLength 允许的最大字符长度。
+         * @return 清洗并截断后的安全文本。
+         */
+        private fun sanitizeBatchMeta(value: String, maxLength: Int): String =
+            value.replace(Regex("[\\p{Cntrl}]"), " ")
+                .trim()
+                .take(maxLength)
 
         /**
          * 将可空 [JSONArray] 过滤解析为非空字符串列表。

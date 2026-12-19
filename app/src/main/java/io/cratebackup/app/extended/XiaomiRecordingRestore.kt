@@ -97,9 +97,10 @@ internal object XiaomiRecordingRestore {
     private fun buildCopyCommand(file: File, destination: String, stage: String, uid: Int): String {
         val dollar = '$'
         val name = ExtendedFileOperations.safeSegment(file.name)
-        val extension = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        val lastDot = name.lastIndexOf('.')
+        val extension = if (lastDot > 0) name.substring(lastDot) else ""
         // 同名时为数字后缀预留文件名空间。按 Unicode 字符截断，避免拆开代理项。
-        val base = name.removeSuffix(extension)
+        val base = if (extension.isEmpty()) name else name.removeSuffix(extension)
         val stem = base.substring(0, base.offsetByCodePoints(0, minOf(48, base.codePointCount(0, base.length))))
         return """
             set -e
@@ -122,8 +123,9 @@ internal object XiaomiRecordingRestore {
             chown "$uid:${dollar}group" "${dollar}temp"
             chmod 600 "${dollar}temp"
             suffix=1
-            while ! ln -- "${dollar}temp" "${dollar}target/" 2>/dev/null; do
+            while ! ln -- "${dollar}temp" "${dollar}target/${dollar}name" 2>/dev/null; do
               [ -e "${dollar}target/${dollar}name" ] || [ -L "${dollar}target/${dollar}name" ] || exit 1
+              [ "${dollar}suffix" -le 10000 ] || exit 1
               name="${dollar}{stem}_${dollar}suffix${dollar}ext"
               mv -- "${dollar}temp" "${dollar}stage/${dollar}name"
               temp="${dollar}stage/${dollar}name"

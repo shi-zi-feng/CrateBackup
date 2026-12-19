@@ -2,7 +2,6 @@ package io.cratebackup.app.note
 
 import java.io.File
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 
@@ -175,26 +174,21 @@ internal data class NoteWriteResult(
 internal class NoteMigrationException(message: String) : IOException(message)
 
 /**
- * 分块计算文件摘要，在迁移 IO 协程中调用，读失败由上层中止迁移。
- * @param algorithm JCA 摘要名称。
+ * 分块计算文件摘要（优先交由 Rust 流式摘要引擎执行），读失败或取消由上层中止迁移。
+ * @param algorithm 摘要算法名称（如 `SHA-1`、`MD5`、`BLAKE3`）。
+ * @param checkActive 可选取消检查回调。
  * @return 小写十六进制摘要。
  */
-internal fun File.noteDigest(algorithm: String): String {
-    val digest = MessageDigest.getInstance(algorithm)
-    inputStream().buffered().use { input ->
-        val buffer = ByteArray(64 * 1024)
-        while (true) {
-            val size = input.read(buffer)
-            if (size < 0) break
-            digest.update(buffer, 0, size)
-        }
-    }
-    return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
-}
+internal fun File.noteDigest(algorithm: String, checkActive: () -> Unit = {}): String =
+    NativeNoteCodec.digestFile(this, algorithm, checkActive)
 
 /**
- * 将公开正文编码为目标编辑器的 HTML 文本，保持换行和字面标记。
- * @return 可以放进 HTML 文本节点的字符串。
+ * 将公开正文编码为目标编辑器的 HTML/XML 文本或属性值，保持换行并转义五类特殊字符。
+ * @return 可以安全放入 HTML 文本节点与引号属性的字符串。
  */
 internal fun String.noteHtmlEscape(): String =
-    replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")

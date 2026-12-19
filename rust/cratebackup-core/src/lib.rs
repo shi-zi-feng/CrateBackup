@@ -18,6 +18,7 @@ pub mod ftp_client;
 pub mod incremental;
 pub mod jni_bridge;
 pub mod lan_transfer;
+pub mod note_codec;
 pub mod progress;
 
 /// 核心引擎版本号与算法能力标识字符串。

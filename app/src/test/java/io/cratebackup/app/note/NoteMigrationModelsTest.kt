@@ -33,4 +33,31 @@ class NoteMigrationModelsTest {
         assertNotEquals(note.id("image:1"), note.id("image:2"))
         assertEquals(note.id("note"), note.copy(title = "编辑标题", updated = 9).id("note"))
     }
+
+    /**
+     * 验证笔记正文编解码（复选框、OPPO 节点校验、vivo 占位标记精确剥离与 HTML 转义）行为一致。
+     *
+     * 回归风险：复选框误识别、HTML 属性引号未转义或 vivo 残留标记导致错误写入目标库。
+     */
+    @Test
+    fun noteCodecHandlesMarkersCheckboxesAndEscaping() {
+        assertEquals("", NativeNoteCodec.parseXiaomiCheckbox("<div>普通文本</div>"))
+        assertEquals("☑ ", NativeNoteCodec.parseXiaomiCheckbox("<checkbox checked/>"))
+        assertEquals("☐ ", NativeNoteCodec.parseXiaomiCheckbox("<input type=\"checkbox\" checked=\"false\">"))
+        assertNull(NativeNoteCodec.parseXiaomiCheckbox("<checkbox/><checkbox/>"))
+
+        assertEquals(
+            listOf(1, 0),
+            NativeNoteCodec.validateAndOrderOppoHtml("<img src=\"b\"/><img src=\"a\"/>", listOf("a", "b"))
+        )
+        assertNull(NativeNoteCodec.validateAndOrderOppoHtml("<video src=\"x\"/>", emptyList()))
+
+        val marker = "__END_OF_PART__IMG_1.jpg__END_OF_PART__"
+        assertEquals("正文", NativeNoteCodec.stripVivoMarkers("正文\n$marker\n", listOf(marker), hasPhotoFlag = true))
+        assertNull(NativeNoteCodec.stripVivoMarkers("正文 __END_OF_PART__残留", emptyList(), hasPhotoFlag = false))
+
+        assertEquals("&lt;&quot;&amp;&quot;&#39;&gt;", "<\"&\"'>".noteHtmlEscape())
+        val longBody = "甲".repeat(300)
+        assertEquals(200, NativeNoteCodec.encodeXiaomi(longBody, emptyList()).snippet.length)
+    }
 }

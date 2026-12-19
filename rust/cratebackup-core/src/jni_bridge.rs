@@ -37,6 +37,9 @@ use crate::lan_transfer::{
     lan_broadcast_beacon, lan_discover_udp, lan_receive_once, lan_send_file, LanBroadcastResult,
     LanDiscoverResult, LanReceiveResult, LanSendResult,
 };
+use crate::note_codec::{
+    digest_file, transform_note_payload, DigestFileResult, NoteTransformResult,
+};
 use crate::progress::{NoopProgressCallback, ProgressCallback};
 use crate::ENGINE_VERSION;
 
@@ -1414,6 +1417,58 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
     });
 
     to_jstring_safe(env, &json_output)
+}
+
+/// JNI 入口：按 256 KiB 分块流式计算文件摘要（支持 `blake3` / `sha1` / `md5` / `sha256`）并响应取消。
+///
+/// 对应 Kotlin 签名：`nativeDigestFile(filePath: String, algorithm: String, cancelFlagPath: String): String`。
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeDigestFile<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_path: JString<'local>,
+    algorithm: JString<'local>,
+    cancel_flag_path: JString<'local>,
+) -> jstring {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let path = read_required_jstring(&mut env, &file_path, "filePath")?;
+        let algo = read_required_jstring(&mut env, &algorithm, "algorithm")?;
+        let cancel_flag = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
+        digest_file(&path, &algo, &cancel_flag)
+    }));
+
+    let result = match outcome {
+        Ok(Ok((digest, bytes_read))) => DigestFileResult::success(digest, bytes_read),
+        Ok(Err(err)) => DigestFileResult::failure(err),
+        Err(_) => DigestFileResult::failure(CoreError::Io("原生文件摘要计算发生内部异常".to_string())),
+    };
+    to_jstring_safe(env, &serialize_result(&result))
+}
+
+/// JNI 入口：执行跨品牌笔记正文解析、HTML 安全转义、占位标记剥离与目标富文本编码。
+///
+/// 对应 Kotlin 签名：`nativeTransformNotePayload(requestJson: String): String`。
+#[no_mangle]
+pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nativeTransformNotePayload<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+) -> jstring {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let req = read_required_jstring(&mut env, &request_json, "requestJson")?;
+        Ok::<NoteTransformResult, CoreError>(transform_note_payload(&req))
+    }));
+
+    let result = match outcome {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => NoteTransformResult::invalid(err.to_string()),
+        Err(_) => NoteTransformResult::invalid("原生笔记正文转换发生内部异常".to_string()),
+    };
+    to_jstring_safe(env, &serialize_result(&result))
 }
 
 /// 读取必填的 JNI 字符串参数并转换为 Rust UTF-8 `String`。

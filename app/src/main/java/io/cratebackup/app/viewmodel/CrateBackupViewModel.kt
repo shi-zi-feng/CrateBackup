@@ -399,25 +399,32 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val records = if (transferInProgress) {
                 catalogStore.loadRecords(pruneMissing = true)
             } else {
-                val importedSafArchives = safMirrorHelper.importArchivesFromTree(
-                    treeUriString = settings.backupDirTreeUri,
-                    importRoot = File(getApplication<Application>().filesDir, "saf_archive_cache")
-                )
-                val knownPaths = catalogStore.loadRecords(pruneMissing = false)
-                    .mapTo(HashSet()) { record ->
-                        runCatching { File(record.archivePath).canonicalPath }
-                            .getOrDefault(record.archivePath)
-                    }
-                importedSafArchives
-                    .filter { file ->
-                        runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) !in knownPaths
-                    }
-                    .forEach { file ->
-                        pipelineRepository.importArchiveFile(
-                            file = file,
-                            passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-                        )
-                    }
+                // Root 直写外置卷时，归档已在目标卷就地登记；跳过 SAF 复制导入避免产生双份大文件与重复索引。
+                val rootDirectSameDir = settings.mode == BackupMode.ROOT &&
+                    RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
+                    !settings.backupDirTreeUri.isNullOrBlank() &&
+                    RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath
+                if (!rootDirectSameDir) {
+                    val importedSafArchives = safMirrorHelper.importArchivesFromTree(
+                        treeUriString = settings.backupDirTreeUri,
+                        importRoot = File(getApplication<Application>().filesDir, "saf_archive_cache")
+                    )
+                    val knownPaths = catalogStore.loadRecords(pruneMissing = false)
+                        .mapTo(HashSet()) { record ->
+                            runCatching { File(record.archivePath).canonicalPath }
+                                .getOrDefault(record.archivePath)
+                        }
+                    importedSafArchives
+                        .filter { file ->
+                            runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) !in knownPaths
+                        }
+                        .forEach { file ->
+                            pipelineRepository.importArchiveFile(
+                                file = file,
+                                passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+                            )
+                        }
+                }
                 pipelineRepository.importUnindexedArchives(
                     directory = File(settings.backupDirPath),
                     passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }

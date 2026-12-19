@@ -509,4 +509,29 @@ object RustBackupBridge {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): String
+
+    /**
+     * 调用 Rust 原生流式摘要引擎按 256 KiB 分块计算文件摘要，支持协作式取消。
+     *
+     * @param filePath 待校验本地文件绝对路径。
+     * @param algorithm 摘要算法标识（`blake3`、`sha1`、`md5` 或 `sha256`）。
+     * @param cancelFlagPath 可选取消标志文件路径。
+     * @return Rust 返回的 UTF-8 JSON 结果串（包含 `ok`、`digest`、`bytesRead`、`cancelled`、`error`）。
+     */
+    @JvmStatic
+    external fun nativeDigestFile(
+        filePath: String,
+        algorithm: String,
+        cancelFlagPath: String
+    ): String
+
+    /**
+     * 调用 Rust 原生笔记编解码模块执行 HTML 转义、复选框解析、OPPO HTML 校验排序、
+     * vivo 占位标记安全剥离以及目标品牌富文本格式编码。
+     *
+     * @param requestJson UTF-8 编码的转换请求 JSON。
+     * @return Rust 返回的 UTF-8 JSON 转换结果串。
+     */
+    @JvmStatic
+    external fun nativeTransformNotePayload(requestJson: String): String
 }

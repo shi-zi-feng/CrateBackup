@@ -91,9 +91,9 @@ internal object NoteArchiveReader {
                         checkActive()
                         try {
                             val note = when (vendor) {
-                                NoteVendor.XIAOMI -> readXiaomi(root, db, rows)
-                                NoteVendor.OPPO -> readOppo(root, db, rows)
-                                NoteVendor.VIVO -> readVivo(root, db, rows)
+                                NoteVendor.XIAOMI -> readXiaomi(root, db, rows, checkActive)
+                                NoteVendor.OPPO -> readOppo(root, db, rows, checkActive)
+                                NoteVendor.VIVO -> readVivo(root, db, rows, checkActive)
                             }
                             if (note.key.isNotEmpty() && note.created > 0 && note.updated > 0 && note.removed >= 0 &&
                                 (note.title.isNotEmpty() || note.body.isNotEmpty() || note.photos.isNotEmpty())) {
@@ -116,7 +116,7 @@ internal object NoteArchiveReader {
      * @param row 已过滤锁定状态的源行。
      * @return 保留目录和正文的笔记。
      */
-    private fun readXiaomi(root: File, db: SQLiteDatabase, row: Cursor): PortableNote {
+    private fun readXiaomi(root: File, db: SQLiteDatabase, row: Cursor, checkActive: () -> Unit): PortableNote {
         val id = row.text("_id")
         if (row.text("note_content_type") != "common" || row.long("alert_date") != 0L) throw UnsupportedNote()
         val data = db.rawQuery("SELECT _id,mime_type,content FROM data WHERE note_id=? ORDER BY _id", arrayOf(id))
@@ -124,6 +124,7 @@ internal object NoteArchiveReader {
         val photos = data.use { files ->
             buildList {
                 while (files.moveToNext()) {
+                    checkActive()
                     val mime = files.text("mime_type")
                     val value = files.text("content")
                     if (mime == XIAOMI_NOTE_TEXT) {
@@ -132,26 +133,14 @@ internal object NoteArchiveReader {
                     } else {
                         if (!value.matches(Regex("[a-f0-9]{40}"))) throw UnsupportedNote()
                         val image = photo(root, files.text("_id"), "data_ce/files/attachment/$value", mime)
-                        if (image.file.noteDigest("SHA-1") != value) throw UnsupportedNote()
+                        if (image.file.noteDigest("SHA-1", checkActive) != value) throw UnsupportedNote()
                         add(image)
                     }
                 }
             }
         }
         val markup = rich ?: throw UnsupportedNote()
-        val checkboxes = Regex(
-            """<(?:checkbox\b[^>]*|input\b[^>]*\btype\s*=\s*["']?checkbox\b[^>]*)>""",
-            RegexOption.IGNORE_CASE
-        )
-            .findAll(markup).map { it.value }.toList()
-        if (checkboxes.size > 1) throw UnsupportedNote()
-        val check = checkboxes.firstOrNull()?.let {
-            if (Regex("""\bchecked\b(?!\s*=\s*["']?(?:false|0))""", RegexOption.IGNORE_CASE).containsMatchIn(it)) {
-                "☑ "
-            } else {
-                "☐ "
-            }
-        }.orEmpty()
+        val check = NativeNoteCodec.parseXiaomiCheckbox(markup) ?: throw UnsupportedNote()
         val deleted = row.long("parent_id") == -3L
         val originalFolder = row.long(if (deleted) "origin_parent_id" else "parent_id")
         if (originalFolder > 0 && row.text("fid").isEmpty()) throw UnsupportedNote()
@@ -167,7 +156,7 @@ internal object NoteArchiveReader {
      * @param row 已核对便签及目录锁定状态的源行。
      * @return 保留逻辑删除时间和图片的便签。
      */
-    private fun readOppo(root: File, db: SQLiteDatabase, row: Cursor): PortableNote {
+    private fun readOppo(root: File, db: SQLiteDatabase, row: Cursor, checkActive: () -> Unit): PortableNote {
         val id = row.text("local_id")
         if (!isNoteToken(id) || row.long("alarm_time") != 0L) throw UnsupportedNote()
         val photos = db.rawQuery(
@@ -176,11 +165,12 @@ internal object NoteArchiveReader {
         ).use { assets ->
             buildList {
                 while (assets.moveToNext()) {
+                    checkActive()
                     val key = assets.text("attachment_id")
                     if (!isNoteToken(key) || assets.long("type") != 0L) throw UnsupportedNote()
                     val image = photo(root, key, "data_ce/files/$id/${key}_thumb.png", null)
                     val checksum = assets.text("md5")
-                    if (checksum.isNotBlank() && !image.file.noteDigest("MD5").equals(checksum, ignoreCase = true)) {
+                    if (checksum.isNotBlank() && !image.file.noteDigest("MD5", checkActive).equals(checksum, ignoreCase = true)) {
                         throw UnsupportedNote()
                     }
                     add(image)
@@ -188,11 +178,9 @@ internal object NoteArchiveReader {
             }
         }
         val markup = row.text("html_text")
-        val imageTags = Regex("<img\\b", RegexOption.IGNORE_CASE).findAll(markup).count()
-        if (imageTags != photos.size || photos.any { !markup.contains(it.key) } ||
-            Regex("<(?:audio|video|iframe|canvas)\\b", RegexOption.IGNORE_CASE).containsMatchIn(markup)
-        ) throw UnsupportedNote()
-        val ordered = photos.sortedBy { markup.indexOf(it.key) }
+        val order = NativeNoteCodec.validateAndOrderOppoHtml(markup, photos.map { it.key })
+            ?: throw UnsupportedNote()
+        val ordered = order.map { photos[it] }
         return portable(NoteVendor.OPPO, row, id, row.text("title").ifBlank { row.text("raw_title") },
             row.text("text"), row.long("create_time"), row.long("update_time"),
             row.long("recycle_time"), row.long("top_time"), ordered)
@@ -205,21 +193,22 @@ internal object NoteArchiveReader {
      * @param row 已核对口令和加密状态的源行。
      * @return 正文、图片及独立的编辑和删除时间。
      */
-    private fun readVivo(root: File, db: SQLiteDatabase, row: Cursor): PortableNote {
+    private fun readVivo(root: File, db: SQLiteDatabase, row: Cursor, checkActive: () -> Unit): PortableNote {
         val noteId = row.text("_id")
         if (row.long("has_alarm") != 0L || row.long("has_contact") != 0L || row.long("special_state") != 0L ||
             db.scalarText("SELECT 1 FROM notes_record WHERE noteid=? UNION ALL SELECT 1 FROM resources WHERE note_id=? LIMIT 1", noteId, noteId) != null
         ) throw UnsupportedNote()
-        var body = row.text("new_content").ifEmpty { row.text("content_no_tag").removeSuffix("\n") }
+        val rawBody = row.text("new_content").ifEmpty { row.text("content_no_tag").removeSuffix("\n") }
         val markers = mutableListOf<String>()
         val photos = db.rawQuery("SELECT guid,picture,mime FROM notes_picture WHERE noteid=? ORDER BY sort,_id", arrayOf(noteId))
             .use { assets ->
                 buildList {
                     while (assets.moveToNext()) {
+                        checkActive()
                         val name = assets.text("picture")
                         if (!name.matches(Regex("[A-Za-z0-9_.()-]+")) || name in setOf(".", "..")) throw UnsupportedNote()
                         val marker = "__END_OF_PART__${name}__END_OF_PART__"
-                        if (!body.contains(marker)) throw UnsupportedNote()
+                        if (!rawBody.contains(marker)) throw UnsupportedNote()
                         markers += marker
                         val mime = when (assets.text("mime").lowercase()) {
                             "png", "image/png" -> "image/png"
@@ -230,13 +219,8 @@ internal object NoteArchiveReader {
                     }
                 }
             }
-        // 尾部的原厂图片块自带换行，不把这些分隔符加到迁移正文中。
-        for (marker in markers.asReversed()) {
-            val block = "\n$marker\n"
-            body = if (body.endsWith(block)) body.removeSuffix(block) else body.replace(block, "\n").replace(marker, "")
-        }
-        if ((row.long("has_photo") != 0L) != photos.isNotEmpty() || "__END_OF_PART__" in body ||
-            "__END_OF_CONTENT__" in body || "_TAG_OF_" in body) throw UnsupportedNote()
+        val body = NativeNoteCodec.stripVivoMarkers(rawBody, markers, row.long("has_photo") != 0L)
+            ?: throw UnsupportedNote()
         val moved = row.long("curtimemillis")
         val deleted = row.long("has_passwd") == 2L
         if (deleted && moved <= 0L) throw UnsupportedNote()
