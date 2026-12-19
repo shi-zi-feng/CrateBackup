@@ -28,7 +28,8 @@ class ArchiveCatalogStore(private val indexFile: File) {
     /**
      * 读取当前已记录的所有归档条目，并按创建时间倒序返回。
      *
-     * @param pruneMissing 若为 `true`，自动剔除磁盘上已不存在的归档记录。
+     * @param pruneMissing 若为 `true`，自动剔除普通文件路径上已不存在的归档记录；Root 外置卷路径会保留，
+     *                     因为普通应用进程可能无法直接读取可移动存储的挂载点。
      * @return 按 [ArchiveRecord.createdAtEpochMs] 降序排列的归档列表。
      */
     suspend fun loadRecords(pruneMissing: Boolean = true): List<ArchiveRecord> =
@@ -36,7 +37,12 @@ class ArchiveCatalogStore(private val indexFile: File) {
             mutex.withLock {
                 val records = readRecordsUnsafe()
                 val filtered = if (pruneMissing) {
-                    records.filter { File(it.archivePath).exists() }
+                    records.filter { record ->
+                        // 外置卷由 Root Rust CLI 直接写入，普通应用进程可能无法通过 File API 读取，
+                        // 不能因为 Java 层看不到挂载卷就误删仍然有效的归档索引。
+                        RootStoragePathResolver.isRootManagedPath(record.archivePath) ||
+                            File(record.archivePath).exists()
+                    }
                 } else {
                     records
                 }

@@ -598,7 +598,7 @@ data class AppItem(
  * @property oobeCompleted 是否已完成首次启动引导（为 `false` 时展示模式选择引导页）。
  * @property mode 当前选中的备份模式（Root 或无 Root）。
  * @property backupDirPath 本地默认归档输出目录绝对路径。
- * @property backupDirTreeUri 可选的 SAF 目录树 URI，用于在打包完成后额外镜像同步到用户选定目录。
+ * @property backupDirTreeUri 可选的 SAF 目录树 URI。非 Root 模式用于打包完成后的镜像同步，Root 模式可解析为真实外置卷路径并直接落盘。
  * @property compressionLevel Zstandard 压缩等级档位。
  * @property encryptionEnabled 是否开启 ChaCha20-Poly1305 归档加密。
  * @property defaultPassphrase 可选默认加密口令（严禁写入日志）。

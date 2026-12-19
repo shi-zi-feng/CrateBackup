@@ -258,6 +258,42 @@ class BackupPipelineRepository(
     }
 
     /**
+     * 判断当前归档是否已经由 Root Rust CLI 直接写入外置存储卷。
+     *
+     * Root 直写路径不需要再经过 SAF 镜像，否则会产生一次额外的完整复制；非 Root 或普通应用私有目录
+     * 仍保留原有镜像行为。路径只依据已持久化的安全前缀判断，避免把任意路径交给特权进程。
+     *
+     * @param settings 当前备份设置。
+     * @return Root 模式且输出路径位于外置存储挂载目录时返回 `true`。
+     */
+    private fun isRootDirectOutput(settings: BackupSettings): Boolean =
+        settings.mode == BackupMode.ROOT &&
+            RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
+            (settings.backupDirTreeUri.isNullOrBlank() ||
+                RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath)
+
+    /**
+     * 为普通 JNI 读取接口准备 Root 外置卷归档的私有暂存副本。
+     *
+     * 归档备份阶段直接写入外置卷，恢复或校验阶段仍需要把文件交给当前应用 UID 的 JNI 接口。
+     * 只有应用进程无法读取原路径时才通过 Root 临时复制，复制失败则返回原路径并由调用方给出失败提示。
+     *
+     * @param sourcePath 外置卷上的归档绝对路径。
+     * @param cacheDir 当前任务的私有暂存目录。
+     * @return 应用可读取的归档文件，或无法准备时的原始路径。
+     */
+    private suspend fun materializeRootArchive(sourcePath: String, cacheDir: File): File {
+        val source = File(sourcePath)
+        if (source.isFile || !RootStoragePathResolver.isRootManagedPath(sourcePath)) return source
+        if (!cacheDir.exists() && !cacheDir.mkdirs()) return source
+        val target = File(
+            cacheDir,
+            "archive_${uniqueSequence.incrementAndGet()}_${source.name.ifBlank { "restore.cbak" }}"
+        )
+        return if (rootShellHelper.copyRootFileToApp(sourcePath, target)) target else source
+    }
+
+    /**
      * 生成单调递增的毫秒级时间戳，确保并发备份产出的记录 ID 绝对唯一。
      *
      * @return 严格递增的毫秒级时间戳。
@@ -781,7 +817,8 @@ class BackupPipelineRepository(
                     rec.userId == app.userId &&
                         rec.packageName == app.packageName &&
                         !rec.indexPath.isNullOrBlank() &&
-                        File(rec.indexPath).exists()
+                        (File(rec.indexPath).exists() ||
+                            RootStoragePathResolver.isRootManagedPath(rec.indexPath))
                 }
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
                     .also { pendingIndexFile = it }
@@ -918,8 +955,8 @@ class BackupPipelineRepository(
                 statusMessage = "已完成归档写入 · $displayTag"
             )
 
-            // 若用户配置了 SAF 目录树，额外镜像同步副本（非致命降级）
-            if (!settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
+            // Root 直写外置卷时归档已经在目标设备上提交，跳过 SAF 镜像以避免再次完整复制。
+            if (!isRootDirectOutput(settings) && !settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
@@ -1333,7 +1370,8 @@ class BackupPipelineRepository(
                     rec.isExtendedData &&
                         rec.extendedDataType == type &&
                         !rec.indexPath.isNullOrBlank() &&
-                        File(rec.indexPath).exists()
+                        (File(rec.indexPath).exists() ||
+                            RootStoragePathResolver.isRootManagedPath(rec.indexPath))
                 }
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
                     .also { pendingIndexFile = it }
@@ -1453,7 +1491,7 @@ class BackupPipelineRepository(
                 statusMessage = "已完成归档写入 · ${type.label}"
             )
 
-            if (!settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
+            if (!isRootDirectOutput(settings) && !settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
@@ -1546,6 +1584,7 @@ class BackupPipelineRepository(
 
     /**
      * 校验指定归档文件的 BLAKE3 完整性（及可选加密口令验证），并更新仓库索引状态。
+     * Root 外置卷归档若无法由应用 UID 直接读取，会在 IO 协程中临时复制到私有缓存，完成后立即清理。
      *
      * @param archive 待校验的归档记录。
      * @param passphrase 可选解密口令（严禁输出到日志）。
@@ -1556,44 +1595,52 @@ class BackupPipelineRepository(
         passphrase: String?,
         onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): VerifyOutcome = withContext(Dispatchers.IO) {
-        val file = File(archive.archivePath)
+        val temporaryRoot = File(workCacheDir, "verify_root_${System.nanoTime()}")
+        val file = materializeRootArchive(archive.archivePath, temporaryRoot)
         if (!file.exists()) {
             catalogStore.updateVerifyState(archive.id, VerifyState.CORRUPTED)
+            temporaryRoot.deleteRecursively()
             return@withContext VerifyOutcome(
                 verifyState = VerifyState.CORRUPTED,
                 message = "归档文件不存在，可能已被移动或删除"
             )
         }
 
-        val result = nativeEngine.verifyArchive(
-            archivePath = archive.archivePath,
-            expectedBlake3 = archive.blake3Hash.takeIf { it.isNotBlank() },
-            passphrase = passphrase,
-            callback = object : BackupProgressCallback {
-                override fun onProgress(
-                    chunkIndex: Int,
-                    totalChunks: Int,
-                    bytesProcessed: Long,
-                    totalBytes: Long,
-                    speedBytesPerSec: Long
-                ) {
-                    onProgress(bytesProcessed, totalBytes)
+        try {
+            val result = nativeEngine.verifyArchive(
+                archivePath = file.absolutePath,
+                expectedBlake3 = archive.blake3Hash.takeIf { it.isNotBlank() },
+                passphrase = passphrase,
+                callback = object : BackupProgressCallback {
+                    override fun onProgress(
+                        chunkIndex: Int,
+                        totalChunks: Int,
+                        bytesProcessed: Long,
+                        totalBytes: Long,
+                        speedBytesPerSec: Long
+                    ) {
+                        onProgress(bytesProcessed, totalBytes)
+                    }
                 }
-            }
-        )
-        val state = if (result.ok && result.valid) VerifyState.VALID else VerifyState.CORRUPTED
-        catalogStore.updateVerifyState(archive.id, state)
+            )
+            val state = if (result.ok && result.valid) VerifyState.VALID else VerifyState.CORRUPTED
+            catalogStore.updateVerifyState(archive.id, state)
 
-        val message = if (state == VerifyState.VALID) {
-            "归档文件完好，校验通过"
-        } else {
-            result.error ?: "归档文件已损坏或密码错误"
+            val message = if (state == VerifyState.VALID) {
+                "归档文件完好，校验通过"
+            } else {
+                result.error ?: "归档文件已损坏或密码错误"
+            }
+            VerifyOutcome(verifyState = state, message = message)
+        } finally {
+            temporaryRoot.deleteRecursively()
         }
-        VerifyOutcome(verifyState = state, message = message)
     }
 
     /**
      * 还原指定归档。跨品牌 Root 笔记归档按目标库格式追加，其余归档沿用原有恢复流程。
+     * Root 外置卷归档在解包前由特权 Shell 临时物化到私有工作目录，CDC 去重仓和增量链也按同一策略读取，
+     * 复制与解包均在 IO 协程执行，任务结束后随还原工作目录清理。
      *
      * @param archive 待还原的归档记录。
      * @param activeMode 当前选中的运行模式（Root 或无 Root）。
@@ -1612,14 +1659,6 @@ class BackupPipelineRepository(
         onExtendedMediaExtracted: (suspend (File) -> Unit)? = null,
         onProgress: (Float, String) -> Unit
     ): RestoreOutcome = withContext(Dispatchers.IO) {
-        val archiveFile = File(archive.archivePath)
-        if (!archiveFile.exists()) {
-            return@withContext RestoreOutcome(
-                success = false,
-                message = "归档文件不存在，无法还原"
-            )
-        }
-
         workCacheDir.mkdirs()
         val candidateRestoreDir = File(
             workCacheDir,
@@ -1640,6 +1679,16 @@ class BackupPipelineRepository(
         var keepDirForSystemInstaller = false
 
         try {
+            val archiveFile = materializeRootArchive(
+                sourcePath = archive.archivePath,
+                cacheDir = File(restoreDir, "root_archive_cache")
+            )
+            if (!archiveFile.exists()) {
+                return@withContext RestoreOutcome(
+                    success = false,
+                    message = "归档文件不存在，无法还原"
+                )
+            }
             if (cancelFlag.exists()) {
                 return@withContext RestoreOutcome(success = false, message = "已取消还原")
             }
@@ -1667,12 +1716,26 @@ class BackupPipelineRepository(
 
             val unpackManifestJson: String?
             if (archive.isCdcSnapshot) {
-                val snapshotFile = File(archive.archivePath)
-                val vaultDir = snapshotFile.parentFile?.parentFile
-                    ?: File(snapshotFile.parentFile ?: workCacheDir, CDC_VAULT_DIR_NAME)
+                val sourceVaultDir = File(archive.archivePath).parentFile?.parentFile
+                val vaultDir = if (sourceVaultDir?.isDirectory == true) {
+                    sourceVaultDir
+                } else {
+                    val localVaultDir = File(restoreDir, CDC_VAULT_DIR_NAME)
+                    val copied = sourceVaultDir != null && rootShellHelper.copyRootDirectoryToApp(
+                        sourceDir = sourceVaultDir.absolutePath,
+                        destinationDir = localVaultDir
+                    )
+                    if (!copied) {
+                        return@withContext RestoreOutcome(
+                            success = false,
+                            message = "无法读取 Root 外置卷中的去重仓"
+                        )
+                    }
+                    localVaultDir
+                }
                 val cdcRestore = nativeEngine.cdcRestoreSnapshot(
                     vaultDir = vaultDir.absolutePath,
-                    snapshotPath = archive.archivePath,
+                    snapshotPath = archiveFile.absolutePath,
                     targetDir = restoreDir.absolutePath,
                     cancelFlagPath = cancelFlag.absolutePath,
                     callback = callback
@@ -1687,7 +1750,14 @@ class BackupPipelineRepository(
             } else if (archive.isIncremental) {
                 val allRecords = catalogStore.loadRecords(pruneMissing = true)
                 val chain = resolveIncrementalChain(archive, allRecords)
-                val chainPaths = chain.map { it.archivePath }
+                val chainCacheDir = File(restoreDir, "root_incremental_cache")
+                val chainPaths = chain.map { chainRecord ->
+                    if (chainRecord.id == archive.id) {
+                        archiveFile.absolutePath
+                    } else {
+                        materializeRootArchive(chainRecord.archivePath, chainCacheDir).absolutePath
+                    }
+                }
                 val incRestore = nativeEngine.restoreIncrementalChain(
                     chainArchivePaths = chainPaths,
                     targetDir = restoreDir.absolutePath,
@@ -1704,7 +1774,7 @@ class BackupPipelineRepository(
                 unpackManifestJson = incRestore.manifestJson
             } else {
                 val unpackResult = nativeEngine.restoreBackup(
-                    archivePath = archive.archivePath,
+                    archivePath = archiveFile.absolutePath,
                     targetDir = restoreDir.absolutePath,
                     passphrase = passphrase,
                     cancelFlagPath = cancelFlag.absolutePath,
@@ -1897,7 +1967,7 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 删除本地归档文件并同步移除仓库索引记录；若归档已锁定防误删则拒绝删除。
+     * 删除本地或 Root 外置卷归档文件并同步移除仓库索引记录；若归档已锁定防误删则拒绝删除。
      *
      * @param archive 待删除的归档记录。
      * @return 更新后的归档列表。
@@ -1907,7 +1977,10 @@ class BackupPipelineRepository(
             if (archive.isLocked) {
                 return@withContext catalogStore.loadRecords(pruneMissing = true)
             }
-            runCatching { File(archive.archivePath).delete() }
+            val localDeleted = runCatching { File(archive.archivePath).delete() }.getOrDefault(false)
+            if (!localDeleted && RootStoragePathResolver.isRootManagedPath(archive.archivePath)) {
+                rootShellHelper.deleteRootPath(archive.archivePath)
+            }
             catalogStore.removeRecord(archive.id)
         }
 

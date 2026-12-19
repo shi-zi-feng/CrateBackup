@@ -13,6 +13,7 @@ import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
 import io.cratebackup.app.data.RootShellHelper
+import io.cratebackup.app.data.RootStoragePathResolver
 import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
 import io.cratebackup.app.data.SystemAppStatsProvider
@@ -205,6 +206,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     /**
      * 完成首次启动引导（OOBE），保存模式、主题风格、可选后台保活与定时自动增量备份策略并进入主工坊。
+     * Root 模式下会在当前协程内把可解析的 SAF 目录转换为真实外置卷路径，供特权 Rust 进程直接写入。
      *
      * @param mode 用户选择的备份模式（Root、Shizuku 或无 Root）。
      * @param customDirPath 可选自定义本地路径。
@@ -222,7 +224,12 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         enableAutoSchedule: Boolean = false
     ) {
         viewModelScope.launch {
-            settingsRepository.completeOobe(mode, customDirPath, treeUri, themeStyle)
+            val resolvedDirPath = resolveRootDirectBackupPath(
+                mode = mode,
+                customDirPath = customDirPath,
+                treeUri = treeUri
+            )
+            settingsRepository.completeOobe(mode, resolvedDirPath, treeUri, themeStyle)
             if (keepAliveEnabled) {
                 updateKeepAliveConfig(true)
             }
@@ -2166,13 +2173,24 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 切换当前备份模式（Root / Shizuku / 无 Root）。
+     * 切换当前备份模式（Root / Shizuku / 无 Root）。Root 模式会重新解析已有 SAF 目录，确保后续归档直写目标卷。
      *
      * @param mode 目标模式。
      */
     fun updateBackupMode(mode: BackupMode) {
         viewModelScope.launch {
+            val currentSettings = _uiState.value.settings
             settingsRepository.updateBackupMode(mode)
+            if (mode == BackupMode.ROOT) {
+                val resolvedPath = resolveRootDirectBackupPath(
+                    mode = mode,
+                    customDirPath = currentSettings.backupDirPath,
+                    treeUri = currentSettings.backupDirTreeUri
+                )
+                if (!resolvedPath.isNullOrBlank() && resolvedPath != currentSettings.backupDirPath) {
+                    settingsRepository.updateBackupDirectory(resolvedPath, currentSettings.backupDirTreeUri)
+                }
+            }
             val label = when (mode) {
                 BackupMode.ROOT -> "Root 全量模式"
                 BackupMode.SHIZUKU -> "Shizuku 增强模式"
@@ -2217,16 +2235,42 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 更新归档输出目录及可选 SAF 镜像目录树 URI。
+     * 更新归档输出目录及可选 SAF 镜像目录树 URI。Root 模式下优先保存可解析的真实外置卷路径，
+     * 解析失败时保留原路径并继续使用 SAF 镜像兼容流程。
      *
      * @param dirPath 本地目录路径。
      * @param treeUri 可选 SAF 目录树 URI。
      */
     fun updateBackupDirectory(dirPath: String, treeUri: String?) {
         viewModelScope.launch {
-            settingsRepository.updateBackupDirectory(dirPath, treeUri)
+            val resolvedDirPath = resolveRootDirectBackupPath(
+                mode = _uiState.value.settings.mode,
+                customDirPath = dirPath,
+                treeUri = treeUri
+            )
+            settingsRepository.updateBackupDirectory(resolvedDirPath ?: dirPath, treeUri)
             _uiState.update { it.copy(toastMessage = "已更新备份输出目录") }
         }
+    }
+
+    /**
+     * 在 Root 模式下优先把 SAF 目录解析为真实外置存储路径，使 Rust 归档直接落盘到目标卷。
+     *
+     * 解析失败时保留原有路径并继续使用 SAF 镜像兼容链路。解析只改变持久化的输出路径，
+     * 不撤销系统授予的 URI 权限，所有失败均在当前协程内降级，不影响设置保存。
+     *
+     * @param mode 当前备份模式。
+     * @param customDirPath 用户已有的本地输出路径。
+     * @param treeUri 用户选择的 SAF 目录树 URI。
+     * @return Root 模式下可解析的真实路径，或原始路径。
+     */
+    private fun resolveRootDirectBackupPath(
+        mode: BackupMode,
+        customDirPath: String?,
+        treeUri: String?
+    ): String? {
+        if (mode != BackupMode.ROOT) return customDirPath
+        return RootStoragePathResolver.resolve(treeUri) ?: customDirPath
     }
 
     /**
