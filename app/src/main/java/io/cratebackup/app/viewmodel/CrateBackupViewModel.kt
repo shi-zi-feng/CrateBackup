@@ -3,6 +3,7 @@ package io.cratebackup.app.viewmodel
 import android.app.Application
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.cratebackup.app.data.ArchiveCatalogStore
@@ -12,7 +13,10 @@ import io.cratebackup.app.data.DualTrackBackupScheduler
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
+import io.cratebackup.app.data.LanPinStore
 import io.cratebackup.app.data.RootShellHelper
+import io.cratebackup.app.data.TransferSpeedSmoother
+import io.cratebackup.app.data.WifiDirectManager
 import io.cratebackup.app.data.RootStoragePathResolver
 import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
@@ -76,6 +80,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -117,6 +122,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     )
     private val safMirrorHelper = SafMirrorHelper(application)
     private val lanDiscoveryManager = LanDiscoveryManager(application, nativeEngine)
+    private val lanPinStore = LanPinStore(application)
     private val dualTrackScheduler = DualTrackBackupScheduler()
     private val pipelineRepository = BackupPipelineRepository(
         workCacheDir = File(application.cacheDir, "cratebackup_work"),
@@ -130,12 +136,43 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         nativeLibraryDir = application.applicationInfo.nativeLibraryDir?.let(::File)
     )
 
+    private val initialPinnedPeer = lanPinStore.loadPinnedPeer()
+    private val initialTargetPairingCode = lanPinStore.loadTargetPairingCode()
+    private val initialReceiverPairingCode = lanPinStore.loadOrCreateReceiverPairingCode()
+    private val initialAllowDirectLan = lanPinStore.loadAllowDirectLan()
+    private val initialWifiDirectEnabled = lanPinStore.loadWifiDirectEnabled()
+    private val sendSpeedSmoother = TransferSpeedSmoother()
+    private val recvSpeedSmoother = TransferSpeedSmoother()
+
+    private val wifiDirectManager = WifiDirectManager(application) { connected, isOwner, ownerIp, status, peers ->
+        _uiState.update { state ->
+            val shouldFillOwner = connected && !isOwner && ownerIp.isNotBlank() && state.lanState.wifiDirectEnabled
+            state.copy(
+                lanState = state.lanState.copy(
+                    wifiDirectConnected = connected,
+                    wifiDirectIsGroupOwner = isOwner,
+                    wifiDirectGroupOwnerIp = ownerIp,
+                    wifiDirectStatus = status,
+                    wifiDirectPeers = peers,
+                    targetHost = if (shouldFillOwner) ownerIp else state.lanState.targetHost
+                )
+            )
+        }
+    }
+
     private val _uiState = MutableStateFlow(
         CrateBackupUiState(
             batteryOptimizationIgnored = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(application),
             lanState = LanTransferState(
                 localIp = LanDiscoveryManager.resolveLocalIpv4(),
-                pairingCode = Random.nextInt(100_000, 999_999).toString()
+                pairingCode = initialReceiverPairingCode,
+                allowDirectLan = initialAllowDirectLan,
+                wifiDirectEnabled = initialWifiDirectEnabled,
+                pinnedPeer = initialPinnedPeer,
+                targetHost = initialPinnedPeer?.host.orEmpty(),
+                targetPort = initialPinnedPeer?.port ?: 45872,
+                targetPairingCode = initialTargetPairingCode,
+                discoveredPeers = listOfNotNull(initialPinnedPeer)
             ),
             rustEngineVersion = nativeEngine.engineVersion()
         )
@@ -155,7 +192,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var lanScanJob: Job? = null
     private var lanReceiveJob: Job? = null
     private var lanBeaconJob: Job? = null
+    private var lanSendJob: Job? = null
     private var currentLanCancelFlagFile: File? = null
+    private var currentLanSendCancelFlagFile: File? = null
     private var ftpTransferJob: Job? = null
     private var cloudTransferJob: Job? = null
     private var benchmarkJob: Job? = null
@@ -2497,20 +2536,29 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             deviceName = payload.name,
             host = payload.host,
             port = payload.port,
-            source = "二维码"
+            source = "二维码",
+            directConnectSupported = true
         )
+        // 扫码后自动固定目标设备并持久化配对码，直到用户主动取消。
+        lanPinStore.savePinnedPeer(peer)
+        lanPinStore.saveTargetPairingCode(payload.code)
         _uiState.update { state ->
             val filtered = state.lanState.discoveredPeers.filterNot {
                 it.host == peer.host && it.port == peer.port
             }
             state.copy(
                 lanState = state.lanState.copy(
+                    pinnedPeer = peer,
+                    targetHost = peer.host,
+                    targetPort = peer.port,
+                    targetPairingCode = payload.code,
                     discoveredPeers = listOf(peer) + filtered,
-                    statusMessage = "已通过二维码配对设备：${payload.name} (${payload.host}:${payload.port})"
+                    statusMessage = "已扫码固定设备：${payload.name} (${payload.host}:${payload.port})"
                 ),
-                toastMessage = "已识别设备：${payload.name}"
+                toastMessage = "已扫码固定：${payload.name}"
             )
         }
+        probeLanPeer(peer)
         return payload
     }
 
@@ -3287,43 +3335,328 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
+     * 固定用户选定的局域网设备并持久化，同时立即发起 TCP 连通性与延迟探测。
+     *
+     * 直接点选自动发现的设备时无需强制输入配对码，发送端会自动走免配对码直连模式。
+     *
+     * @param peer 用户点击选中的局域网设备。
+     */
+    fun pinLanPeer(peer: LanPeer) {
+        val pinned = peer.copy(directConnectSupported = peer.directConnectSupported || peer.source != "手动")
+        lanPinStore.savePinnedPeer(pinned)
+        _uiState.update { state ->
+            val merged = mergePinnedIntoList(state.lanState.discoveredPeers, pinned)
+            state.copy(
+                lanState = state.lanState.copy(
+                    pinnedPeer = pinned,
+                    targetHost = pinned.host,
+                    targetPort = pinned.port,
+                    discoveredPeers = merged,
+                    statusMessage = if (state.lanState.targetPairingCode.isBlank()) {
+                        "已固定设备：${pinned.deviceName}（免配对码直连）"
+                    } else {
+                        "已固定设备：${pinned.deviceName}（已保存配对码）"
+                    }
+                ),
+                toastMessage = "已固定设备：${pinned.deviceName}"
+            )
+        }
+        probeLanPeer(pinned)
+    }
+
+    /**
+     * 取消当前固定的局域网设备并清除持久化记录。
+     *
+     * @param clearPairingCode 是否同时清除已保存的配对码（默认保留以便仅换机重选）。
+     */
+    fun unpinLanPeer(clearPairingCode: Boolean = false) {
+        lanPinStore.clearPinnedPeer()
+        if (clearPairingCode) {
+            lanPinStore.saveTargetPairingCode("")
+        }
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    pinnedPeer = null,
+                    targetPairingCode = if (clearPairingCode) "" else state.lanState.targetPairingCode,
+                    statusMessage = "已取消固定设备"
+                ),
+                toastMessage = "已取消固定设备"
+            )
+        }
+    }
+
+    /**
+     * 更新并持久化当前发送目标 IP 地址（若与已固定设备不同则保留输入框值）。
+     *
+     * @param host 用户输入的目标 IPv4 或主机名。
+     */
+    fun updateLanTargetHost(host: String) {
+        _uiState.update { state ->
+            state.copy(lanState = state.lanState.copy(targetHost = host))
+        }
+    }
+
+    /**
+     * 更新当前发送目标端口。
+     *
+     * @param port 用户输入的端口号。
+     */
+    fun updateLanTargetPort(port: Int) {
+        _uiState.update { state ->
+            state.copy(lanState = state.lanState.copy(targetPort = port))
+        }
+    }
+
+    /**
+     * 更新并持久化目标设备的 6 位配对码（直到用户显式清除或修改）。
+     *
+     * @param code 配对码文本；留空表示对自动发现设备走免配对码直连。
+     */
+    fun updateLanTargetPairingCode(code: String) {
+        val clean = code.filter(Char::isDigit).take(6)
+        lanPinStore.saveTargetPairingCode(clean)
+        _uiState.update { state ->
+            state.copy(lanState = state.lanState.copy(targetPairingCode = clean))
+        }
+    }
+
+    /**
+     * 清除已固定的目标配对码。
+     */
+    fun clearLanTargetPairingCode() {
+        lanPinStore.saveTargetPairingCode("")
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(targetPairingCode = ""),
+                toastMessage = "已清除固定配对码"
+            )
+        }
+    }
+
+    /**
+     * 手动刷新本机接收端 6 位配对码（默认保持稳定不再每次重启变化）。
+     */
+    fun regenerateLanPairingCode() {
+        val next = lanPinStore.regenerateReceiverPairingCode()
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(pairingCode = next),
+                toastMessage = "已刷新本机配对码"
+            )
+        }
+    }
+
+    /**
+     * 切换本机接收端是否允许同局域网免配对码直连。
+     *
+     * @param enabled 为 `true` 时允许其他设备点选本机后免配对码直接发送。
+     */
+    fun updateAllowDirectLan(enabled: Boolean) {
+        lanPinStore.saveAllowDirectLan(enabled)
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(allowDirectLan = enabled),
+                toastMessage = if (enabled) "已开启免配对码直连（同局域网）" else "已关闭免配对码直连，需输入 6 位配对码"
+            )
+        }
+    }
+
+    /**
+     * 切换可选 Wi-Fi Direct（P2P）点对点直连通道开关（默认关闭）。
+     *
+     * 关闭时立即释放 P2P 通道、停止扫描并解散直连组，确保零额外耗电与干扰。
+     *
+     * @param enabled 是否开启可选 Wi-Fi Direct 直连通道。
+     */
+    fun updateWifiDirectEnabled(enabled: Boolean) {
+        lanPinStore.saveWifiDirectEnabled(enabled)
+        if (enabled) {
+            val started = wifiDirectManager.start()
+            _uiState.update { state ->
+                state.copy(
+                    lanState = state.lanState.copy(wifiDirectEnabled = started)
+                )
+            }
+        } else {
+            wifiDirectManager.stopAndRelease()
+            _uiState.update { state ->
+                state.copy(
+                    lanState = state.lanState.copy(
+                        wifiDirectEnabled = false,
+                        wifiDirectConnected = false,
+                        wifiDirectIsGroupOwner = false,
+                        wifiDirectGroupOwnerIp = "",
+                        wifiDirectStatus = "已关闭（默认不开启）",
+                        wifiDirectPeers = emptyList()
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * 在可选 Wi-Fi Direct 模式下创建本机点对点直连组（适用于接收端）。
+     */
+    fun createWifiDirectGroup() {
+        if (!_uiState.value.lanState.wifiDirectEnabled) {
+            updateWifiDirectEnabled(true)
+        }
+        wifiDirectManager.createDirectGroup()
+    }
+
+    /**
+     * 在可选 Wi-Fi Direct 模式下扫描周边直连设备（适用于发送端）。
+     */
+    fun discoverWifiDirectPeers() {
+        if (!_uiState.value.lanState.wifiDirectEnabled) {
+            updateWifiDirectEnabled(true)
+        }
+        wifiDirectManager.discoverPeers()
+    }
+
+    /**
+     * 向指定 Wi-Fi Direct 设备发起点对点直连。
+     *
+     * @param deviceAddress 目标 P2P MAC 地址。
+     * @param displayName 显示名称。
+     */
+    fun connectWifiDirectPeer(deviceAddress: String, displayName: String) {
+        wifiDirectManager.connectToPeer(deviceAddress, displayName)
+    }
+
+    /**
+     * 主动在发送端探测指定局域网设备 TCP 连通性与往返延迟并更新列表与固定卡片状态。
+     *
+     * 为避免与正在进行的控制握手冲突，发送中会跳过探测。
+     *
+     * @param peer 待探测设备。
+     */
+    fun probeLanPeer(peer: LanPeer) {
+        if (_uiState.value.lanState.isSending) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { state ->
+                if (state.lanState.pinnedPeer?.host == peer.host && state.lanState.pinnedPeer.port == peer.port) {
+                    state.copy(lanState = state.lanState.copy(isProbingPeer = true))
+                } else {
+                    state
+                }
+            }
+            val rttMs = lanDiscoveryManager.probePeerTcp(peer.host, peer.port, timeoutMs = 900)
+            val reachable = rttMs != null
+            _uiState.update { state ->
+                val updatedList = state.lanState.discoveredPeers.map { item ->
+                    if (item.host == peer.host && item.port == peer.port) {
+                        item.copy(latencyMs = rttMs, reachable = reachable)
+                    } else {
+                        item
+                    }
+                }
+                val updatedPinned = state.lanState.pinnedPeer?.let { pinned ->
+                    if (pinned.host == peer.host && pinned.port == peer.port) {
+                        pinned.copy(latencyMs = rttMs, reachable = reachable)
+                    } else {
+                        pinned
+                    }
+                }
+                state.copy(
+                    lanState = state.lanState.copy(
+                        isProbingPeer = false,
+                        pinnedPeer = updatedPinned,
+                        discoveredPeers = updatedList
+                    )
+                )
+            }
+        }
+    }
+
+    /**
      * 启动局域网设备自动发现（并行运行 Android NSD `_cratebackup._tcp.` 与 Rust UDP 45871 广播发现）。
+     *
+     * 启动扫描时保留用户已固定或已扫码添加的配对设备，并对新发现设备执行轻量 TCP 延迟探测。
      */
     fun startLanPeerScan() {
         stopLanPeerScan()
-        lanDiscoveryManager.clearDiscoveredPeers()
+        lanDiscoveryManager.clearDiscoveredPeers(preserveQrPeers = true)
         val localIp = LanDiscoveryManager.resolveLocalIpv4()
+        val listenPort = if (_uiState.value.lanState.isReceiving) _uiState.value.lanState.listenPort else 0
+        lanDiscoveryManager.updateSelfEndpoint(localIp, listenPort)
         _uiState.update { state ->
+            val kept = buildList {
+                state.lanState.pinnedPeer?.let(::add)
+                state.lanState.discoveredPeers
+                    .filter { it.source == "二维码" }
+                    .forEach { qr ->
+                        if (none { it.host == qr.host && it.port == qr.port }) add(qr)
+                    }
+            }
             state.copy(
                 lanState = state.lanState.copy(
                     isScanning = true,
                     localIp = localIp,
-                    discoveredPeers = emptyList(),
+                    discoveredPeers = kept,
                     statusMessage = "正在搜索附近局域网设备..."
                 )
             )
         }
         lanDiscoveryManager.startNsdDiscovery { peers ->
+            val pinned = _uiState.value.lanState.pinnedPeer
+            val combined = if (pinned != null) mergePinnedIntoList(peers, pinned) else peers
             _uiState.update { state ->
-                state.copy(lanState = state.lanState.copy(discoveredPeers = peers))
+                state.copy(
+                    lanState = state.lanState.copy(
+                        discoveredPeers = combined,
+                        statusMessage = if (state.lanState.isReceiving || state.lanState.isSending) {
+                            state.lanState.statusMessage
+                        } else {
+                            "已发现 ${combined.size} 台附近设备"
+                        }
+                    )
+                )
+            }
+            combined.forEach { peer ->
+                if (peer.latencyMs == null) probeLanPeer(peer)
             }
         }
         lanScanJob = viewModelScope.launch(Dispatchers.IO) {
             while (isActive) {
-                val merged = lanDiscoveryManager.discoverUdpPeers(timeoutMs = 2_000L)
+                val mergedRaw = lanDiscoveryManager.discoverUdpPeers(timeoutMs = 1_500L)
+                val pinned = _uiState.value.lanState.pinnedPeer
+                val merged = if (pinned != null) mergePinnedIntoList(mergedRaw, pinned) else mergedRaw
+                val snapshot = _uiState.value.lanState
+                // 仅在空闲未传输时做轻量 TCP 连通性探测，避免空连接打扰正在进行的 CBL2 接收握手。
+                val probed = if (snapshot.isSending || snapshot.isReceiving) {
+                    merged
+                } else {
+                    coroutineScope {
+                        merged.map { peer ->
+                            async {
+                                val rtt = lanDiscoveryManager.probePeerTcp(peer.host, peer.port, timeoutMs = 600)
+                                peer.copy(latencyMs = rtt, reachable = rtt != null)
+                            }
+                        }.awaitAll()
+                    }
+                }
                 _uiState.update { state ->
+                    val updatedPinned = state.lanState.pinnedPeer?.let { currentPin ->
+                        probed.firstOrNull { it.host == currentPin.host && it.port == currentPin.port } ?: currentPin
+                    }
+                    val status = if (state.lanState.isReceiving || state.lanState.isSending) {
+                        state.lanState.statusMessage
+                    } else if (probed.isEmpty()) {
+                        "正在搜索附近局域网设备（请确认对端已开启接收且授予本地网络权限）..."
+                    } else {
+                        "已发现 ${probed.size} 台附近设备，点击即可固定并免密直连"
+                    }
                     state.copy(
                         lanState = state.lanState.copy(
-                            discoveredPeers = merged,
-                            statusMessage = if (merged.isEmpty()) {
-                                "正在搜索附近局域网设备..."
-                            } else {
-                                "已发现 ${merged.size} 台附近设备"
-                            }
+                            pinnedPeer = updatedPinned,
+                            discoveredPeers = probed,
+                            statusMessage = status
                         )
                     )
                 }
-                delay(1_500L)
+                delay(1_200L)
             }
         }
     }
@@ -3339,7 +3672,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             state.copy(
                 lanState = state.lanState.copy(
                     isScanning = false,
-                    statusMessage = if (state.lanState.isReceiving) {
+                    statusMessage = if (state.lanState.isReceiving || state.lanState.isSending) {
                         state.lanState.statusMessage
                     } else {
                         "已停止局域网扫描"
@@ -3350,19 +3683,32 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 开启本机 Rust `CBL1` 局域网接收端，同时注册 NSD 服务与发送 UDP 信标以便局域网其他设备自动发现。
+     * 开启本机 Rust `CBL2` 局域网持续接收端，支持连续接收多文件批量传输。
+     *
+     * 性能优化点：
+     * - 全程持有 `WIFI_MODE_FULL_LOW_LATENCY` 高性能 Wi-Fi 锁，避免网卡省电降速；
+     * - 将归档入库（`importReceivedArchive`）投递至异步 [Channel] 后台队列，避免每收完一个文件阻塞下一连接；
+     * - 开启「允许免配对码直连」时同时接受 6 位配对码与 `CBL2_DIRECT` 令牌，兼顾扫码与一键直连。
      */
     fun startLanReceiver() {
         if (_uiState.value.lanState.isReceiving) return
         val localIp = LanDiscoveryManager.resolveLocalIpv4()
         val port = _uiState.value.lanState.listenPort
         val pairingCode = _uiState.value.lanState.pairingCode.ifBlank {
-            Random.nextInt(100_000, 999_999).toString()
+            lanPinStore.loadOrCreateReceiverPairingCode()
+        }
+        val allowDirect = _uiState.value.lanState.allowDirectLan
+        val acceptedCodeSpec = if (allowDirect) {
+            "$pairingCode\n$DIRECT_LAN_AUTH_TOKEN"
+        } else {
+            pairingCode
         }
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "CrateBackup" }
         val saveDir = File(_uiState.value.settings.backupDirPath).apply { if (!exists()) mkdirs() }
         val cancelFlag = File(getApplication<Application>().cacheDir, "lan_recv_${System.currentTimeMillis()}.flag")
         currentLanCancelFlagFile = cancelFlag
+        lanDiscoveryManager.updateSelfEndpoint(localIp, port)
+        lanDiscoveryManager.acquireWifiPerfLock()
 
         _uiState.update { state ->
             state.copy(
@@ -3375,91 +3721,184 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     bytesTransferred = 0L,
                     totalBytes = 0L,
                     speedBytesPerSec = 0L,
-                    statusMessage = "接收端已就绪（$localIp:$port · 配对码 $pairingCode）"
+                    statusMessage = if (allowDirect) {
+                        "接收端已就绪（$localIp:$port · 支持免密直连 / 配对码 $pairingCode）"
+                    } else {
+                        "接收端已就绪（$localIp:$port · 配对码 $pairingCode）"
+                    }
                 )
             )
         }
 
         lanDiscoveryManager.registerNsdService(deviceName, port)
+        // 持续广播信标直到接收端停止：同时运行 Rust 受限广播与 Kotlin 定向子网广播以兼容更多路由器。
         lanBeaconJob = viewModelScope.launch(Dispatchers.IO) {
-            nativeEngine.lanBroadcastBeacon(
-                deviceName = deviceName,
-                tcpPort = port,
-                durationMs = 120_000L,
-                cancelFlagPath = cancelFlag.absolutePath
-            )
+            val directedLoop = launch {
+                while (isActive && !cancelFlag.exists()) {
+                    lanDiscoveryManager.sendDirectedUdpBeacon(deviceName, port, allowDirect = allowDirect)
+                    delay(800L)
+                }
+            }
+            try {
+                while (isActive && !cancelFlag.exists()) {
+                    val ok = nativeEngine.lanBroadcastBeacon(
+                        deviceName = deviceName,
+                        tcpPort = port,
+                        durationMs = 30_000L,
+                        cancelFlagPath = cancelFlag.absolutePath
+                    )
+                    if (!ok && isActive && !cancelFlag.exists()) {
+                        Log.w(LAN_LOG_TAG, "Rust UDP 信标广播本轮返回失败，将在短暂延迟后重试")
+                        delay(1_000L)
+                    }
+                }
+            } finally {
+                directedLoop.cancel()
+            }
         }
 
         lanReceiveJob = viewModelScope.launch(Dispatchers.IO) {
+            val importChannel = Channel<File>(capacity = Channel.UNLIMITED)
+            // 异步入库消费者：收完文件后立即回到 Rust accept 循环，杜绝每文件 I/O 阻塞下一文件传输。
+            val importJob = launch(Dispatchers.IO) {
+                for (file in importChannel) {
+                    runCatching { importReceivedArchive(file) }
+                        .onFailure { err ->
+                            Log.w(LAN_LOG_TAG, "异步入库归档失败: ${err.javaClass.simpleName}: ${err.message}")
+                        }
+                }
+            }
+            var receivedCount = 0
+            var cumulativeBytes = 0L
+            var lastReceivedFile: File? = null
+            var fatalMessage: String? = null
             try {
-                val result = nativeEngine.lanReceiveOnce(
-                    bindPort = port,
-                    pairingCode = pairingCode,
-                    saveDir = saveDir.absolutePath,
-                    timeoutMs = 120_000L,
-                    cancelFlagPath = cancelFlag.absolutePath,
-                    callback = object : BackupProgressCallback {
-                        override fun onProgress(
-                            chunkIndex: Int,
-                            totalChunks: Int,
-                            bytesProcessed: Long,
-                            totalBytes: Long,
-                            speedBytesPerSec: Long
-                        ) {
-                            val ratio = if (totalBytes > 0L) (bytesProcessed.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
-                            _uiState.update { state ->
-                                state.copy(
-                                    lanState = state.lanState.copy(
-                                        progressFraction = ratio,
-                                        bytesTransferred = bytesProcessed,
-                                        totalBytes = totalBytes,
-                                        speedBytesPerSec = speedBytesPerSec,
-                                        statusMessage = "接收中 ${formatByteSize(bytesProcessed)} / ${formatByteSize(totalBytes)}"
-                                    )
+                while (isActive && !cancelFlag.exists()) {
+                    val result = nativeEngine.lanReceiveOnce(
+                        bindPort = port,
+                        pairingCode = acceptedCodeSpec,
+                        saveDir = saveDir.absolutePath,
+                        timeoutMs = 30_000L,
+                        cancelFlagPath = cancelFlag.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) {
+                                val ratio = if (totalBytes > 0L) {
+                                    (bytesProcessed.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
+                                val steadySpeed = recvSpeedSmoother.sample(
+                                    rawSpeedBytesPerSec = speedBytesPerSec,
+                                    nowMs = System.currentTimeMillis()
                                 )
+                                _uiState.update { state ->
+                                    state.copy(
+                                        lanState = state.lanState.copy(
+                                            progressFraction = ratio,
+                                            bytesTransferred = bytesProcessed,
+                                            totalBytes = totalBytes,
+                                            speedBytesPerSec = speedBytesPerSec,
+                                            displaySpeedBytesPerSec = steadySpeed,
+                                            statusMessage = "正在接收第 ${receivedCount + 1} 个文件：${formatByteSize(bytesProcessed)} / ${formatByteSize(totalBytes)}"
+                                        )
+                                    )
+                                }
                             }
                         }
+                    )
+
+                    if (result.cancelled || cancelFlag.exists()) {
+                        break
                     }
-                )
-                val receivedFile = result.savedFilePath.takeIf { it.isNotBlank() }
-                    ?.let(::File)
-                    ?: result.fileName.takeIf { it.isNotBlank() }?.let { File(saveDir, it) }
-                val importedArchive = if (result.ok && receivedFile != null) {
-                    importReceivedArchive(receivedFile)
-                } else {
-                    null
+
+                    if (result.ok) {
+                        val receivedFile = result.savedFilePath.takeIf { it.isNotBlank() }
+                            ?.let(::File)
+                            ?: result.fileName.takeIf { it.isNotBlank() }?.let { File(saveDir, it) }
+                        if (receivedFile != null) {
+                            lastReceivedFile = receivedFile
+                            importChannel.trySend(receivedFile)
+                        }
+                        receivedCount++
+                        cumulativeBytes += result.bytesTransferred.coerceAtLeast(0L)
+                        recvSpeedSmoother.reset()
+                        val latestMsg = "已接收 $receivedCount 个文件（累计 ${formatByteSize(cumulativeBytes)} · ${formatByteSize(result.avgSpeedBytesPerSec)}/s），继续等待下一文件..."
+                        _uiState.update { state ->
+                            state.copy(
+                                lanState = state.lanState.copy(
+                                    isReceiving = true,
+                                    progressFraction = 1f,
+                                    bytesTransferred = result.bytesTransferred,
+                                    totalBytes = result.bytesTransferred,
+                                    speedBytesPerSec = result.avgSpeedBytesPerSec,
+                                    displaySpeedBytesPerSec = result.avgSpeedBytesPerSec,
+                                    statusMessage = latestMsg,
+                                    lastReceivedPath = receivedFile?.absolutePath
+                                )
+                            )
+                        }
+                        continue
+                    }
+
+                    val rawError = result.error.orEmpty()
+                    val lower = rawError.lowercase()
+                    if (lower.contains("timed out waiting for peer")) {
+                        continue
+                    }
+
+                    Log.w(LAN_LOG_TAG, "局域网接收单次异常: $rawError")
+                    if (isFatalLanBindOrPermissionError(rawError)) {
+                        fatalMessage = formatLanErrorMessage(rawError, isReceiver = true)
+                        break
+                    }
+
+                    val friendly = formatLanErrorMessage(rawError, isReceiver = true)
+                    _uiState.update { state ->
+                        state.copy(
+                            lanState = state.lanState.copy(
+                                statusMessage = "$friendly，正在继续监听..."
+                            ),
+                            toastMessage = friendly
+                        )
+                    }
+                    delay(200L)
                 }
-                val importedSuffix = when {
-                    importedArchive != null -> "，已加入恢复仓库"
-                    result.ok && receivedFile?.extension?.equals("cbak", ignoreCase = true) == false -> "（文件不是 .cbak 归档，未加入恢复仓库）"
-                    result.ok -> "（文件已接收，但尚未登记到恢复仓库）"
-                    else -> ""
-                }
-                val msg = if (result.ok) {
-                    "局域网接收完成：${result.fileName}（${formatByteSize(result.bytesTransferred)} · ${formatByteSize(result.avgSpeedBytesPerSec)}/s）$importedSuffix"
-                } else if (result.cancelled) {
-                    "已关闭本机接收端"
-                } else {
-                    result.error ?: "局域网接收结束"
+
+                val endMsg = when {
+                    fatalMessage != null -> fatalMessage
+                    receivedCount > 0 -> "局域网接收已停止：共接收 $receivedCount 个文件（${formatByteSize(cumulativeBytes)}）"
+                    else -> "已关闭本机接收端"
                 }
                 _uiState.update { state ->
                     state.copy(
                         lanState = state.lanState.copy(
                             isReceiving = false,
-                            progressFraction = if (result.ok) 1f else 0f,
-                            bytesTransferred = result.bytesTransferred,
-                            speedBytesPerSec = result.avgSpeedBytesPerSec,
-                            statusMessage = msg,
-                            lastReceivedPath = receivedFile?.absolutePath
+                            progressFraction = if (receivedCount > 0 && fatalMessage == null) 1f else 0f,
+                            speedBytesPerSec = if (fatalMessage != null) 0L else state.lanState.speedBytesPerSec,
+                            statusMessage = endMsg,
+                            lastReceivedPath = lastReceivedFile?.absolutePath ?: state.lanState.lastReceivedPath
                         ),
-                        toastMessage = msg
+                        toastMessage = endMsg
                     )
                 }
             } finally {
+                importChannel.close()
+                importJob.join()
                 lanDiscoveryManager.unregisterNsdService()
+                lanDiscoveryManager.updateSelfEndpoint(localIp, 0)
+                lanDiscoveryManager.releaseWifiPerfLock()
                 lanBeaconJob?.cancel()
+                lanBeaconJob = null
                 cancelFlag.delete()
-                currentLanCancelFlagFile = null
+                if (currentLanCancelFlagFile == cancelFlag) {
+                    currentLanCancelFlagFile = null
+                }
             }
         }
     }
@@ -3476,12 +3915,37 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         lanDiscoveryManager.unregisterNsdService()
         lanBeaconJob?.cancel()
         lanBeaconJob = null
+        lanReceiveJob?.cancel()
+        lanReceiveJob = null
         _uiState.update { state ->
             state.copy(
                 lanState = state.lanState.copy(
                     isReceiving = false,
                     statusMessage = "已停止本机接收"
                 )
+            )
+        }
+    }
+
+    /**
+     * 主动取消当前正在进行的局域网批量发送任务。
+     */
+    fun cancelLanSend() {
+        currentLanSendCancelFlagFile?.let { flag ->
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+            }
+        }
+        lanSendJob?.cancel()
+        lanSendJob = null
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isSending = false,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "已取消局域网发送"
+                ),
+                toastMessage = "已取消局域网发送"
             )
         }
     }
@@ -3504,13 +3968,20 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 通过纯 Rust `CBL1` 高速协议顺序批量向指定局域网对端发送多个归档文件，
-     * 实时更新批次进度、累计字节数与原生传输速率。
+     * 通过纯 Rust `CBL2` 高速协议顺序批量向指定局域网对端发送多个归档文件，
+     * 实时更新批次进度、累计字节数、原生传输速率与可读错误提示；
+     *
+     * 断线重连与断点续传保障：
+     * - 传输中途遭遇瞬时断开（网络抖动、超时、管道重置、`CBL2` 分片截断等）时自动执行最多
+     *   [MAX_RECONNECT_ATTEMPTS] 次指数退避重连（`1s -> 2s -> 3s -> 4s -> 5s`）；
+     * - 每次重试前主动探测对端 TCP 端口可达性，并在保持当前进度条不归零的前提下由 Rust `CBL2`
+     *   通过 `skip_mask` 断点续传已完成条带；
+     * - 遇到配对码错误或权限被拦截等永久错误立即快速失败，避免无效空转。
      *
      * @param archives 待发送的归档记录列表。
      * @param host 目标设备局域网 IP。
      * @param port 目标设备监听端口。
-     * @param pairingCode 6 位配对码（严禁输出到日志）。
+     * @param pairingCode 6 位配对码（留空表示免配对码直连，严禁输出到日志）。
      */
     fun sendArchivesToLanPeer(
         archives: List<ArchiveRecord>,
@@ -3524,8 +3995,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
         val cleanHost = host.trim()
         val cleanCode = pairingCode.trim()
-        if (cleanHost.isBlank() || port !in 1..65535 || cleanCode.isBlank()) {
-            _uiState.update { it.copy(toastMessage = "请填写完整的接收端 IP、端口与配对码") }
+        if (cleanHost.isBlank() || port !in 1..65535) {
+            _uiState.update { it.copy(toastMessage = "请先选择或填写有效的接收端 IP 与端口") }
+            return
+        }
+        // 留空配对码时自动使用同局域网免配对码直连令牌，无需手动输入。
+        val effectiveCode = cleanCode.ifBlank { DIRECT_LAN_AUTH_TOKEN }
+        val localIp = LanDiscoveryManager.resolveLocalIpv4()
+        if (cleanHost == localIp && _uiState.value.lanState.isReceiving && port == _uiState.value.lanState.listenPort) {
+            _uiState.update { it.copy(toastMessage = "目标地址为本机自身，请填写另一台设备的 IP") }
             return
         }
         if (_uiState.value.lanState.isSending) return
@@ -3542,100 +4020,207 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
         val totalCount = validPairs.size
 
-        viewModelScope.launch(Dispatchers.IO) {
+        lanSendJob = viewModelScope.launch(Dispatchers.IO) {
+            lanDiscoveryManager.acquireWifiPerfLock()
             val cancelFlag = File(getApplication<Application>().cacheDir, "lan_send_batch_${System.currentTimeMillis()}.flag")
+            currentLanSendCancelFlagFile = cancelFlag
             var succeeded = 0
             var failed = 0
             var completedBytes = 0L
             var lastSpeed = 0L
+            var lastErrorMessage: String? = null
+            var abortedEarly = false
+            var cancelled = false
             val startMs = System.currentTimeMillis()
+            sendSpeedSmoother.reset()
             try {
                 _uiState.update { state ->
                     state.copy(
                         lanState = state.lanState.copy(
                             isSending = true,
+                            isConnecting = true,
+                            isReconnecting = false,
+                            reconnectAttempt = 0,
+                            maxReconnectAttempts = MAX_RECONNECT_ATTEMPTS,
                             progressFraction = 0f,
                             bytesTransferred = 0L,
                             totalBytes = totalBytes,
                             speedBytesPerSec = 0L,
-                            statusMessage = "正在准备发送 $totalCount 个归档至 $cleanHost:$port..."
+                            displaySpeedBytesPerSec = 0L,
+                            statusMessage = "正在与 $cleanHost:$port 建立直连通道（共 $totalCount 个归档）..."
                         )
                     )
                 }
 
                 for ((idx, pair) in validPairs.withIndex()) {
-                    val (archive, localFile) = pair
-                    _uiState.update { state ->
-                        state.copy(
-                            lanState = state.lanState.copy(
-                                statusMessage = "正在发送 (${idx + 1}/$totalCount)：${archive.appName}"
-                            )
-                        )
+                    if (!isActive || cancelFlag.exists()) {
+                        cancelled = true
+                        break
                     }
-                    val result = nativeEngine.lanSendFile(
-                        host = cleanHost,
-                        port = port,
-                        pairingCode = cleanCode,
-                        localFilePath = localFile.absolutePath,
-                        displayFileName = localFile.name,
-                        cancelFlagPath = cancelFlag.absolutePath,
-                        callback = object : BackupProgressCallback {
-                            override fun onProgress(
-                                chunkIndex: Int,
-                                totalChunks: Int,
-                                bytesProcessed: Long,
-                                totalBytes: Long,
-                                speedBytesPerSec: Long
-                            ) {
-                                val batchTotal = this@CrateBackupViewModel._uiState.value.lanState.totalBytes.coerceAtLeast(1L)
-                                val cumulative = (completedBytes + bytesProcessed).coerceAtMost(batchTotal)
-                                val ratio = (cumulative.toFloat() / batchTotal.toFloat()).coerceIn(0f, 1f)
-                                lastSpeed = speedBytesPerSec
+                    val (archive, localFile) = pair
+                    var fileSucceeded = false
+                    var fileFatal = false
+                    var reconnectAttempt = 0
+
+                    while (!fileSucceeded && !fileFatal && isActive && !cancelFlag.exists()) {
+                        _uiState.update { state ->
+                            state.copy(
+                                lanState = state.lanState.copy(
+                                    isConnecting = idx == 0 || reconnectAttempt > 0,
+                                    isReconnecting = false,
+                                    reconnectAttempt = reconnectAttempt,
+                                    statusMessage = if (reconnectAttempt > 0) {
+                                        "正在重新握手并断点续传 (${idx + 1}/$totalCount)：${archive.appName}"
+                                    } else {
+                                        "正在连接并发送 (${idx + 1}/$totalCount)：${archive.appName}"
+                                    }
+                                )
+                            )
+                        }
+                        val result = nativeEngine.lanSendFile(
+                            host = cleanHost,
+                            port = port,
+                            pairingCode = effectiveCode,
+                            localFilePath = localFile.absolutePath,
+                            displayFileName = localFile.name,
+                            cancelFlagPath = cancelFlag.absolutePath,
+                            callback = object : BackupProgressCallback {
+                                override fun onProgress(
+                                    chunkIndex: Int,
+                                    totalChunks: Int,
+                                    bytesProcessed: Long,
+                                    totalBytes: Long,
+                                    speedBytesPerSec: Long
+                                ) {
+                                    val batchTotal = this@CrateBackupViewModel._uiState.value.lanState.totalBytes.coerceAtLeast(1L)
+                                    val cumulative = (completedBytes + bytesProcessed).coerceAtMost(batchTotal)
+                                    val ratio = (cumulative.toFloat() / batchTotal.toFloat()).coerceIn(0f, 1f)
+                                    lastSpeed = speedBytesPerSec
+                                    val steadySpeed = sendSpeedSmoother.sample(
+                                        rawSpeedBytesPerSec = speedBytesPerSec,
+                                        nowMs = System.currentTimeMillis()
+                                    )
+                                    _uiState.update { state ->
+                                        state.copy(
+                                            lanState = state.lanState.copy(
+                                                isConnecting = bytesProcessed <= 0L,
+                                                isReconnecting = false,
+                                                progressFraction = ratio,
+                                                bytesTransferred = cumulative,
+                                                speedBytesPerSec = speedBytesPerSec,
+                                                displaySpeedBytesPerSec = steadySpeed,
+                                                statusMessage = "正在发送 (${idx + 1}/$totalCount)：${archive.appName}"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                        if (result.cancelled || cancelFlag.exists()) {
+                            cancelled = true
+                            break
+                        }
+                        if (result.ok) {
+                            fileSucceeded = true
+                            succeeded++
+                            completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
+                            if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
+                        } else {
+                            val rawError = result.error.orEmpty()
+                            // 仅记录错误类别与目标端点，严禁输出配对码。
+                            Log.w(
+                                LAN_LOG_TAG,
+                                "局域网发送异常 (${idx + 1}/$totalCount, attempt=$reconnectAttempt) -> $cleanHost:$port, error=$rawError"
+                            )
+                            val friendly = formatLanErrorMessage(rawError, isReceiver = false)
+                            lastErrorMessage = friendly
+
+                            if (isFatalLanSendError(rawError)) {
+                                fileFatal = true
+                                failed++
+                                abortedEarly = true
+                                break
+                            }
+
+                            if (isReconnectableLanError(rawError) && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+                                reconnectAttempt++
+                                sendSpeedSmoother.reset()
+                                val backoffMs = (reconnectAttempt * 1_000L).coerceAtMost(5_000L)
                                 _uiState.update { state ->
                                     state.copy(
                                         lanState = state.lanState.copy(
-                                            progressFraction = ratio,
-                                            bytesTransferred = cumulative,
-                                            speedBytesPerSec = speedBytesPerSec,
-                                            statusMessage = "正在发送 (${idx + 1}/$totalCount)：${archive.appName}"
+                                            isConnecting = false,
+                                            isReconnecting = true,
+                                            reconnectAttempt = reconnectAttempt,
+                                            speedBytesPerSec = 0L,
+                                            displaySpeedBytesPerSec = 0L,
+                                            statusMessage = "连接中断，正在自动重连 ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS) 并准备断点续传..."
                                         )
                                     )
                                 }
+                                delay(backoffMs)
+                            } else {
+                                failed++
+                                abortedEarly = true
+                                break
                             }
                         }
-                    )
-                    if (result.ok) {
-                        succeeded++
-                        completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
-                        if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
-                    } else {
-                        failed++
+                    }
+
+                    if (cancelled || abortedEarly) {
+                        break
                     }
                 }
 
                 val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
                 val avgSpeed = if (completedBytes > 0L) (completedBytes / elapsedSec).toLong() else lastSpeed
+                val detailSuffix = lastErrorMessage?.let { "：$it" }.orEmpty()
                 val msg = when {
+                    cancelled -> "已取消局域网发送（已完成 $succeeded / $totalCount 个归档）"
                     failed == 0 -> "局域网批量发送完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)} · ${formatByteSize(avgSpeed)}/s）"
-                    succeeded == 0 -> "局域网发送失败（共 $failed 个归档未成功）"
-                    else -> "局域网发送完成：成功 $succeeded 个，失败 $failed 个（${formatByteSize(completedBytes)}）"
+                    succeeded == 0 -> "局域网发送失败$detailSuffix"
+                    abortedEarly -> "局域网发送已中断（成功 $succeeded，失败 $failed）$detailSuffix"
+                    else -> "局域网发送完成：成功 $succeeded 个，失败 $failed 个（${formatByteSize(completedBytes)}）$detailSuffix"
                 }
                 _uiState.update { state ->
                     state.copy(
                         lanState = state.lanState.copy(
                             isSending = false,
-                            progressFraction = if (failed == 0) 1f else state.lanState.progressFraction,
+                            isConnecting = false,
+                            isReconnecting = false,
+                            reconnectAttempt = 0,
+                            progressFraction = if (failed == 0 && !cancelled) 1f else state.lanState.progressFraction,
                             bytesTransferred = completedBytes,
                             totalBytes = totalBytes,
-                            speedBytesPerSec = avgSpeed,
+                            speedBytesPerSec = if (completedBytes > 0L) avgSpeed else 0L,
+                            displaySpeedBytesPerSec = if (completedBytes > 0L) avgSpeed else 0L,
                             statusMessage = msg
                         ),
                         toastMessage = msg
                     )
                 }
             } finally {
+                sendSpeedSmoother.reset()
+                lanDiscoveryManager.releaseWifiPerfLock()
                 cancelFlag.delete()
+                if (currentLanSendCancelFlagFile == cancelFlag) {
+                    currentLanSendCancelFlagFile = null
+                }
+                lanSendJob = null
             }
+        }
+    }
+
+    /**
+     * 当用户在 Android 17+ 拒绝本地网络权限时更新界面提示文案。
+     */
+    fun notifyLocalNetworkPermissionDenied() {
+        val msg = "未授予“访问本地网络”权限，局域网自动发现与扫码直传无法工作"
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(statusMessage = msg),
+                toastMessage = msg
+            )
         }
     }
 
@@ -3737,14 +4322,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         currentLanCancelFlagFile?.let { flag ->
             runCatching { flag.writeText("cancel", Charsets.UTF_8) }
         }
+        currentLanSendCancelFlagFile?.let { flag ->
+            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+        }
         shizukuShellHelper.unregisterStateListeners()
         lanDiscoveryManager.release()
+        wifiDirectManager.stopAndRelease()
         backupJob?.cancel()
         batchRestoreJob?.cancel()
         dataSizeJob?.cancel()
         lanScanJob?.cancel()
         lanReceiveJob?.cancel()
         lanBeaconJob?.cancel()
+        lanSendJob?.cancel()
         ftpTransferJob?.cancel()
         cloudTransferJob?.cancel()
         benchmarkJob?.cancel()
@@ -3752,6 +4342,141 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     companion object {
+        private const val LAN_LOG_TAG = "CrateBackup.Lan"
+        private const val MAX_CONSECUTIVE_LAN_FAILURES = 2
+        private const val MAX_RECONNECT_ATTEMPTS = 5
+        /** 与 Rust `lan_transfer.rs` 对齐的同局域网免配对码直连协商令牌。 */
+        const val DIRECT_LAN_AUTH_TOKEN = "__CBL2_DIRECT__"
+
+        /**
+         * 判断局域网传输错误是否适合触发自动重连与 `CBL2` 断点续传。
+         *
+         * @param raw Rust 层返回的原始错误文本。
+         * @return 瞬时断线/超时/连接重置/分片失败等可恢复错误返回 `true`；权限与配对码错误返回 `false`。
+         */
+        fun isReconnectableLanError(raw: String): Boolean {
+            if (isFatalLanSendError(raw)) return false
+            val lower = raw.lowercase()
+            return lower.contains("timed out") ||
+                lower.contains("connection reset") ||
+                lower.contains("broken pipe") ||
+                lower.contains("connection aborted") ||
+                lower.contains("connection refused") ||
+                lower.contains("unexpected eof") ||
+                lower.contains("stripe") ||
+                lower.contains("truncated") ||
+                lower.contains("unreachable") ||
+                lower.contains("failed to fill whole buffer") ||
+                lower.contains("resource temporarily unavailable") ||
+                OS_ERROR_TIMEOUT_REGEX.containsMatchIn(lower) ||
+                OS_ERROR_REFUSED_REGEX.containsMatchIn(lower) ||
+                OS_ERROR_UNREACHABLE_REGEX.containsMatchIn(lower)
+        }
+
+        /**
+         * 将已固定的设备置顶合并到设备列表中，确保即使暂未收到信标也能保持可见与固定状态。
+         *
+         * @param peers 最新扫描得到的设备列表。
+         * @param pinned 用户当前固定的设备。
+         * @return 置顶并保留连通性信息的合并列表。
+         */
+        fun mergePinnedIntoList(peers: List<LanPeer>, pinned: LanPeer): List<LanPeer> {
+            val matched = peers.firstOrNull { it.host == pinned.host && it.port == pinned.port }
+            val top = if (matched != null) {
+                pinned.copy(
+                    deviceName = matched.deviceName.ifBlank { pinned.deviceName },
+                    latencyMs = matched.latencyMs ?: pinned.latencyMs,
+                    reachable = matched.reachable ?: pinned.reachable,
+                    directConnectSupported = matched.directConnectSupported || pinned.directConnectSupported
+                )
+            } else {
+                pinned
+            }
+            val rest = peers.filterNot { it.host == pinned.host && it.port == pinned.port }
+            return listOf(top) + rest
+        }
+
+        private val OS_ERROR_PERM_REGEX = Regex("\\bos error (1|13)\\b")
+        private val OS_ERROR_REFUSED_REGEX = Regex("\\bos error 111\\b")
+        private val OS_ERROR_TIMEOUT_REGEX = Regex("\\bos error 110\\b")
+        private val OS_ERROR_UNREACHABLE_REGEX = Regex("\\bos error (101|113)\\b")
+        private val OS_ERROR_ADDR_IN_USE_REGEX = Regex("\\bos error 98\\b")
+
+        /**
+         * 将 Rust 局域网传输或绑定错误转换为面向用户的可读中文说明。
+         *
+         * @param raw Rust 层返回的原始错误消息。
+         * @param isReceiver 是否来自接收端流程。
+         * @return 可直接展示在界面的中文排查提示。
+         */
+        fun formatLanErrorMessage(raw: String, isReceiver: Boolean = false): String {
+            val lower = raw.lowercase()
+            return when {
+                lower.contains("permission denied") ||
+                    lower.contains("operation not permitted") ||
+                    lower.contains("eperm") ||
+                    lower.contains("eacces") ||
+                    OS_ERROR_PERM_REGEX.containsMatchIn(lower) ->
+                    "本地网络权限被系统拦截，请授予“访问本地网络”权限后重试"
+
+                lower.contains("peer rejected pairing code") ||
+                    lower.contains("pairing code verification failed") ||
+                    lower.contains("auth") ->
+                    "配对码校验失败，请确认与接收端当前显示的 6 位配对码一致"
+
+                lower.contains("connection refused") || OS_ERROR_REFUSED_REGEX.containsMatchIn(lower) ->
+                    "对端拒绝连接，请确认接收端已开启「本机局域网接收」且端口一致"
+
+                lower.contains("timed out") || OS_ERROR_TIMEOUT_REGEX.containsMatchIn(lower) ->
+                    "连接超时，请确认两台设备在同一局域网、接收端已开启且均已允许本地网络权限"
+
+                lower.contains("unreachable") || OS_ERROR_UNREACHABLE_REGEX.containsMatchIn(lower) ->
+                    "无法到达对端设备，请检查 Wi-Fi 连接或路由器 AP 隔离设置"
+
+                lower.contains("address already in use") || OS_ERROR_ADDR_IN_USE_REGEX.containsMatchIn(lower) ->
+                    "监听端口已被占用，请先停止已有接收任务或稍后重试"
+
+                raw.isNotBlank() ->
+                    if (isReceiver) "接收异常：$raw" else raw
+
+                else ->
+                    if (isReceiver) "局域网接收失败，请检查网络与权限" else "局域网连接失败，请检查对端状态与网络权限"
+            }
+        }
+
+        /**
+         * 判断局域网发送错误是否属于不可通过继续尝试后续文件恢复的致命错误。
+         *
+         * @param raw Rust 层返回的原始错误消息。
+         * @return 权限拒绝或配对码错误返回 `true`，触发快速失败。
+         */
+        fun isFatalLanSendError(raw: String): Boolean {
+            val lower = raw.lowercase()
+            return lower.contains("permission denied") ||
+                lower.contains("operation not permitted") ||
+                lower.contains("eperm") ||
+                lower.contains("eacces") ||
+                OS_ERROR_PERM_REGEX.containsMatchIn(lower) ||
+                lower.contains("peer rejected pairing code") ||
+                lower.contains("pairing code verification failed")
+        }
+
+        /**
+         * 判断接收端错误是否属于无法继续监听的致命绑定或权限错误。
+         *
+         * @param raw Rust 层返回的原始错误消息。
+         * @return 若必须终止接收循环则返回 `true`。
+         */
+        fun isFatalLanBindOrPermissionError(raw: String): Boolean {
+            val lower = raw.lowercase()
+            return lower.contains("permission denied") ||
+                lower.contains("operation not permitted") ||
+                lower.contains("eperm") ||
+                lower.contains("eacces") ||
+                OS_ERROR_PERM_REGEX.containsMatchIn(lower) ||
+                lower.contains("address already in use") ||
+                OS_ERROR_ADDR_IN_USE_REGEX.containsMatchIn(lower)
+        }
 
         /**
          * 将平铺归档列表按 `sessionId` 聚合为 [BackupSession] 列表（按批次最新时间倒序）。

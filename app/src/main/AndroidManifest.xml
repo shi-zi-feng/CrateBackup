@@ -2,10 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 读取设备上已安装应用列表以供选择备份 -->
+    <!-- 读取设备上已安装应用列表以供选择备份（含小米 HyperOS/MIUI 运行时应用列表权限） -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <uses-permission android:name="com.android.permission.GET_INSTALLED_APPS" />
 
     <!-- 复用 Android 系统设置底层 StorageStatsManager（内核配额）毫秒级读取应用存储占用 -->
     <uses-permission
@@ -15,11 +16,17 @@
     <!-- 非 Root 模式下还原时调起系统安装器安装已解包的 APK -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- 局域网 P2P 传输、UDP 自动发现与云端/FTP 远程备份所需网络权限 -->
+    <!-- 局域网 P2P 传输、UDP/NSD 自动发现、可选 Wi-Fi Direct 直连与云端/FTP 远程备份所需网络权限 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="s" />
 
     <!-- 定时自动备份开机恢复、后台保活前台服务与电池优化白名单 -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />

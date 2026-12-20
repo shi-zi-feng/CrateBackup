@@ -882,7 +882,8 @@ object RustJsonResultParser {
                                 deviceName = item.optString("deviceName", host).ifBlank { host },
                                 host = host,
                                 port = port,
-                                source = "UDP"
+                                source = "UDP",
+                                directConnectSupported = item.optBoolean("directPair", false)
                             )
                         )
                     }

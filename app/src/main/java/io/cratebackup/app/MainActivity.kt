@@ -1,30 +1,75 @@
 package io.cratebackup.app
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import androidx.activity.result.contract.ActivityResultContracts
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.core.content.ContextCompat
+import androidx.activity.result.contract.ActivityResultContracts
+import io.cratebackup.app.service.RuntimePermissionHelper
 import io.cratebackup.app.ui.CrateBackupApp
 
 /**
  * CrateBackup（高级备份）应用主入口 Activity。
  *
  * 启用沉浸式 Edge-to-Edge 显示并挂载顶层 [CrateBackupApp]（由根组件根据持久化主题实时驱动
- * 卡通纸箱工坊或 Material Design 3 深浅色主题）。
+ * 卡通纸箱工坊或 Material Design 3 深浅色主题），同时统一调度以下运行时权限申请：
+ * - Android 13+ 通知权限（`POST_NOTIFICATIONS`）；
+ * - 小米 HyperOS / MIUI 等定制 ROM 的应用列表权限（`com.android.permission.GET_INSTALLED_APPS`）；
+ * - Android 17+ 本地网络权限（`android.permission.ACCESS_LOCAL_NETWORK`）。
  */
 class MainActivity : ComponentActivity() {
 
+    /** 通知与 ROM 应用列表权限首次授权完成后的刷新回调（由顶层 Compose 注册）。 */
+    private var onInstalledAppsPermissionChanged: (() -> Unit)? = null
+
+    /** 本地网络权限请求结果一次性回调，避免持有过期 Compose 闭包导致泄漏。 */
+    private var pendingLocalNetworkCallback: ((Boolean) -> Unit)? = null
+
+    /** 可选 Wi-Fi Direct 权限请求结果一次性回调。 */
+    private var pendingWifiDirectCallback: ((Boolean) -> Unit)? = null
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* A denied notification permission does not prevent the backup itself. */ }
+    ) { granted ->
+        Log.d(TAG, "POST_NOTIFICATIONS 授权结果: $granted")
+    }
+
+    private val startupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        Log.d(TAG, "启动权限批量申请结果: $results")
+        val installedAppsGranted = results[RuntimePermissionHelper.PERMISSION_GET_INSTALLED_APPS] == true
+        if (installedAppsGranted) {
+            // 用户刚刚授予应用列表权限后立即通知上层重扫已安装应用，避免首屏仍为空列表。
+            onInstalledAppsPermissionChanged?.invoke()
+        }
+    }
+
+    private val localNetworkPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Log.d(TAG, "ACCESS_LOCAL_NETWORK 授权结果: $granted")
+        val callback = pendingLocalNetworkCallback
+        pendingLocalNetworkCallback = null
+        callback?.invoke(granted)
+    }
+
+    private val wifiDirectPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results.values.all { it }
+        Log.d(TAG, "Wi-Fi Direct 权限授权结果: $results")
+        val callback = pendingWifiDirectCallback
+        pendingWifiDirectCallback = null
+        callback?.invoke(allGranted)
+    }
 
     /**
-     * 初始化沉浸式边到边显示并挂载 [CrateBackupApp]。
+     * 初始化沉浸式边到边显示并挂载 [CrateBackupApp]，随后在首次启动时自动申请缺失的通知与
+     * 应用列表权限（每项权限仅自动弹窗一次，避免每次冷启动反复打扰用户）。
      *
      * @param savedInstanceState 系统重建保存的状态包。
      */
@@ -34,28 +79,136 @@ class MainActivity : ComponentActivity() {
         setContent {
             CrateBackupApp()
         }
+        // 在首帧挂载后检查缺失的通知/应用列表权限，确保平板等新装设备也能立即弹出授权引导。
+        window.decorView.post {
+            requestStartupPermissionsOnce()
+        }
     }
 
-    /** 在首次启动备份时请求一次 Android 13+ 通知权限。 */
+    /**
+     * 注册应用列表权限（`GET_INSTALLED_APPS`）被新授予时的刷新回调。
+     *
+     * @param callback 当用户在系统弹窗中允许读取应用列表时触发；传 `null` 解除绑定。
+     */
+    fun setOnInstalledAppsPermissionGrantedListener(callback: (() -> Unit)?) {
+        onInstalledAppsPermissionChanged = callback
+    }
+
+    /**
+     * 销毁时释放界面回调引用，防止持有过期组件实例造成内存泄漏。
+     */
+    override fun onDestroy() {
+        onInstalledAppsPermissionChanged = null
+        pendingLocalNetworkCallback = null
+        pendingWifiDirectCallback = null
+        super.onDestroy()
+    }
+
+    /**
+     * 首次启动时按需批量申请缺失的通知权限（API 33+）及定制 ROM 应用列表权限。
+     *
+     * 每项权限使用独立持久化标记，既确保平板新装后自动弹出，又防止拒绝后每次冷启动重复骚扰。
+     */
+    fun requestStartupPermissionsOnce() {
+        val preferences = getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+        val candidates = RuntimePermissionHelper.collectStartupPermissionsToRequest(this)
+        val toRequest = candidates.filter { perm ->
+            when (perm) {
+                Manifest.permission.POST_NOTIFICATIONS ->
+                    !preferences.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)
+                RuntimePermissionHelper.PERMISSION_GET_INSTALLED_APPS ->
+                    !preferences.getBoolean(KEY_INSTALLED_APPS_PERMISSION_REQUESTED, false)
+                else -> false
+            }
+        }
+        if (toRequest.isEmpty()) return
+
+        val editor = preferences.edit()
+        toRequest.forEach { perm ->
+            when (perm) {
+                Manifest.permission.POST_NOTIFICATIONS ->
+                    editor.putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                RuntimePermissionHelper.PERMISSION_GET_INSTALLED_APPS ->
+                    editor.putBoolean(KEY_INSTALLED_APPS_PERMISSION_REQUESTED, true)
+            }
+        }
+        // 使用 apply 异步落盘，避免在主线程首帧回调中触发同步磁盘 I/O。
+        editor.apply()
+        runCatching {
+            startupPermissionsLauncher.launch(toRequest.toTypedArray())
+        }.onFailure { err ->
+            Log.w(TAG, "发起启动权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
+        }
+    }
+
+    /**
+     * 在首次启动备份时请求一次 Android 13+ 通知权限。
+     */
     fun requestNotificationPermissionOnceForBackup() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        ) return
+        if (RuntimePermissionHelper.isNotificationPermissionGranted(this)) return
 
         val preferences = getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
         if (preferences.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)) return
 
-        preferences.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).commit()
+        preferences.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).apply()
         runCatching {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }.onFailure { err ->
+            Log.w(TAG, "发起通知权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
+        }
+    }
+
+    /**
+     * 在进入局域网互传或执行发现/接收/发送前检查并申请 Android 17+ 本地网络权限。
+     *
+     * 若当前系统无需该权限或已授予，则立即以 `true` 回调 [onResult]；
+     * 否则拉起系统运行时授权弹窗并在用户选择后回调结果。
+     *
+     * @param onResult 权限检测或弹窗完成后的回调，`true` 表示允许访问本地网络。
+     */
+    fun ensureLocalNetworkPermission(onResult: (Boolean) -> Unit) {
+        if (RuntimePermissionHelper.isLocalNetworkPermissionGranted(this)) {
+            onResult(true)
+            return
+        }
+        pendingLocalNetworkCallback = onResult
+        runCatching {
+            localNetworkPermissionLauncher.launch(RuntimePermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
+        }.onFailure { err ->
+            Log.w(TAG, "发起本地网络权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
+            pendingLocalNetworkCallback = null
+            onResult(false)
+        }
+    }
+
+    /**
+     * 在用户显式开启可选 Wi-Fi Direct 直连通道时按需申请 `NEARBY_WIFI_DEVICES`（及 Android 17 本地网络）权限。
+     *
+     * 默认不开启直连时绝不主动弹窗；授权后立即通过 [onResult] 回调继续建链。
+     *
+     * @param onResult 授权检测完成回调，`true` 表示可继续启动 Wi-Fi Direct。
+     */
+    fun ensureWifiDirectPermissions(onResult: (Boolean) -> Unit) {
+        val missing = RuntimePermissionHelper.collectWifiDirectPermissionsToRequest(this)
+        if (missing.isEmpty()) {
+            onResult(true)
+            return
+        }
+        pendingWifiDirectCallback = onResult
+        runCatching {
+            wifiDirectPermissionLauncher.launch(missing.toTypedArray())
+        }.onFailure { err ->
+            Log.w(TAG, "发起 Wi-Fi Direct 权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
+            pendingWifiDirectCallback = null
+            onResult(false)
         }
     }
 
     private companion object {
+        const val TAG = "CrateBackup.Perms"
         const val PREFERENCES_NAME = "cratebackup_runtime_permissions"
         const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "post_notifications_requested"
+        const val KEY_INSTALLED_APPS_PERMISSION_REQUESTED = "get_installed_apps_requested"
     }
 }

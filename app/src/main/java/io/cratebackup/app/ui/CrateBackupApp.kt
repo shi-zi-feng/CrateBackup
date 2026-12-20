@@ -41,6 +41,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,12 +52,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.service.BackupProgressNotificationEffect
+import io.cratebackup.app.service.RuntimePermissionHelper
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.screens.AppSelectionScreen
@@ -150,10 +153,22 @@ fun CrateBackupApp(
     viewModel: CrateBackupViewModel = viewModel()
 ) {
     BackupProgressNotificationEffect(viewModel)
+    val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(WorkshopTab.HOME) }
     var subFlow by rememberSaveable { mutableStateOf(SubFlowRoute.NONE) }
+
+    // 绑定定制 ROM 应用列表权限新授予监听，确保平板用户在启动弹窗点击允许后立即重扫应用列表。
+    DisposableEffect(context, viewModel) {
+        val activity = RuntimePermissionHelper.findMainActivity(context)
+        activity?.setOnInstalledAppsPermissionGrantedListener {
+            viewModel.refreshApps()
+        }
+        onDispose {
+            activity?.setOnInstalledAppsPermissionGrantedListener(null)
+        }
+    }
 
     LaunchedEffect(uiState.toastMessage) {
         val message = uiState.toastMessage
@@ -475,7 +490,22 @@ fun CrateBackupApp(
                             onStopLanScan = viewModel::stopLanPeerScan,
                             onStartLanReceiver = viewModel::startLanReceiver,
                             onStopLanReceiver = viewModel::stopLanReceiver,
+                            onPinLanPeer = viewModel::pinLanPeer,
+                            onUnpinLanPeer = { viewModel.unpinLanPeer(clearPairingCode = false) },
+                            onProbeLanPeer = viewModel::probeLanPeer,
+                            onUpdateLanTargetHost = viewModel::updateLanTargetHost,
+                            onUpdateLanTargetPort = viewModel::updateLanTargetPort,
+                            onUpdateLanTargetPairingCode = viewModel::updateLanTargetPairingCode,
+                            onClearLanTargetPairingCode = viewModel::clearLanTargetPairingCode,
+                            onRegenerateLanPairingCode = viewModel::regenerateLanPairingCode,
+                            onUpdateAllowDirectLan = viewModel::updateAllowDirectLan,
+                            onUpdateWifiDirectEnabled = viewModel::updateWifiDirectEnabled,
+                            onCreateWifiDirectGroup = viewModel::createWifiDirectGroup,
+                            onDiscoverWifiDirectPeers = viewModel::discoverWifiDirectPeers,
+                            onConnectWifiDirectPeer = viewModel::connectWifiDirectPeer,
                             onSendArchivesToLanPeer = viewModel::sendArchivesToLanPeer,
+                            onCancelLanSend = viewModel::cancelLanSend,
+                            onLocalNetworkPermissionDenied = viewModel::notifyLocalNetworkPermissionDenied,
                             onGenerateLanQr = viewModel::generateLanPairingQr,
                             onHandleScannedQr = viewModel::handleScannedQrText,
                             onUpdateFtpConfig = viewModel::updateFtpConfig,

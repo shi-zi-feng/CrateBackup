@@ -761,14 +761,33 @@ data class ArchiveRecord(
  *
  * @property deviceName 远端设备名称。
  * @property host 远端局域网 IP 地址。
- * @property port 远端 `CBL1` TCP 接收端口。
- * @property source 发现来源标签（`"NSD"` 或 `"UDP"`）。
+ * @property port 远端 `CBL2` TCP 接收端口。
+ * @property source 发现来源标签（`"NSD"`、`"UDP"` 或 `"二维码"`）。
+ * @property latencyMs 最近一次 TCP 连通性探测耗时（毫秒），未探测或不可达时为 `null`。
+ * @property reachable 最近一次连通性探测是否可达（未探测时为 `null`）。
+ * @property directConnectSupported 对端是否声明支持同局域网免配对码直连。
  */
 data class LanPeer(
     val deviceName: String,
     val host: String,
     val port: Int,
-    val source: String
+    val source: String,
+    val latencyMs: Long? = null,
+    val reachable: Boolean? = null,
+    val directConnectSupported: Boolean = false
+)
+
+/**
+ * 可选 Wi-Fi Direct（P2P）周边直连设备摘要。
+ *
+ * @property deviceName 设备展示名称。
+ * @property deviceAddress P2P MAC 地址。
+ * @property statusLabel 可读状态标签（如 `"可连接"` / `"已连接"`）。
+ */
+data class WifiDirectPeer(
+    val deviceName: String,
+    val deviceAddress: String,
+    val statusLabel: String
 )
 
 /**
@@ -777,14 +796,31 @@ data class LanPeer(
  * @property isScanning 是否正在扫描局域网设备（NSD + UDP）。
  * @property isReceiving 本机是否正在监听接收局域网传来的归档。
  * @property isSending 本机是否正在向远端发送归档。
+ * @property isConnecting 是否正在建立 TCP / `CBL2` 握手连接（首字节到达前展示专属连接动画）。
+ * @property isReconnecting 发送中途断开后是否正在执行自动重连与断点续传。
+ * @property reconnectAttempt 当前自动重连次数（`1..maxReconnectAttempts`，空闲为 `0`）。
+ * @property maxReconnectAttempts 单文件允许的最大自动重连次数。
+ * @property isProbingPeer 是否正在探测目标设备 TCP 连通性。
  * @property localIp 本机当前局域网 IPv4 地址。
- * @property listenPort 本机 `CBL1` 接收端监听端口。
- * @property pairingCode 本机随机生成的 6 位安全配对码。
+ * @property listenPort 本机 `CBL2` 接收端监听端口。
+ * @property pairingCode 本机持久化保存的 6 位安全配对码（仅用户手动刷新时更换）。
+ * @property allowDirectLan 本机接收端是否允许同局域网免配对码直连。
+ * @property wifiDirectEnabled 是否开启可选 Wi-Fi Direct 点对点直连通道（默认关闭）。
+ * @property wifiDirectConnected 当前是否已建立 Wi-Fi Direct 直连组。
+ * @property wifiDirectIsGroupOwner 当前本机是否为 Wi-Fi Direct 组长（接收端托管热点组）。
+ * @property wifiDirectGroupOwnerIp 直连组长 IP（通常 `192.168.49.1`）。
+ * @property wifiDirectStatus 直连通道当前可读状态文案。
+ * @property wifiDirectPeers 扫描到的周边 Wi-Fi Direct 设备列表。
+ * @property pinnedPeer 用户选定并固定的目标设备（跨刷新与重启保留，直到用户显式取消）。
+ * @property targetHost 当前发送目标 IP（与固定设备或手动输入同步）。
+ * @property targetPort 当前发送目标端口。
+ * @property targetPairingCode 当前持久化的目标 6 位配对码（留空表示对自动发现设备走免配对码直连）。
  * @property discoveredPeers 已去重的局域网可见设备列表。
  * @property progressFraction 当前收发进度（0f..1f）。
  * @property bytesTransferred 当前已传输字节数。
  * @property totalBytes 当前任务总字节数。
- * @property speedBytesPerSec 当前实时传输速率（字节/秒）。
+ * @property speedBytesPerSec 底层最新瞬时传输速率（字节/秒）。
+ * @property displaySpeedBytesPerSec 经过 EMA 低通平滑与 650ms 节流后的稳定展示速率（字节/秒）。
  * @property statusMessage 面向用户的实时状态提示。
  * @property lastReceivedPath 最近一次成功接收并校验通过的归档路径。
  */
@@ -792,14 +828,31 @@ data class LanTransferState(
     val isScanning: Boolean = false,
     val isReceiving: Boolean = false,
     val isSending: Boolean = false,
+    val isConnecting: Boolean = false,
+    val isReconnecting: Boolean = false,
+    val reconnectAttempt: Int = 0,
+    val maxReconnectAttempts: Int = 5,
+    val isProbingPeer: Boolean = false,
     val localIp: String = "",
     val listenPort: Int = 45872,
     val pairingCode: String = "642819",
+    val allowDirectLan: Boolean = true,
+    val wifiDirectEnabled: Boolean = false,
+    val wifiDirectConnected: Boolean = false,
+    val wifiDirectIsGroupOwner: Boolean = false,
+    val wifiDirectGroupOwnerIp: String = "",
+    val wifiDirectStatus: String = "默认关闭（按需开启点对点直连）",
+    val wifiDirectPeers: List<WifiDirectPeer> = emptyList(),
+    val pinnedPeer: LanPeer? = null,
+    val targetHost: String = "",
+    val targetPort: Int = 45872,
+    val targetPairingCode: String = "",
     val discoveredPeers: List<LanPeer> = emptyList(),
     val progressFraction: Float = 0f,
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
+    val displaySpeedBytesPerSec: Long = 0L,
     val statusMessage: String = "",
     val lastReceivedPath: String? = null
 )

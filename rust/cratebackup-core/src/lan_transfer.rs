@@ -52,8 +52,21 @@ const HASH_LEN: usize = 32;
 /// 启用 4 路并行分片传输的文件大小阈值（4 MiB）。
 const PARALLEL_STRIPE_THRESHOLD: u64 = 4 * 1024 * 1024;
 
-/// 大文件默认并行分片流数量。
-const PARALLEL_STRIPE_COUNT: usize = 4;
+/// 启用 8 路并行分片传输的大文件大小阈值（32 MiB）。
+const HIGH_PARALLEL_STRIPE_THRESHOLD: u64 = 32 * 1024 * 1024;
+
+/// 大文件默认并行分片流数量（与 `skip_mask: u8` 的 8 位一一对应）。
+const PARALLEL_STRIPE_COUNT: usize = 8;
+
+/// 中等文件默认并行分片流数量。
+const MEDIUM_PARALLEL_STRIPE_COUNT: usize = 4;
+
+/// TCP 内核收发缓冲区目标大小（4 MiB，适配 Wi-Fi 6 高带宽延迟积）。
+#[cfg(unix)]
+const LAN_SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
+
+/// 同局域网免配对码直连协商令牌（仅当接收端显式允许免密直连时生效）。
+const DIRECT_LAN_AUTH_TOKEN: &str = "__CBL2_DIRECT__";
 
 /// 最大流式缓冲区大小（4 MiB）。
 const MAX_LAN_BUF_SIZE: usize = 4 * 1024 * 1024;
@@ -76,8 +89,11 @@ const LAN_PROTOCOL_VERSION: u32 = 1;
 /// 单个元数据 JSON 头的允许最大长度（64 KiB）。
 const MAX_HEADER_JSON_LEN: usize = 64 * 1024;
 
-/// TCP 传输默认超时（20 秒）。
-const LAN_TCP_TIMEOUT: Duration = Duration::from_secs(20);
+/// TCP 传输默认超时（60 秒，适配大文件断点续传握手与高负载 UFS 落盘）。
+const LAN_TCP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 接收端连续无任何新字节到达时的空闲停滞超时（60 秒，取代固定 120 秒总时长限制以支持任意 GB 级大文件）。
+const LAN_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 进度回调最小节流间隔（50ms）。
 const PROGRESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -117,6 +133,9 @@ struct UdpBeaconPacket {
     device_name: String,
     /// 广播端正在监听的 TCP 接收端口。
     tcp_port: u16,
+    /// 广播端是否允许同局域网免配对码直连（旧版信标缺省为 `false`）。
+    #[serde(default)]
+    direct_pair: bool,
 }
 
 /// 局域网发送文件返回结构体。
@@ -229,6 +248,9 @@ pub struct DiscoveredLanPeer {
     pub tcp_port: u16,
     /// 协议版本号。
     pub protocol: u32,
+    /// 对端是否允许同局域网免配对码直连。
+    #[serde(default)]
+    pub direct_pair: bool,
 }
 
 /// UDP 自动发现结果返回结构体。
@@ -294,6 +316,77 @@ fn compute_pairing_auth(pairing_code: &str, nonce: &[u8; CHALLENGE_NONCE_LEN]) -
     hasher.update(pairing_code.as_bytes());
     hasher.update(nonce);
     *hasher.finalize().as_bytes()
+}
+
+/// 校验发送端认证标签是否匹配接收端允许的任一配对凭证（支持 `\n` 分隔的 6 位配对码与免密直连令牌）。
+fn verify_pairing_auth_spec(
+    peer_auth: &[u8; HASH_LEN],
+    nonce: &[u8; CHALLENGE_NONCE_LEN],
+    pairing_code_spec: &str,
+) -> bool {
+    let mut matched = false;
+    for candidate in pairing_code_spec.split('\n') {
+        let expected = compute_pairing_auth(candidate, nonce);
+        if constant_time_eq_32(peer_auth, &expected) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// 根据文件大小自适应选择并行条带数量（小文件单流避免握手开销，大文件最高 8 路打满无线通道）。
+fn choose_stripe_count(file_size: u64) -> usize {
+    if file_size >= HIGH_PARALLEL_STRIPE_THRESHOLD {
+        PARALLEL_STRIPE_COUNT
+    } else if file_size >= PARALLEL_STRIPE_THRESHOLD {
+        MEDIUM_PARALLEL_STRIPE_COUNT
+    } else {
+        1
+    }
+}
+
+/// 在 Unix / Android 平台上调大 TCP 收发缓冲区并关闭 Nagle，降低 Wi-Fi 6 高吞吐下的窗口停顿。
+#[cfg(unix)]
+fn tune_tcp_stream(stream: &TcpStream) {
+    use std::os::unix::io::AsRawFd;
+    // Linux / Android 全架构统一常量：SOL_SOCKET=1，SO_SNDBUF=7，SO_RCVBUF=8。
+    const SOL_SOCKET_LINUX: i32 = 1;
+    const SO_SNDBUF_LINUX: i32 = 7;
+    const SO_RCVBUF_LINUX: i32 = 8;
+    extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const std::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    let _ = stream.set_nodelay(true);
+    let fd = stream.as_raw_fd();
+    let buf_bytes = LAN_SOCKET_BUF_BYTES;
+    unsafe {
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET_LINUX,
+            SO_SNDBUF_LINUX,
+            (&buf_bytes as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = setsockopt(
+            fd,
+            SOL_SOCKET_LINUX,
+            SO_RCVBUF_LINUX,
+            (&buf_bytes as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// 非 Unix 平台仅设置 `TCP_NODELAY`。
+#[cfg(not(unix))]
+fn tune_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
 }
 
 /// 常量时间 32 字节比较，防止配对认证标签被时序侧信道探测。
@@ -416,18 +509,14 @@ pub fn lan_send_file(
     let local_path = Path::new(local_file_path);
     let file_size = fs::metadata(local_path)?.len();
     let safe_display_name = extract_safe_basename(display_file_name, local_path)?;
-    let stripe_count: usize = if file_size >= PARALLEL_STRIPE_THRESHOLD {
-        PARALLEL_STRIPE_COUNT
-    } else {
-        1
-    };
+    let stripe_count: usize = choose_stripe_count(file_size);
 
     let addr = resolve_lan_addr(host, port)?;
     let mut ctrl = TcpStream::connect_timeout(&addr, LAN_TCP_TIMEOUT)
         .map_err(|e| CoreError::Io(format!("LAN connect failed: {}", e)))?;
     ctrl.set_read_timeout(Some(LAN_TCP_TIMEOUT))?;
     ctrl.set_write_timeout(Some(LAN_TCP_TIMEOUT))?;
-    let _ = ctrl.set_nodelay(true);
+    tune_tcp_stream(&ctrl);
 
     // 1. 读取接收端 `CBL2` 魔数与 16 字节随机质询
     let mut magic = [0u8; 4];
@@ -440,8 +529,13 @@ pub fn lan_send_file(
     let mut nonce = [0u8; CHALLENGE_NONCE_LEN];
     ctrl.read_exact(&mut nonce)?;
 
-    // 2. 发送配对认证标签与元数据头（无需预读整文件计算哈希）
-    let auth_tag = compute_pairing_auth(pairing_code, &nonce);
+    // 2. 发送配对认证标签与元数据头（无需预读整文件计算哈希；空串自动切换免配对码直连令牌）
+    let effective_code = if pairing_code.trim().is_empty() {
+        DIRECT_LAN_AUTH_TOKEN
+    } else {
+        pairing_code.trim()
+    };
+    let auth_tag = compute_pairing_auth(effective_code, &nonce);
     let header = Cbl2FileHeader {
         file_name: safe_display_name,
         file_size,
@@ -584,16 +678,33 @@ pub fn lan_send_file(
             });
         }
 
-        // 原始 JNI 线程每 50ms 轮询原子进度与取消标志（零 JNI 跨线程风险）
+        // 原始 JNI 线程每 50ms 轮询原子进度并计算平滑瞬时速率（零 JNI 跨线程风险）
         let mut last_chunk: i32 = -1;
+        let mut last_bytes: u64 = pre_completed_bytes;
+        let mut last_tick = Instant::now();
+        let mut ema_speed: f64 = 0.0;
         while done_workers.load(Ordering::Acquire) < active_stripes {
             if cancel_checker.check().is_err() {
                 cancel_atomic.store(true, Ordering::Relaxed);
             }
+            let now = Instant::now();
             let current = transferred_atomic.load(Ordering::Relaxed).min(file_size);
+            let dt = now.duration_since(last_tick).as_secs_f64();
+            if dt >= 0.04 {
+                let delta = current.saturating_sub(last_bytes) as f64;
+                let instant_speed = delta / dt.max(0.001);
+                ema_speed = if ema_speed <= 0.0 {
+                    instant_speed
+                } else {
+                    ema_speed * 0.65 + instant_speed * 0.35
+                };
+                last_bytes = current;
+                last_tick = now;
+            }
             let chunk = compute_chunk_64(current, file_size).min(TOTAL_PROGRESS_CHUNKS - 1);
             let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
-            let speed = (current as f64 / elapsed_secs) as u64;
+            let avg_fallback = current as f64 / elapsed_secs;
+            let speed = if ema_speed > 0.0 { ema_speed } else { avg_fallback } as u64;
             if chunk != last_chunk || current > 0 {
                 last_chunk = chunk;
                 callback.on_progress(chunk, TOTAL_PROGRESS_CHUNKS, current, file_size, speed);
@@ -819,7 +930,7 @@ fn open_data_stream(
     let mut stream = TcpStream::connect_timeout(&addr, LAN_TCP_TIMEOUT)?;
     stream.set_read_timeout(Some(LAN_TCP_TIMEOUT))?;
     stream.set_write_timeout(Some(LAN_TCP_TIMEOUT))?;
-    let _ = stream.set_nodelay(true);
+    tune_tcp_stream(&stream);
 
     let mut header = [0u8; 37];
     header[0..4].copy_from_slice(&CBL2_DATA_MAGIC);
@@ -872,44 +983,61 @@ pub(crate) fn lan_receive_on_listener(
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
 
-    // 1. 等待控制连接接入
+    // 1. 等待控制连接接入（自动忽略 0 字节端口探测空连接，防止探测请求打断接收或弹出异常提示）
     let mut ctrl = loop {
         cancel_checker.check()?;
-        match listener.accept() {
-            Ok((s, _)) => break s,
+        let candidate = match listener.accept() {
+            Ok((s, _)) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
                     return Err(CoreError::Io("LAN receive timed out waiting for peer".into()));
                 }
                 thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            Err(e) => return Err(CoreError::Io(e.to_string())),
+        };
+        let _ = candidate.set_nonblocking(false);
+        let _ = candidate.set_read_timeout(Some(LAN_TCP_TIMEOUT));
+        let _ = candidate.set_write_timeout(Some(LAN_TCP_TIMEOUT));
+        tune_tcp_stream(&candidate);
+
+        // 2. 下发 `CBL2` 魔数与 16 字节随机质询
+        let mut nonce = [0u8; CHALLENGE_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let mut c = candidate;
+        if c.write_all(&CBL2_MAGIC).is_err()
+            || c.write_all(&nonce).is_err()
+            || c.flush().is_err()
+        {
+            // 对端在质询阶段立即断开（如连通性探测），静默继续等待真实传输连接。
+            continue;
+        }
+
+        // 3. 校验发送端配对认证标签（支持 6 位配对码与受信局域网免密直连令牌双模式）
+        let mut peer_auth = [0u8; HASH_LEN];
+        match c.read_exact(&mut peer_auth) {
+            Ok(()) => {
+                if !verify_pairing_auth_spec(&peer_auth, &nonce, pairing_code) {
+                    let _ = c.write_all(b"ERR_AUTH\n");
+                    let _ = c.flush();
+                    return Err(CoreError::AuthFailed(
+                        "LAN pairing code verification failed".to_string(),
+                    ));
+                }
+                break c;
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.kind() == std::io::ErrorKind::BrokenPipe =>
+            {
+                // 空探测连接关闭，不报错也不中断监听。
+                continue;
             }
             Err(e) => return Err(CoreError::Io(e.to_string())),
         }
     };
-
-    ctrl.set_nonblocking(false)?;
-    ctrl.set_read_timeout(Some(LAN_TCP_TIMEOUT))?;
-    ctrl.set_write_timeout(Some(LAN_TCP_TIMEOUT))?;
-    let _ = ctrl.set_nodelay(true);
-
-    // 2. 下发 `CBL2` 魔数与 16 字节随机质询
-    let mut nonce = [0u8; CHALLENGE_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
-    ctrl.write_all(&CBL2_MAGIC)?;
-    ctrl.write_all(&nonce)?;
-    ctrl.flush()?;
-
-    // 3. 校验发送端配对认证标签
-    let mut peer_auth = [0u8; HASH_LEN];
-    ctrl.read_exact(&mut peer_auth)?;
-    let expected_auth = compute_pairing_auth(pairing_code, &nonce);
-    if !constant_time_eq_32(&peer_auth, &expected_auth) {
-        let _ = ctrl.write_all(b"ERR_AUTH\n");
-        let _ = ctrl.flush();
-        return Err(CoreError::AuthFailed(
-            "LAN pairing code verification failed".to_string(),
-        ));
-    }
 
     // 4. 解析元数据 JSON 头并预分配目标 `.tmp` 文件
     let mut len_buf = [0u8; 4];
@@ -950,19 +1078,43 @@ pub(crate) fn lan_receive_on_listener(
     if can_resume {
         if let Some(cp) = load_resume_checkpoint(&resume_path) {
             #[cfg(unix)]
-            let tmp_read = File::open(&tmp_path)?;
-            for &idx in &cp.completed_stripes {
-                if idx < stripe_count && idx < 8 {
-                    let r = expected_ranges[idx];
-                    #[cfg(unix)]
-                    let d_res = hash_local_stripe_unix(&tmp_read, r, MIN_LAN_BUF_SIZE);
-                    #[cfg(not(unix))]
-                    let d_res = hash_local_stripe_portable(&tmp_path, r, MIN_LAN_BUF_SIZE);
-                    if let Ok(digest) = d_res {
-                        initial_digests[idx] = Some(digest);
-                        skip_mask |= 1u8 << idx;
-                        initial_verified_count += 1;
-                        initial_received_bytes = initial_received_bytes.saturating_add(r.length);
+            {
+                use rayon::prelude::*;
+                let tmp_read = Arc::new(File::open(&tmp_path)?);
+                let valid_indices: Vec<usize> = cp
+                    .completed_stripes
+                    .iter()
+                    .copied()
+                    .filter(|&idx| idx < stripe_count && idx < 8)
+                    .collect();
+                // 并行校验断点续传已完成条带，避免 5GB 大文件单线程重算哈希拖慢握手超时。
+                let computed: Vec<(usize, [u8; HASH_LEN])> = valid_indices
+                    .par_iter()
+                    .filter_map(|&idx| {
+                        let r = expected_ranges[idx];
+                        hash_local_stripe_unix(&tmp_read, r, MAX_LAN_BUF_SIZE)
+                            .ok()
+                            .map(|d| (idx, d))
+                    })
+                    .collect();
+                for (idx, digest) in computed {
+                    initial_digests[idx] = Some(digest);
+                    skip_mask |= 1u8 << idx;
+                    initial_verified_count += 1;
+                    initial_received_bytes = initial_received_bytes.saturating_add(expected_ranges[idx].length);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                for &idx in &cp.completed_stripes {
+                    if idx < stripe_count && idx < 8 {
+                        let r = expected_ranges[idx];
+                        if let Ok(digest) = hash_local_stripe_portable(&tmp_path, r, MAX_LAN_BUF_SIZE) {
+                            initial_digests[idx] = Some(digest);
+                            skip_mask |= 1u8 << idx;
+                            initial_verified_count += 1;
+                            initial_received_bytes = initial_received_bytes.saturating_add(r.length);
+                        }
                     }
                 }
             }
@@ -1004,7 +1156,11 @@ pub(crate) fn lan_receive_on_listener(
         .clamp(MIN_LAN_BUF_SIZE as u64, MAX_LAN_BUF_SIZE as u64) as usize;
     let remaining_stripes = stripe_count.saturating_sub(initial_verified_count);
     let max_accepts = remaining_stripes * (MAX_STRIPE_RETRIES + 1);
-    let transfer_deadline = Instant::now() + Duration::from_secs(120);
+    let mut last_progress_bytes: u64 = initial_received_bytes;
+    let mut last_progress_at = Instant::now();
+    let mut last_speed_bytes: u64 = initial_received_bytes;
+    let mut last_speed_at = Instant::now();
+    let mut ema_recv_speed: f64 = 0.0;
 
     thread::scope(|scope| {
         let mut accepted_total = 0usize;
@@ -1021,11 +1177,16 @@ pub(crate) fn lan_receive_on_listener(
                 }
                 break;
             }
-            if Instant::now() >= transfer_deadline {
+            let current_now = received_atomic.load(Ordering::Relaxed);
+            if current_now > last_progress_bytes {
+                last_progress_bytes = current_now;
+                last_progress_at = Instant::now();
+            } else if last_progress_at.elapsed() >= LAN_IDLE_STALL_TIMEOUT {
+                // 仅在连续 60 秒没有任何新数据到达时才判为停滞超时，支持任意 GB 级大文件完整传输。
                 cancel_atomic.store(true, Ordering::Relaxed);
                 if let Ok(mut g) = first_error.lock() {
                     if g.is_none() {
-                        *g = Some(CoreError::Io("CBL2 transfer timed out".into()));
+                        *g = Some(CoreError::Io("CBL2 transfer stalled (no data for 60s)".into()));
                     }
                 }
                 break;
@@ -1034,20 +1195,25 @@ pub(crate) fn lan_receive_on_listener(
                 break;
             }
 
-            if accepted_total < max_accepts {
+            // 批量接收当前内核队列中所有就绪的并行条带连接，减少轮询延迟。
+            let mut accepted_any = false;
+            while accepted_total < max_accepts {
                 match listener.accept() {
                     Ok((data_stream, _)) => {
+                        accepted_any = true;
                         accepted_total += 1;
                         let ranges_ref = &expected_ranges;
                         let recv_atomic = Arc::clone(&received_atomic);
                         let cancel_ref = Arc::clone(&cancel_atomic);
                         let verified_ref = Arc::clone(&verified_stripes);
                         let digests_ref = Arc::clone(&digests_slot);
+                        let err_ref = Arc::clone(&first_error);
                         #[cfg(unix)]
                         let dst_file_ref = Arc::clone(&shared_dst_file);
                         #[cfg(not(unix))]
                         let tmp_path_copy = tmp_path.clone();
 
+                        let is_final_attempt = accepted_total >= max_accepts;
                         scope.spawn(move || {
                             #[cfg(unix)]
                             let res = receive_single_stripe_unix(
@@ -1070,18 +1236,29 @@ pub(crate) fn lan_receive_on_listener(
                                 &cancel_ref,
                             );
 
-                            if let Ok((idx, digest)) = res {
-                                if let Ok(mut guard) = digests_ref.lock() {
-                                    if guard[idx].is_none() {
-                                        guard[idx] = Some(digest);
-                                        verified_ref.fetch_add(1, Ordering::Release);
+                            match res {
+                                Ok((idx, digest)) => {
+                                    if let Ok(mut guard) = digests_ref.lock() {
+                                        if guard[idx].is_none() {
+                                            guard[idx] = Some(digest);
+                                            verified_ref.fetch_add(1, Ordering::Release);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    if is_final_attempt && !cancel_ref.load(Ordering::Relaxed) {
+                                        if let Ok(mut g) = err_ref.lock() {
+                                            if g.is_none() {
+                                                *g = Some(err);
+                                            }
+                                        }
                                     }
                                 }
                             }
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        break;
                     }
                     Err(e) => {
                         cancel_atomic.store(true, Ordering::Relaxed);
@@ -1093,19 +1270,37 @@ pub(crate) fn lan_receive_on_listener(
                         break;
                     }
                 }
-            } else {
-                thread::sleep(Duration::from_millis(10));
+            }
+            if !accepted_any {
+                thread::sleep(Duration::from_millis(1));
             }
 
             if last_emit.elapsed() >= PROGRESS_POLL_INTERVAL {
-                last_emit = Instant::now();
+                let now = Instant::now();
+                last_emit = now;
                 let current = received_atomic
                     .load(Ordering::Relaxed)
                     .min(header.file_size);
+                let dt = now.duration_since(last_speed_at).as_secs_f64();
+                if dt >= 0.04 {
+                    let delta = current.saturating_sub(last_speed_bytes) as f64;
+                    let instant_speed = delta / dt.max(0.001);
+                    ema_recv_speed = if ema_recv_speed <= 0.0 {
+                        instant_speed
+                    } else {
+                        ema_recv_speed * 0.72 + instant_speed * 0.28
+                    };
+                    last_speed_bytes = current;
+                    last_speed_at = now;
+                }
                 let chunk = compute_chunk_64(current, header.file_size)
                     .min(TOTAL_PROGRESS_CHUNKS - 1);
                 let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
-                let speed = (current as f64 / elapsed_secs) as u64;
+                let speed = if ema_recv_speed > 0.0 {
+                    ema_recv_speed
+                } else {
+                    current as f64 / elapsed_secs
+                } as u64;
                 if chunk != last_chunk || current > 0 {
                     last_chunk = chunk;
                     callback.on_progress(
@@ -1120,7 +1315,10 @@ pub(crate) fn lan_receive_on_listener(
         }
     });
 
-    if let Some(err) = first_error.lock().ok().and_then(|mut g| g.take()) {
+    // 若全部条带均已通过校验，即使早先触发过非取消告警也直接落盘交付，绝不丢弃完整文件。
+    let all_stripes_done = verified_stripes.load(Ordering::Acquire) >= stripe_count;
+    if !all_stripes_done {
+        if let Some(err) = first_error.lock().ok().and_then(|mut g| g.take()) {
         // 中断时持久化已完成条带检查点，保留 `.tmp` 供重连续传
         if let Ok(guard) = digests_slot.lock() {
             let done_list: Vec<usize> = guard
@@ -1144,6 +1342,7 @@ pub(crate) fn lan_receive_on_listener(
             }
         }
         return Err(err);
+        }
     }
 
     let digests: Vec<[u8; HASH_LEN]> = match digests_slot
@@ -1171,16 +1370,16 @@ pub(crate) fn lan_receive_on_listener(
         }
     };
 
-    // 落盘刷盘并原子重命名
+    // 仅刷写文件内容数据（fdatasync），跳过无关元数据刷新以降低 Android UFS 落盘延迟。
     #[cfg(unix)]
     {
-        shared_dst_file.sync_all()?;
+        shared_dst_file.sync_data()?;
         drop(shared_dst_file);
     }
     #[cfg(not(unix))]
     {
         let sync_f = OpenOptions::new().write(true).open(&tmp_path)?;
-        sync_f.sync_all()?;
+        sync_f.sync_data()?;
     }
 
     if let Err(err) = atomic_replace_file(&tmp_path, &final_path) {
@@ -1328,7 +1527,7 @@ fn read_and_validate_data_header(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(LAN_TCP_TIMEOUT))?;
     stream.set_write_timeout(Some(LAN_TCP_TIMEOUT))?;
-    let _ = stream.set_nodelay(true);
+    tune_tcp_stream(&stream);
 
     let mut hdr = [0u8; 37];
     stream.read_exact(&mut hdr)?;
@@ -1374,6 +1573,7 @@ pub fn lan_broadcast_beacon(
             device_name.trim().to_string()
         },
         tcp_port,
+        direct_pair: true,
     };
     let payload = serde_json::to_vec(&packet)?;
     let target = SocketAddr::from(([255, 255, 255, 255], LAN_UDP_DISCOVERY_PORT));
@@ -1381,16 +1581,28 @@ pub fn lan_broadcast_beacon(
     let started = Instant::now();
     let deadline = started + Duration::from_millis(duration_ms.max(200));
     let mut packets_sent: u64 = 0;
+    let mut last_send_err: Option<std::io::Error> = None;
 
     while Instant::now() < deadline {
         cancel_checker.check()?;
-        if socket.send_to(&payload, target).is_ok() {
-            packets_sent = packets_sent.saturating_add(1);
+        match socket.send_to(&payload, target) {
+            Ok(_) => {
+                packets_sent = packets_sent.saturating_add(1);
+            }
+            Err(err) => {
+                last_send_err = Some(err);
+            }
         }
         let step_end = (Instant::now() + Duration::from_millis(400)).min(deadline);
         while Instant::now() < step_end {
             cancel_checker.check()?;
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    if packets_sent == 0 {
+        if let Some(err) = last_send_err {
+            return Err(CoreError::Io(format!("UDP beacon broadcast failed: {}", err)));
         }
     }
 
@@ -1428,6 +1640,7 @@ pub fn lan_discover_udp(timeout_ms: u64) -> CoreResult<LanDiscoverResult> {
                                     host,
                                     tcp_port: beacon.tcp_port,
                                     protocol: beacon.protocol,
+                                    direct_pair: beacon.direct_pair,
                                 },
                             );
                         }
@@ -1488,4 +1701,35 @@ fn extract_safe_basename(raw_name: &str, fallback_path: &Path) -> CoreResult<Str
         return Err(CoreError::PathTraversal(candidate.to_string()));
     }
     Ok(base.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证配对凭证支持单码校验与换行分隔的双模式（6 位配对码 + 免密直连令牌）校验。
+    #[test]
+    fn verify_pairing_auth_spec_accepts_pin_and_direct_token() {
+        let nonce = [7u8; CHALLENGE_NONCE_LEN];
+        let pin_tag = compute_pairing_auth("831097", &nonce);
+        let direct_tag = compute_pairing_auth(DIRECT_LAN_AUTH_TOKEN, &nonce);
+        let wrong_tag = compute_pairing_auth("000000", &nonce);
+
+        let dual_spec = format!("831097\n{}", DIRECT_LAN_AUTH_TOKEN);
+        assert!(verify_pairing_auth_spec(&pin_tag, &nonce, &dual_spec));
+        assert!(verify_pairing_auth_spec(&direct_tag, &nonce, &dual_spec));
+        assert!(!verify_pairing_auth_spec(&wrong_tag, &nonce, &dual_spec));
+
+        // 关闭免密直连后仅接受精确 6 位配对码。
+        assert!(verify_pairing_auth_spec(&pin_tag, &nonce, "831097"));
+        assert!(!verify_pairing_auth_spec(&direct_tag, &nonce, "831097"));
+    }
+
+    /// 验证自适应条带数量按文件大小分级（小文件 1、中等 4、大文件 8）。
+    #[test]
+    fn choose_stripe_count_scales_with_file_size() {
+        assert_eq!(choose_stripe_count(1024), 1);
+        assert_eq!(choose_stripe_count(4 * 1024 * 1024), 4);
+        assert_eq!(choose_stripe_count(32 * 1024 * 1024), 8);
+    }
 }

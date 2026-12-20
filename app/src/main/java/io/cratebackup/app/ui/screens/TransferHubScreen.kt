@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Contacts
@@ -51,8 +52,10 @@ import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Sms
@@ -60,6 +63,7 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -71,6 +75,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -98,8 +103,11 @@ import io.cratebackup.app.domain.CloudProtocol
 import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.FtpConfig
+import io.cratebackup.app.domain.LanPeer
+import io.cratebackup.app.service.RuntimePermissionHelper
 import io.cratebackup.app.transfer.QrCodeHelper
 import io.cratebackup.app.ui.animation.TransferBeamCanvas
+import io.cratebackup.app.ui.animation.formatSteadySpeed
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -140,6 +148,8 @@ private enum class TransferPickerStep {
  * @param onStartLanReceiver 开启本机局域网接收服务回调。
  * @param onStopLanReceiver 停止本机局域网接收服务回调。
  * @param onSendArchivesToLanPeer 批量发送选中的归档至局域网对端设备回调。
+ * @param onCancelLanSend 取消当前正在进行的局域网批量发送任务回调。
+ * @param onLocalNetworkPermissionDenied 用户拒绝 Android 17+ 本地网络权限时的提示回调。
  * @param onGenerateLanQr 生成本机局域网配对二维码位图回调。
  * @param onHandleScannedQr 处理扫码/选图解析出的配对 URI 文本回调。
  * @param onUpdateFtpConfig 保存 FTP 服务器配置回调。
@@ -159,7 +169,22 @@ fun TransferHubScreen(
     onStopLanScan: () -> Unit,
     onStartLanReceiver: () -> Unit,
     onStopLanReceiver: () -> Unit,
+    onPinLanPeer: (LanPeer) -> Unit = {},
+    onUnpinLanPeer: () -> Unit = {},
+    onProbeLanPeer: (LanPeer) -> Unit = {},
+    onUpdateLanTargetHost: (String) -> Unit = {},
+    onUpdateLanTargetPort: (Int) -> Unit = {},
+    onUpdateLanTargetPairingCode: (String) -> Unit = {},
+    onClearLanTargetPairingCode: () -> Unit = {},
+    onRegenerateLanPairingCode: () -> Unit = {},
+    onUpdateAllowDirectLan: (Boolean) -> Unit = {},
+    onUpdateWifiDirectEnabled: (Boolean) -> Unit = {},
+    onCreateWifiDirectGroup: () -> Unit = {},
+    onDiscoverWifiDirectPeers: () -> Unit = {},
+    onConnectWifiDirectPeer: (String, String) -> Unit = { _, _ -> },
     onSendArchivesToLanPeer: (List<ArchiveRecord>, String, Int, String) -> Unit,
+    onCancelLanSend: () -> Unit = {},
+    onLocalNetworkPermissionDenied: () -> Unit = {},
     onGenerateLanQr: () -> Bitmap?,
     onHandleScannedQr: (String) -> Unit,
     onUpdateFtpConfig: (FtpConfig) -> Unit,
@@ -325,7 +350,22 @@ fun TransferHubScreen(
                     onStopLanScan = onStopLanScan,
                     onStartLanReceiver = onStartLanReceiver,
                     onStopLanReceiver = onStopLanReceiver,
+                    onPinLanPeer = onPinLanPeer,
+                    onUnpinLanPeer = onUnpinLanPeer,
+                    onProbeLanPeer = onProbeLanPeer,
+                    onUpdateLanTargetHost = onUpdateLanTargetHost,
+                    onUpdateLanTargetPort = onUpdateLanTargetPort,
+                    onUpdateLanTargetPairingCode = onUpdateLanTargetPairingCode,
+                    onClearLanTargetPairingCode = onClearLanTargetPairingCode,
+                    onRegenerateLanPairingCode = onRegenerateLanPairingCode,
+                    onUpdateAllowDirectLan = onUpdateAllowDirectLan,
+                    onUpdateWifiDirectEnabled = onUpdateWifiDirectEnabled,
+                    onCreateWifiDirectGroup = onCreateWifiDirectGroup,
+                    onDiscoverWifiDirectPeers = onDiscoverWifiDirectPeers,
+                    onConnectWifiDirectPeer = onConnectWifiDirectPeer,
                     onSendArchivesToLanPeer = onSendArchivesToLanPeer,
+                    onCancelLanSend = onCancelLanSend,
+                    onLocalNetworkPermissionDenied = onLocalNetworkPermissionDenied,
                     onGenerateLanQr = onGenerateLanQr,
                     onHandleScannedQr = onHandleScannedQr
                 )
@@ -853,6 +893,7 @@ private fun SelectedTransferArchivesCard(
 /**
  * Tab 1：局域网自动发现、二维码一键配对与批量高速直连互传内容区。
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LanTransferTabContent(
     uiState: CrateBackupUiState,
@@ -864,7 +905,22 @@ private fun LanTransferTabContent(
     onStopLanScan: () -> Unit,
     onStartLanReceiver: () -> Unit,
     onStopLanReceiver: () -> Unit,
+    onPinLanPeer: (LanPeer) -> Unit,
+    onUnpinLanPeer: () -> Unit,
+    onProbeLanPeer: (LanPeer) -> Unit,
+    onUpdateLanTargetHost: (String) -> Unit,
+    onUpdateLanTargetPort: (Int) -> Unit,
+    onUpdateLanTargetPairingCode: (String) -> Unit,
+    onClearLanTargetPairingCode: () -> Unit,
+    onRegenerateLanPairingCode: () -> Unit,
+    onUpdateAllowDirectLan: (Boolean) -> Unit,
+    onUpdateWifiDirectEnabled: (Boolean) -> Unit,
+    onCreateWifiDirectGroup: () -> Unit,
+    onDiscoverWifiDirectPeers: () -> Unit,
+    onConnectWifiDirectPeer: (String, String) -> Unit,
     onSendArchivesToLanPeer: (List<ArchiveRecord>, String, Int, String) -> Unit,
+    onCancelLanSend: () -> Unit,
+    onLocalNetworkPermissionDenied: () -> Unit,
     onGenerateLanQr: () -> Bitmap?,
     onHandleScannedQr: (String) -> Unit
 ) {
@@ -873,18 +929,67 @@ private fun LanTransferTabContent(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
 
-    var targetHost by rememberSaveable { mutableStateOf("") }
-    var targetPort by rememberSaveable { mutableStateOf("45872") }
-    var targetPairingCode by rememberSaveable { mutableStateOf("") }
+    var localNetworkGranted by remember {
+        mutableStateOf(RuntimePermissionHelper.isLocalNetworkPermissionGranted(context))
+    }
+
+    /**
+     * 执行局域网操作前统一检查 Android 17+ `ACCESS_LOCAL_NETWORK` 权限；
+     * 若未授权则拉起系统弹窗，授权通过后自动续行 [action]。
+     *
+     * @param action 获得权限后需要执行的局域网操作。
+     */
+    val runWithLocalNetworkPermission: (() -> Unit) -> Unit = { action ->
+        val activity = RuntimePermissionHelper.findMainActivity(context)
+        if (RuntimePermissionHelper.isLocalNetworkPermissionGranted(context)) {
+            localNetworkGranted = true
+            action()
+        } else if (activity != null) {
+            activity.ensureLocalNetworkPermission { granted ->
+                localNetworkGranted = granted
+                if (granted) {
+                    action()
+                } else {
+                    onLocalNetworkPermissionDenied()
+                }
+            }
+        } else {
+            onLocalNetworkPermissionDenied()
+        }
+    }
+
+    // 进入局域网互传页时自动申请 Android 17+ 本地网络权限，并在授权后自动开启设备扫描与固定设备探测。
+    LaunchedEffect(Unit) {
+        if (!localNetworkGranted) {
+            val activity = RuntimePermissionHelper.findMainActivity(context)
+            activity?.ensureLocalNetworkPermission { granted ->
+                localNetworkGranted = granted
+                if (granted) {
+                    if (!lan.isScanning) onStartLanScan()
+                    lan.pinnedPeer?.let(onProbeLanPeer)
+                } else {
+                    onLocalNetworkPermissionDenied()
+                }
+            }
+        } else {
+            if (!lan.isScanning) onStartLanScan()
+            lan.pinnedPeer?.let(onProbeLanPeer)
+        }
+    }
+
+    val targetHost = lan.targetHost
+    var targetPortText by remember(lan.targetPort) { mutableStateOf(lan.targetPort.toString()) }
+    val targetPairingCode = lan.targetPairingCode
     var showQrSourceDialog by remember { mutableStateOf(false) }
     var showCameraScanner by remember { mutableStateOf(false) }
 
     val applyDecodedQr = { decoded: String ->
         onHandleScannedQr(decoded)
         QrCodeHelper.decodePairingUri(decoded)?.let { payload ->
-            targetHost = payload.host
-            targetPort = payload.port.toString()
-            targetPairingCode = payload.code
+            onUpdateLanTargetHost(payload.host)
+            onUpdateLanTargetPort(payload.port)
+            targetPortText = payload.port.toString()
+            onUpdateLanTargetPairingCode(payload.code)
         }
     }
 
@@ -973,19 +1078,500 @@ private fun LanTransferTabContent(
         if (lan.isReceiving) onGenerateLanQr() else null
     }
 
-    // 0. 实时局域网雷达搜索与高速数据包飞渡动效画布。
+    // 0. 2.5D 等距工坊实时局域网雷达搜索、连接握手、高速飞渡与自动重连动画舞台。
     TransferBeamCanvas(
         isScanning = lan.isScanning,
+        isConnecting = lan.isConnecting,
         isTransferring = lan.isSending || (lan.isReceiving && lan.bytesTransferred > 0L),
         isReceiving = lan.isReceiving && !lan.isSending,
         isFtpMode = false,
-        speedBytesPerSec = lan.speedBytesPerSec,
+        isReconnecting = lan.isReconnecting,
+        reconnectAttempt = lan.reconnectAttempt,
+        maxReconnectAttempts = lan.maxReconnectAttempts,
+        peerLabel = lan.pinnedPeer?.deviceName.orEmpty().ifBlank { targetHost },
+        progressFraction = lan.progressFraction,
+        speedBytesPerSec = lan.displaySpeedBytesPerSec,
         modifier = Modifier
             .fillMaxWidth()
-            .height(104.dp)
+            .height(172.dp)
     )
 
-    // 1. 本机接收服务卡片。
+    // Android 17+ 本地网络权限缺失提示卡片（未授权时 NSD/UDP/TCP 均会被系统拦截）。
+    if (RuntimePermissionHelper.requiresLocalNetworkPermission() && !localNetworkGranted) {
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.DangerRedLight,
+            borderColor = scheme.error,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = "缺少本地网络权限",
+                        tint = scheme.onErrorContainer
+                    )
+                    Text(
+                        text = "需要“访问本地网络”权限",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                        color = scheme.onErrorContainer
+                    )
+                }
+                Text(
+                    text = "Android 17 起必须授予本地网络权限，才能自动发现附近设备并通过扫码直连传输文件。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onErrorContainer
+                )
+                CartoonButton(
+                    text = "立即授权本地网络",
+                    containerColor = CrateColors.TapeAmber,
+                    modifier = Modifier.fillMaxWidth(),
+                    shadowOffset = 2.dp,
+                    onClick = { runWithLocalNetworkPermission { /* 授权成功后自动隐藏本提示卡片 */ } }
+                )
+            }
+        }
+    }
+
+    val pinnedPeer = lan.pinnedPeer
+
+    // ① 选择要发送的备份归档（自然操作流程第一步）。
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = CrateColors.CreamCard,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "① 选择要发送的备份归档",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+            )
+            SelectedTransferArchivesCard(
+                sessionDate = confirmedSessionDate,
+                sessionLabel = confirmedSessionLabel,
+                selectedArchives = confirmedArchives,
+                onOpenPicker = onOpenPicker
+            )
+        }
+    }
+
+    // ② 选择目标设备（已固定置顶 + 自动发现列表 + 扫码配对入口）。
+    if (pinnedPeer != null) {
+        CartoonCard(
+            modifier = Modifier.fillMaxWidth(),
+            containerColor = CrateColors.StampGreenLight,
+            borderColor = scheme.primary,
+            contentPadding = PaddingValues(14.dp)
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PushPin,
+                            contentDescription = "已固定设备",
+                            tint = semantics.onSuccessContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "已固定：${pinnedPeer.deviceName}",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
+                            color = semantics.onSuccessContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    val statusChipText = when {
+                        lan.isProbingPeer -> "探测中..."
+                        pinnedPeer.reachable == true && pinnedPeer.latencyMs != null -> "在线 ${pinnedPeer.latencyMs}ms"
+                        pinnedPeer.reachable == false -> "端口未响应"
+                        else -> "已固定"
+                    }
+                    CartoonChip(
+                        text = statusChipText,
+                        containerColor = if (pinnedPeer.reachable == false) {
+                            CrateColors.DangerRedLight
+                        } else {
+                            CrateColors.CreamCard
+                        }
+                    )
+                }
+                Text(
+                    text = "${pinnedPeer.host}:${pinnedPeer.port} · " + if (targetPairingCode.isBlank()) {
+                        "免配对码直连"
+                    } else {
+                        "已固定配对码 $targetPairingCode"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = semantics.onSuccessContainer
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CartoonButton(
+                        text = "连通性检测",
+                        leadingIcon = Icons.Rounded.Refresh,
+                        containerColor = CrateColors.CreamCard,
+                        modifier = Modifier.weight(1f),
+                        shadowOffset = 2.dp,
+                        onClick = { onProbeLanPeer(pinnedPeer) }
+                    )
+                    CartoonButton(
+                        text = "取消固定",
+                        leadingIcon = Icons.Rounded.Close,
+                        containerColor = CrateColors.DangerRedLight,
+                        modifier = Modifier.weight(1f),
+                        shadowOffset = 2.dp,
+                        onClick = onUnpinLanPeer
+                    )
+                }
+            }
+        }
+    }
+
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = CrateColors.CreamCard,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "② 局域网设备发现 (${lan.discoveredPeers.size})",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CartoonChip(
+                        text = "扫码",
+                        icon = Icons.Rounded.QrCodeScanner,
+                        containerColor = CrateColors.StampGreenLight,
+                        onClick = { showQrSourceDialog = true }
+                    )
+                    CartoonChip(
+                        text = if (lan.isScanning) "停止" else "扫描",
+                        icon = if (lan.isScanning) Icons.Rounded.Stop else Icons.Rounded.Radar,
+                        containerColor = if (lan.isScanning) CrateColors.DangerRedLight else CrateColors.TapeAmber,
+                        onClick = if (lan.isScanning) {
+                            onStopLanScan
+                        } else {
+                            { runWithLocalNetworkPermission(onStartLanScan) }
+                        }
+                    )
+                }
+            }
+
+            if (lan.discoveredPeers.isEmpty()) {
+                Text(
+                    text = if (lan.isScanning) {
+                        "正在自动搜索附近已开启接收的局域网设备..."
+                    } else {
+                        "点击「扫描」自动发现附近接收设备，或直接「扫码」配对。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant
+                )
+            } else {
+                lan.discoveredPeers.forEach { peer ->
+                    val isPinned = pinnedPeer?.host == peer.host && pinnedPeer.port == peer.port
+                    val shape = RoundedCornerShape(12.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(if (isPinned) scheme.primaryContainer.copy(alpha = 0.45f) else scheme.surfaceContainer)
+                            .border(if (isPinned) 2.dp else 1.dp, if (isPinned) scheme.primary else semantics.borderColor, shape)
+                            .clickable {
+                                if (isPinned) {
+                                    onUnpinLanPeer()
+                                } else {
+                                    onPinLanPeer(peer)
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = peer.deviceName,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                color = scheme.onSurface
+                            )
+                            Text(
+                                text = "${peer.host}:${peer.port}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                TransferTinyBadge(
+                                    text = peer.source.ifBlank { "局域网发现" },
+                                    bg = if (peer.source == "二维码") CrateColors.TapeAmber else CrateColors.StampGreenLight,
+                                    fg = if (peer.source == "二维码") CrateColors.InkOutline else semantics.onSuccessContainer
+                                )
+                                if (peer.directConnectSupported || peer.source != "手动") {
+                                    TransferTinyBadge(
+                                        text = "免密直连",
+                                        bg = semantics.cyanContainer,
+                                        fg = semantics.onCyanContainer
+                                    )
+                                }
+                                if (peer.reachable == true && peer.latencyMs != null) {
+                                    TransferTinyBadge(
+                                        text = "在线 ${peer.latencyMs}ms",
+                                        bg = semantics.successContainer,
+                                        fg = semantics.onSuccessContainer
+                                    )
+                                } else if (peer.reachable == false) {
+                                    TransferTinyBadge(
+                                        text = "未响应",
+                                        bg = CrateColors.DangerRedLight,
+                                        fg = scheme.onErrorContainer
+                                    )
+                                }
+                            }
+                        }
+                        CartoonChip(
+                            text = if (isPinned) "已固定" else "点选固定",
+                            icon = if (isPinned) Icons.Rounded.PushPin else null,
+                            containerColor = if (isPinned) CrateColors.TapeAmber else CrateColors.StampGreenLight
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // ③ 开始发送与实时稳定速率进度卡片。
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = CrateColors.CreamCard,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "③ 开始发送与实时进度",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = targetHost,
+                    onValueChange = onUpdateLanTargetHost,
+                    label = { Text("对端 IP") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1.4f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                OutlinedTextField(
+                    value = targetPortText,
+                    onValueChange = { raw ->
+                        val digits = raw.filter(Char::isDigit).take(5)
+                        targetPortText = digits
+                        digits.toIntOrNull()?.takeIf { it in 1..65535 }?.let(onUpdateLanTargetPort)
+                    },
+                    label = { Text("端口") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(0.8f),
+                    shape = RoundedCornerShape(12.dp)
+                )
+            }
+
+            OutlinedTextField(
+                value = targetPairingCode,
+                onValueChange = onUpdateLanTargetPairingCode,
+                label = { Text("6 位配对码（选发现设备可留空免密直连）") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                trailingIcon = {
+                    if (targetPairingCode.isNotEmpty()) {
+                        IconButton(onClick = onClearLanTargetPairingCode) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "清除配对码"
+                            )
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            )
+
+            if (lan.isSending || lan.isReceiving || lan.statusMessage.isNotBlank()) {
+                TransferProgressBox(
+                    progressFraction = lan.progressFraction,
+                    bytesTransferred = lan.bytesTransferred,
+                    totalBytes = lan.totalBytes,
+                    speedBytesPerSec = lan.displaySpeedBytesPerSec,
+                    statusMessage = lan.statusMessage
+                )
+            }
+
+            if (lan.isSending) {
+                CartoonButton(
+                    text = "停止发送",
+                    leadingIcon = Icons.Rounded.Stop,
+                    containerColor = CrateColors.DangerRed,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onCancelLanSend
+                )
+            } else {
+                CartoonButton(
+                    text = if (confirmedArchives.isNotEmpty()) {
+                        if (targetPairingCode.isBlank()) {
+                            "免密直连发送 (${confirmedArchives.size})"
+                        } else {
+                            "开始局域网发送 (${confirmedArchives.size})"
+                        }
+                    } else {
+                        "请先选择要传输的备份归档"
+                    },
+                    leadingIcon = Icons.AutoMirrored.Rounded.Send,
+                    enabled = confirmedArchives.isNotEmpty() && targetHost.isNotBlank(),
+                    containerColor = CrateColors.TapeAmber,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        val portInt = targetPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: lan.targetPort
+                        runWithLocalNetworkPermission {
+                            onSendArchivesToLanPeer(
+                                confirmedArchives,
+                                targetHost.trim(),
+                                portInt,
+                                targetPairingCode.trim()
+                            )
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    // 4. 可选：Wi-Fi Direct 点对点直连加速通道（默认关闭，按需开启绕开路由器双跳）。
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = CrateColors.KraftPaperSurface,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Wi-Fi Direct 点对点直连（可选）",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                    )
+                    Text(
+                        text = "默认关闭；开启后可绕开路由器双跳，进一步提升传输带宽上限",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = lan.wifiDirectEnabled,
+                    onCheckedChange = { wantEnable ->
+                        if (!wantEnable) {
+                            onUpdateWifiDirectEnabled(false)
+                        } else {
+                            val activity = RuntimePermissionHelper.findMainActivity(context)
+                            if (activity != null) {
+                                activity.ensureWifiDirectPermissions { granted ->
+                                    if (granted) {
+                                        onUpdateWifiDirectEnabled(true)
+                                    } else {
+                                        onLocalNetworkPermissionDenied()
+                                    }
+                                }
+                            } else {
+                                onUpdateWifiDirectEnabled(true)
+                            }
+                        }
+                    }
+                )
+            }
+
+            if (lan.wifiDirectEnabled) {
+                Text(
+                    text = lan.wifiDirectStatus,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (lan.wifiDirectConnected) semantics.onSuccessContainer else scheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CartoonButton(
+                        text = "建组等待接收",
+                        containerColor = CrateColors.CreamCard,
+                        modifier = Modifier.weight(1f),
+                        shadowOffset = 2.dp,
+                        onClick = onCreateWifiDirectGroup
+                    )
+                    CartoonButton(
+                        text = "搜索直连设备",
+                        containerColor = CrateColors.TapeAmber,
+                        modifier = Modifier.weight(1f),
+                        shadowOffset = 2.dp,
+                        onClick = onDiscoverWifiDirectPeers
+                    )
+                }
+                lan.wifiDirectPeers.forEach { p2pPeer ->
+                    val shape = RoundedCornerShape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shape)
+                            .background(CrateColors.CreamCard)
+                            .border(1.dp, semantics.borderColor, shape)
+                            .clickable {
+                                onConnectWifiDirectPeer(p2pPeer.deviceAddress, p2pPeer.deviceName)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(p2pPeer.deviceName, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = p2pPeer.deviceAddress,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                        CartoonChip(text = p2pPeer.statusLabel, containerColor = CrateColors.StampGreenLight)
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 本机作为接收端（置底收口，不打断发送主路径）。
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
         containerColor = CrateColors.CreamCard,
@@ -1025,15 +1611,32 @@ private fun LanTransferTabContent(
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant
                         )
-                        Text(
-                            text = "配对码：${lan.pairingCode.ifBlank { "------" }}",
-                            style = MaterialTheme.typography.headlineMedium.copy(
-                                color = scheme.primary,
-                                fontWeight = FontWeight.Black
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "配对码：${lan.pairingCode.ifBlank { "------" }}",
+                                style = MaterialTheme.typography.headlineMedium.copy(
+                                    color = scheme.primary,
+                                    fontWeight = FontWeight.Black,
+                                    fontFeatureSettings = "tnum"
+                                )
                             )
-                        )
+                            IconButton(onClick = onRegenerateLanPairingCode) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "刷新本机配对码",
+                                    tint = scheme.primary
+                                )
+                            }
+                        }
                         Text(
-                            text = "另一台设备扫码即可自动配对",
+                            text = if (lan.allowDirectLan) {
+                                "已开启免密直连：同局域网设备点击即可直传，也可扫码"
+                            } else {
+                                "已启用配对码校验：另一台设备需扫码或输入上方 6 位码"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = scheme.onSurfaceVariant
                         )
@@ -1052,6 +1655,29 @@ private fun LanTransferTabContent(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "允许免配对码直连（同局域网）",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = scheme.onSurface
+                    )
+                    Text(
+                        text = "开启后，对端直接点选发现的本机即可传输，无需输入配对码",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = lan.allowDirectLan,
+                    onCheckedChange = onUpdateAllowDirectLan
+                )
+            }
+
             if (!lan.lastReceivedPath.isNullOrBlank()) {
                 Text(
                     text = "最近接收：${lan.lastReceivedPath}",
@@ -1067,170 +1693,10 @@ private fun LanTransferTabContent(
                 leadingIcon = if (lan.isReceiving) Icons.Rounded.Stop else Icons.Rounded.Wifi,
                 containerColor = if (lan.isReceiving) CrateColors.DangerRed else CrateColors.TapeAmber,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = if (lan.isReceiving) onStopLanReceiver else onStartLanReceiver
-            )
-        }
-    }
-
-    // 2. 局域网设备自动发现卡片。
-    CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = CrateColors.CreamCard,
-        contentPadding = PaddingValues(14.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "局域网设备发现 (${lan.discoveredPeers.size})",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                )
-                CartoonChip(
-                    text = if (lan.isScanning) "停止扫描" else "扫描设备",
-                    icon = if (lan.isScanning) Icons.Rounded.Stop else Icons.Rounded.Radar,
-                    containerColor = if (lan.isScanning) CrateColors.DangerRedLight else CrateColors.TapeAmber,
-                    onClick = if (lan.isScanning) onStopLanScan else onStartLanScan
-                )
-            }
-
-            if (lan.discoveredPeers.isEmpty()) {
-                Text(
-                    text = if (lan.isScanning) {
-                        "正在自动搜索附近已开启接收的局域网设备..."
-                    } else {
-                        "点击「扫描设备」自动发现同局域网内已开启接收的设备，或直接输入 IP。"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = scheme.onSurfaceVariant
-                )
-            } else {
-                lan.discoveredPeers.forEach { peer ->
-                    val shape = RoundedCornerShape(12.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .background(scheme.surfaceContainer)
-                            .border(1.dp, semantics.borderColor, shape)
-                            .clickable {
-                                targetHost = peer.host
-                                targetPort = peer.port.toString()
-                            }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = peer.deviceName,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = scheme.onSurface
-                            )
-                            Text(
-                                text = "${peer.host}:${peer.port}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = scheme.onSurfaceVariant
-                            )
-                        }
-                        CartoonChip(text = "局域网发现", containerColor = CrateColors.StampGreenLight)
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. 批量发送选中归档卡片（含完整两步选择器入口）。
-    CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = CrateColors.CreamCard,
-        contentPadding = PaddingValues(14.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "批量发送至局域网设备",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-                )
-                CartoonChip(
-                    text = "扫描二维码",
-                    icon = Icons.Rounded.QrCodeScanner,
-                    containerColor = CrateColors.StampGreenLight,
-                    onClick = { showQrSourceDialog = true }
-                )
-            }
-
-            SelectedTransferArchivesCard(
-                sessionDate = confirmedSessionDate,
-                sessionLabel = confirmedSessionLabel,
-                selectedArchives = confirmedArchives,
-                onOpenPicker = onOpenPicker
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = targetHost,
-                    onValueChange = { targetHost = it },
-                    label = { Text("对端 IP") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1.4f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-                OutlinedTextField(
-                    value = targetPort,
-                    onValueChange = { targetPort = it.filter(Char::isDigit) },
-                    label = { Text("端口") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(0.8f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
-
-            OutlinedTextField(
-                value = targetPairingCode,
-                onValueChange = { targetPairingCode = it },
-                label = { Text("6 位配对码") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            if (lan.isSending || lan.isReceiving || lan.statusMessage.isNotBlank()) {
-                TransferProgressBox(
-                    progressFraction = lan.progressFraction,
-                    bytesTransferred = lan.bytesTransferred,
-                    totalBytes = lan.totalBytes,
-                    speedBytesPerSec = lan.speedBytesPerSec,
-                    statusMessage = lan.statusMessage
-                )
-            }
-
-            CartoonButton(
-                text = if (lan.isSending) {
-                    "高速发送中..."
-                } else if (confirmedArchives.isNotEmpty()) {
-                    "开始局域网发送 (${confirmedArchives.size})"
+                onClick = if (lan.isReceiving) {
+                    onStopLanReceiver
                 } else {
-                    "请先选择要传输的备份归档"
-                },
-                leadingIcon = Icons.AutoMirrored.Rounded.Send,
-                enabled = !lan.isSending && confirmedArchives.isNotEmpty() && targetHost.isNotBlank() && targetPairingCode.isNotBlank(),
-                containerColor = CrateColors.TapeAmber,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = {
-                    val portInt = targetPort.toIntOrNull() ?: 45872
-                    onSendArchivesToLanPeer(confirmedArchives, targetHost.trim(), portInt, targetPairingCode.trim())
+                    { runWithLocalNetworkPermission(onStartLanReceiver) }
                 }
             )
         }
@@ -1827,13 +2293,17 @@ private fun TransferProgressBox(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                text = formatSpeed(speedBytesPerSec),
-                style = MaterialTheme.typography.labelLarge,
+                text = formatSteadySpeed(speedBytesPerSec),
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontFeatureSettings = "tnum"
+                ),
                 color = scheme.primary
             )
             Text(
                 text = "${formatBytes(bytesTransferred)} / ${formatBytes(totalBytes)}",
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFeatureSettings = "tnum"
+                ),
                 color = scheme.onSurfaceVariant
             )
         }
@@ -1845,10 +2315,17 @@ private fun TransferProgressBox(
                 .clip(RoundedCornerShape(4.dp))
         )
         if (statusMessage.isNotBlank()) {
+            val isFailure = statusMessage.contains("失败") ||
+                statusMessage.contains("拦截") ||
+                statusMessage.contains("超时") ||
+                statusMessage.contains("拒绝") ||
+                statusMessage.contains("无法") ||
+                statusMessage.contains("中断") ||
+                statusMessage.contains("未授予")
             Text(
                 text = statusMessage,
                 style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant
+                color = if (isFailure) scheme.error else scheme.onSurfaceVariant
             )
         }
     }
