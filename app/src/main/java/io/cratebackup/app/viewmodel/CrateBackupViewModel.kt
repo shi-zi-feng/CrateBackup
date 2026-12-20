@@ -41,6 +41,7 @@ import io.cratebackup.app.domain.KeepAliveConfig
 import io.cratebackup.app.domain.LanPeer
 import io.cratebackup.app.domain.LanTransferState
 import io.cratebackup.app.domain.MediaKind
+import io.cratebackup.app.domain.OobeModePermissionCheck
 import io.cratebackup.app.domain.QrPairingPayload
 import io.cratebackup.app.domain.RestoreScope
 import io.cratebackup.app.domain.RestoreStage
@@ -50,6 +51,7 @@ import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyStage
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.domain.VerifyUiState
+import io.cratebackup.app.domain.evaluateOobeModePermission
 import io.cratebackup.app.domain.filterByRestoreScope
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.extended.ExtendedDataBackupService
@@ -166,9 +168,31 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     init {
         observeSettings()
+        registerShizukuListeners()
         checkRootStatus()
         checkShizukuStatus()
         refreshArchives()
+    }
+
+    /**
+     * 监听 Shizuku 授权弹窗结果与 Binder 上下线事件，确保用户授予/撤销权限或启停服务后
+     * 界面状态与 OOBE 放行条件立即同步刷新，避免必须手动点击刷新才能继续。
+     */
+    private fun registerShizukuListeners() {
+        shizukuShellHelper.registerStateListeners(
+            onPermissionResult = { requestCode, granted ->
+                checkShizukuStatus()
+                // 仅对本应用发起的授权请求弹出结果提示，避免干扰其他回调。
+                if (requestCode == ShizukuShellHelper.DEFAULT_PERMISSION_REQUEST_CODE && !granted) {
+                    _uiState.update {
+                        it.copy(toastMessage = "Shizuku 授权已拒绝，请重新授权或改用其他模式")
+                    }
+                }
+            },
+            onBinderStateChanged = {
+                checkShizukuStatus()
+            }
+        )
     }
 
     /**
@@ -214,6 +238,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @param themeStyle 用户选定的界面主题风格（默认取当前配置值）。
      * @param keepAliveEnabled 是否开启后台保活前台通知（引导第三步可选）。
      * @param enableAutoSchedule 是否开启夜间自动增量备份（引导第三步可选）。
+     * @param onPermissionDenied 可选回调：当保存前二次权限复核未通过时触发，携带中文原因文案以便引导页跳回模式选择步。
      */
     fun completeOobe(
         mode: BackupMode,
@@ -221,9 +246,18 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         treeUri: String?,
         themeStyle: AppThemeStyle = uiState.value.settings.themeStyle,
         keepAliveEnabled: Boolean = false,
-        enableAutoSchedule: Boolean = false
+        enableAutoSchedule: Boolean = false,
+        onPermissionDenied: ((String) -> Unit)? = null
     ) {
         viewModelScope.launch {
+            // 落盘完成标记前再次执行真实权限复核，防止在引导后续步骤停留期间权限被回收或 Shizuku 停止。
+            val permissionCheck = verifyOobeModePermission(mode)
+            if (!permissionCheck.isAllowed) {
+                val reason = permissionCheck.reason ?: "当前所选模式尚未获得所需权限，请重新选择或授权"
+                _uiState.update { it.copy(toastMessage = reason) }
+                onPermissionDenied?.invoke(reason)
+                return@launch
+            }
             val resolvedDirPath = resolveRootDirectBackupPath(
                 mode = mode,
                 customDirPath = customDirPath,
@@ -244,6 +278,63 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(toastMessage = "已进入 CrateBackup · $modeLabel") }
         }
     }
+
+    /**
+     * 在用户点击「下一步」或完成引导前，实时复核指定 [BackupMode] 所需的真实权限并同步刷新界面状态。
+     *
+     * 所有 `su` 与 Shizuku Binder 检测均在 `Dispatchers.IO` 执行，绝不阻塞主线程；
+     * 若 Root 权限状态发生变化，会同步触发应用列表重扫以保持多用户分身视图一致。
+     *
+     * @param mode 待校验的目标运行模式。
+     * @return 最新实时权限快照对应的 [OobeModePermissionCheck]。
+     */
+    suspend fun verifyOobeModePermission(mode: BackupMode): OobeModePermissionCheck =
+        when (mode) {
+            BackupMode.ROOT -> {
+                val previous = _uiState.value.rootAvailable
+                val available = withContext(Dispatchers.IO) {
+                    rootShellHelper.isRootAvailable()
+                }
+                _uiState.update { it.copy(rootAvailable = available) }
+                if (available != previous) {
+                    refreshApps()
+                }
+                val state = _uiState.value
+                evaluateOobeModePermission(
+                    mode = mode,
+                    rootAvailable = available,
+                    shizukuAvailable = state.shizukuAvailable,
+                    shizukuGranted = state.shizukuGranted
+                )
+            }
+
+            BackupMode.SHIZUKU -> {
+                val (available, granted) = withContext(Dispatchers.IO) {
+                    val isAlive = shizukuShellHelper.isShizukuAvailable()
+                    val isGranted = if (isAlive) shizukuShellHelper.hasShizukuPermission() else false
+                    isAlive to isGranted
+                }
+                _uiState.update {
+                    it.copy(
+                        shizukuAvailable = available,
+                        shizukuGranted = granted
+                    )
+                }
+                evaluateOobeModePermission(
+                    mode = mode,
+                    rootAvailable = _uiState.value.rootAvailable,
+                    shizukuAvailable = available,
+                    shizukuGranted = granted
+                )
+            }
+
+            BackupMode.NON_ROOT -> evaluateOobeModePermission(
+                mode = mode,
+                rootAvailable = _uiState.value.rootAvailable,
+                shizukuAvailable = _uiState.value.shizukuAvailable,
+                shizukuGranted = _uiState.value.shizukuGranted
+            )
+        }
 
     /**
      * 检测 Shizuku 服务可用性与当前授权状态并刷新界面徽章。
@@ -3646,6 +3737,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         currentLanCancelFlagFile?.let { flag ->
             runCatching { flag.writeText("cancel", Charsets.UTF_8) }
         }
+        shizukuShellHelper.unregisterStateListeners()
         lanDiscoveryManager.release()
         backupJob?.cancel()
         batchRestoreJob?.cancel()

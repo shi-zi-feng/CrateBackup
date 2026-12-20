@@ -36,15 +36,19 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,8 +58,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.OobeModePermissionCheck
+import io.cratebackup.app.domain.OobePermissionAction
+import io.cratebackup.app.domain.evaluateOobeModePermission
+import io.cratebackup.app.domain.resolveInitialOobeMode
 import io.cratebackup.app.service.BatteryOptimizationHelper
 import io.cratebackup.app.ui.animation.CartoonBoxMascot
 import io.cratebackup.app.ui.components.CartoonButton
@@ -63,21 +74,24 @@ import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import kotlinx.coroutines.launch
 
 /**
  * 首次启动四步式 OOBE 引导页。
  *
- * - **第 1 步（1/3 视觉主题）**：卡通纸箱工坊 / Material Design 3，点选实时热切换预览。
- * - **第 2 步（运行模式）**：Root 全量模式 / Shizuku 增强模式 / 无 Root 轻享模式。
- * - **第 3 步（备份目录）**：选择并授权备份目录，或沿用默认目录。
- * - **第 4 步（后台守护 · 可选）**：电池优化白名单、后台保活通知与夜间自动增量备份。
+ * - **第 1 步（1/4 视觉主题）**：卡通纸箱工坊 / Material Design 3，点选实时热切换预览。
+ * - **第 2 步（2/4 运行模式）**：Root 全量模式 / Shizuku 增强模式 / 无 Root 轻享模式；必须校验通过真实权限后才允许进入下一步。
+ * - **第 3 步（3/4 备份目录）**：选择并授权备份目录（进入下一步前会复核自定义目录可写性），或沿用默认目录。
+ * - **第 4 步（4/4 后台守护 · 可选）**：电池优化白名单、后台保活通知与夜间自动增量备份；完成前再次复核运行模式权限。
  *
  * @param uiState 当前全局 UI 状态。
  * @param onUpdateThemeStyle 实时切换界面主题风格回调。
  * @param onCheckRoot 重新检测设备 Root 权限回调。
  * @param onCheckShizuku 重新检测 Shizuku 服务状态回调。
  * @param onRequestShizukuPermission 请求 Shizuku 授权回调。
- * @param onCompleteOobe 完成引导进入主界面回调。
+ * @param onVerifyModePermission 实时复核指定运行模式是否真正拥有所需权限的挂起回调。
+ * @param onRefreshBatteryOptimization 从系统设置页返回后静默刷新电池优化白名单状态的回调。
+ * @param onCompleteOobe 完成引导进入主界面回调；最后一个参数用于落盘前二次复核失败时回退到模式选择步并提示原因。
  */
 @Composable
 fun OobeScreen(
@@ -86,31 +100,115 @@ fun OobeScreen(
     onCheckRoot: () -> Unit,
     onCheckShizuku: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
+    onVerifyModePermission: suspend (BackupMode) -> OobeModePermissionCheck,
+    onRefreshBatteryOptimization: () -> Unit = {},
     onCompleteOobe: (
         mode: BackupMode,
         customDirPath: String?,
         treeUri: String?,
         themeStyle: AppThemeStyle,
         keepAliveEnabled: Boolean,
-        enableAutoSchedule: Boolean
+        enableAutoSchedule: Boolean,
+        onPermissionDenied: (String) -> Unit
     ) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     var currentStep by rememberSaveable { mutableIntStateOf(1) }
-    var selectedMode by remember(uiState.rootAvailable, uiState.shizukuAvailable) {
+    var selectedMode by rememberSaveable {
         mutableStateOf(
-            when {
-                uiState.rootAvailable -> BackupMode.ROOT
-                uiState.shizukuAvailable -> BackupMode.SHIZUKU
-                else -> BackupMode.NON_ROOT
-            }
+            resolveInitialOobeMode(
+                rootAvailable = uiState.rootAvailable,
+                shizukuAvailable = uiState.shizukuAvailable,
+                shizukuGranted = uiState.shizukuGranted
+            )
         )
     }
+    var userHasManuallySelectedMode by rememberSaveable { mutableStateOf(false) }
+    var modeValidationError by rememberSaveable { mutableStateOf<String?>(null) }
+    var isVerifyingMode by remember { mutableStateOf(false) }
     var selectedTreeUri by rememberSaveable { mutableStateOf(uiState.settings.backupDirTreeUri) }
     var directoryError by rememberSaveable { mutableStateOf<String?>(null) }
     var keepAliveChecked by rememberSaveable { mutableStateOf(false) }
     var autoScheduleChecked by rememberSaveable { mutableStateOf(false) }
     val selectedTheme = uiState.settings.themeStyle
+
+    val modePermissionCheck = evaluateOobeModePermission(
+        mode = selectedMode,
+        rootAvailable = uiState.rootAvailable,
+        shizukuAvailable = uiState.shizukuAvailable,
+        shizukuGranted = uiState.shizukuGranted
+    )
+
+    // 仅在用户尚未手动点选模式时，随异步权限探测结果更新推荐模式，避免覆盖用户显式选择。
+    LaunchedEffect(uiState.rootAvailable, uiState.shizukuAvailable, uiState.shizukuGranted) {
+        if (!userHasManuallySelectedMode) {
+            selectedMode = resolveInitialOobeMode(
+                rootAvailable = uiState.rootAvailable,
+                shizukuAvailable = uiState.shizukuAvailable,
+                shizukuGranted = uiState.shizukuGranted
+            )
+        }
+    }
+
+    // 权限状态变为可用后自动清除先前残留的校验错误提示。
+    LaunchedEffect(modePermissionCheck.isAllowed) {
+        if (modePermissionCheck.isAllowed) {
+            modeValidationError = null
+        }
+    }
+
+    // 从外部授权页或系统电池设置返回时静默刷新 Shizuku 与电池白名单状态；
+    // 这里故意不自动触发 `su` 检测，以免在无 Root 或已拒绝设备上反复弹出授权提示。
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onCheckShizuku()
+                onRefreshBatteryOptimization()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    /**
+     * 在完成引导进入主界面前执行权限复核，防止在后续步骤停留期间权限被回收仍带病进入。
+     *
+     * @param keepAlive 是否开启后台保活通知。
+     * @param autoSchedule 是否开启夜间自动增量备份。
+     */
+    fun finishOobeWithValidation(keepAlive: Boolean, autoSchedule: Boolean) {
+        if (isVerifyingMode) return
+        scope.launch {
+            if (selectedMode != BackupMode.NON_ROOT) {
+                isVerifyingMode = true
+                val check = try {
+                    onVerifyModePermission(selectedMode)
+                } finally {
+                    isVerifyingMode = false
+                }
+                if (!check.isAllowed) {
+                    modeValidationError = check.reason ?: "当前所选模式缺少必要权限，请重新授权或切换模式"
+                    currentStep = 2
+                    return@launch
+                }
+            }
+            onCompleteOobe(
+                selectedMode,
+                uiState.settings.backupDirPath.ifBlank { null },
+                selectedTreeUri,
+                selectedTheme,
+                keepAlive,
+                autoSchedule
+            ) { reason ->
+                modeValidationError = reason
+                currentStep = 2
+            }
+        }
+    }
 
     val directoryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -251,37 +349,35 @@ fun OobeScreen(
 
                 OobeOptionCard(
                     title = "Root 全量模式",
-                    badgeText = if (uiState.rootAvailable) "设备可用" else "需 Root",
+                    badgeText = if (uiState.rootAvailable) "已就绪" else "需 Root",
                     badgePositive = uiState.rootAvailable,
                     description = "完整备份应用本体、应用数据与登录状态、分身空间与扩展资源，还原后保留本地存档。",
                     selected = selectedMode == BackupMode.ROOT,
                     icon = Icons.Rounded.AdminPanelSettings,
-                    onClick = { selectedMode = BackupMode.ROOT }
+                    onClick = {
+                        userHasManuallySelectedMode = true
+                        selectedMode = BackupMode.ROOT
+                        modeValidationError = null
+                    }
                 )
 
                 OobeOptionCard(
                     title = "Shizuku 增强模式",
                     badgeText = when {
                         uiState.shizukuGranted -> "已授权"
-                        uiState.shizukuAvailable -> "可授权"
+                        uiState.shizukuAvailable -> "待授权"
                         else -> "未运行"
                     },
-                    badgePositive = uiState.shizukuGranted || uiState.shizukuAvailable,
+                    badgePositive = uiState.shizukuGranted,
                     description = "免 Root 静默安装应用及分包，并支持备份外部应用数据目录。",
                     selected = selectedMode == BackupMode.SHIZUKU,
                     icon = Icons.Rounded.Bolt,
-                    onClick = { selectedMode = BackupMode.SHIZUKU }
+                    onClick = {
+                        userHasManuallySelectedMode = true
+                        selectedMode = BackupMode.SHIZUKU
+                        modeValidationError = null
+                    }
                 )
-
-                if (selectedMode == BackupMode.SHIZUKU && uiState.shizukuAvailable && !uiState.shizukuGranted) {
-                    CartoonButton(
-                        text = "一键请求 Shizuku 授权",
-                        leadingIcon = Icons.Rounded.Bolt,
-                        containerColor = CrateColors.StampGreenLight,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onRequestShizukuPermission
-                    )
-                }
 
                 OobeOptionCard(
                     title = "无 Root 轻享模式",
@@ -290,8 +386,30 @@ fun OobeScreen(
                     description = "无需额外权限，备份应用安装包与可读外部文件，还原时拉起系统安全安装器。",
                     selected = selectedMode == BackupMode.NON_ROOT,
                     icon = Icons.Rounded.VerifiedUser,
-                    onClick = { selectedMode = BackupMode.NON_ROOT }
+                    onClick = {
+                        userHasManuallySelectedMode = true
+                        selectedMode = BackupMode.NON_ROOT
+                        modeValidationError = null
+                    }
                 )
+
+                // 所选模式未通过权限校验时展示统一拦截卡片与修复入口，杜绝未授权误点下一步。
+                if (!modePermissionCheck.isAllowed || modeValidationError != null) {
+                    val errorText = modeValidationError ?: modePermissionCheck.reason.orEmpty()
+                    OobePermissionWarningCard(
+                        message = errorText,
+                        actionType = modePermissionCheck.actionType,
+                        isBusy = isVerifyingMode,
+                        onRequestShizukuPermission = onRequestShizukuPermission,
+                        onRefreshRoot = onCheckRoot,
+                        onRefreshShizuku = onCheckShizuku,
+                        onSwitchToNonRoot = {
+                            userHasManuallySelectedMode = true
+                            selectedMode = BackupMode.NON_ROOT
+                            modeValidationError = null
+                        }
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -302,14 +420,33 @@ fun OobeScreen(
                         leadingIcon = Icons.AutoMirrored.Rounded.ArrowBack,
                         containerColor = CrateColors.KraftPaperSurface,
                         modifier = Modifier.weight(0.42f),
+                        enabled = !isVerifyingMode,
                         onClick = { currentStep = 1 }
                     )
                     CartoonButton(
-                        text = "下一步 · 备份目录",
+                        text = if (isVerifyingMode) "正在校验权限..." else "下一步 · 备份目录",
                         leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.58f),
-                        onClick = { currentStep = 3 }
+                        enabled = modePermissionCheck.isAllowed && !isVerifyingMode,
+                        onClick = {
+                            if (isVerifyingMode) return@CartoonButton
+                            scope.launch {
+                                // 进入下一步前再执行一次实时复核，防止选择后权限恰好被撤销或服务断开。
+                                isVerifyingMode = true
+                                val check = try {
+                                    onVerifyModePermission(selectedMode)
+                                } finally {
+                                    isVerifyingMode = false
+                                }
+                                if (check.isAllowed) {
+                                    modeValidationError = null
+                                    currentStep = 3
+                                } else {
+                                    modeValidationError = check.reason ?: "当前所选模式尚未获得所需权限"
+                                }
+                            }
+                        }
                     )
                 }
             }
@@ -398,7 +535,21 @@ fun OobeScreen(
                         leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.58f),
-                        onClick = { currentStep = 4 }
+                        onClick = {
+                            val tree = selectedTreeUri
+                            if (tree != null) {
+                                // 若用户沿用了先前保存或已选择的 SAF 目录，推进前再次确认读写权限仍然有效。
+                                val writable = runCatching {
+                                    DocumentFile.fromTreeUri(context, Uri.parse(tree))?.canWrite() == true
+                                }.getOrDefault(false)
+                                if (!writable) {
+                                    directoryError = "所选目录当前不可写或权限已失效，请重新选择目录或改用默认目录"
+                                    return@CartoonButton
+                                }
+                            }
+                            directoryError = null
+                            currentStep = 4
+                        }
                     )
                 }
             }
@@ -555,30 +706,19 @@ fun OobeScreen(
                         text = "跳过并进入",
                         containerColor = CrateColors.KraftPaperSurface,
                         modifier = Modifier.weight(0.45f),
-                        onClick = {
-                            onCompleteOobe(
-                                selectedMode,
-                                uiState.settings.backupDirPath.ifBlank { null },
-                                selectedTreeUri,
-                                selectedTheme,
-                                false,
-                                false
-                            )
-                        }
+                        enabled = !isVerifyingMode,
+                        onClick = { finishOobeWithValidation(keepAlive = false, autoSchedule = false) }
                     )
                     CartoonButton(
-                        text = "完成设置",
+                        text = if (isVerifyingMode) "正在校验..." else "完成设置",
                         leadingIcon = Icons.Rounded.CheckCircle,
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.55f),
+                        enabled = !isVerifyingMode,
                         onClick = {
-                            onCompleteOobe(
-                                selectedMode,
-                                uiState.settings.backupDirPath.ifBlank { null },
-                                selectedTreeUri,
-                                selectedTheme,
-                                keepAliveChecked,
-                                autoScheduleChecked
+                            finishOobeWithValidation(
+                                keepAlive = keepAliveChecked,
+                                autoSchedule = autoScheduleChecked
                             )
                         }
                     )
@@ -589,7 +729,151 @@ fun OobeScreen(
 }
 
 /**
+ * OOBE 运行模式权限校验未通过时的内联告警与修复操作卡片。
+ *
+ * 背景使用四态自适应错误容器色（卡通浅/深与 MD3 浅/深自动匹配高对比文字），
+ * 明确提示缺少的具体权限并给出“授权/重新检测”或“切换为无 Root 模式”的快捷入口。
+ *
+ * @param message 需要展示给用户的中文拦截原因说明。
+ * @param actionType 推荐的主修复动作类型。
+ * @param isBusy 当前是否正在执行实时权限校验。
+ * @param onRequestShizukuPermission 发起 Shizuku 运行时授权请求回调。
+ * @param onRefreshRoot 重新检测 Root（`su`）权限回调。
+ * @param onRefreshShizuku 重新检测 Shizuku 服务状态回调。
+ * @param onSwitchToNonRoot 一键切换为无 Root 轻享模式回调。
+ */
+@Composable
+private fun OobePermissionWarningCard(
+    message: String,
+    actionType: OobePermissionAction,
+    isBusy: Boolean,
+    onRequestShizukuPermission: () -> Unit,
+    onRefreshRoot: () -> Unit,
+    onRefreshShizuku: () -> Unit,
+    onSwitchToNonRoot: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    CartoonCard(
+        modifier = Modifier.fillMaxWidth(),
+        containerColor = CrateColors.DangerRedLight,
+        borderColor = scheme.error,
+        contentPadding = PaddingValues(14.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = "权限校验未通过",
+                    tint = scheme.onErrorContainer,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(20.dp)
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "当前模式尚未获得权限，暂不可进入下一步",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                        color = scheme.onErrorContainer
+                    )
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onErrorContainer
+                    )
+                }
+            }
+
+            when (actionType) {
+                OobePermissionAction.REQUEST_SHIZUKU -> {
+                    CartoonButton(
+                        text = "一键请求 Shizuku 授权",
+                        leadingIcon = Icons.Rounded.Bolt,
+                        containerColor = CrateColors.StampGreenLight,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy,
+                        shadowOffset = 2.dp,
+                        onClick = onRequestShizukuPermission
+                    )
+                }
+
+                OobePermissionAction.REFRESH_ROOT -> {
+                    CartoonButton(
+                        text = "重新检测 Root 权限",
+                        leadingIcon = Icons.Rounded.Refresh,
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy,
+                        shadowOffset = 2.dp,
+                        onClick = onRefreshRoot
+                    )
+                }
+
+                OobePermissionAction.REFRESH_SHIZUKU -> {
+                    CartoonButton(
+                        text = "重新检测 Shizuku 状态",
+                        leadingIcon = Icons.Rounded.Refresh,
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy,
+                        shadowOffset = 2.dp,
+                        onClick = onRefreshShizuku
+                    )
+                }
+
+                OobePermissionAction.NONE -> Unit
+            }
+
+            if (actionType == OobePermissionAction.REQUEST_SHIZUKU) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CartoonButton(
+                        text = "刷新状态",
+                        leadingIcon = Icons.Rounded.Refresh,
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.weight(0.45f),
+                        enabled = !isBusy,
+                        shadowOffset = 2.dp,
+                        onClick = onRefreshShizuku
+                    )
+                    CartoonButton(
+                        text = "改用无 Root 模式",
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.weight(0.55f),
+                        enabled = !isBusy,
+                        shadowOffset = 2.dp,
+                        onClick = onSwitchToNonRoot
+                    )
+                }
+            } else {
+                CartoonButton(
+                    text = "改用无 Root 轻享模式",
+                    leadingIcon = Icons.Rounded.VerifiedUser,
+                    containerColor = CrateColors.KraftPaperSurface,
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !isBusy,
+                    shadowOffset = 2.dp,
+                    onClick = onSwitchToNonRoot
+                )
+            }
+        }
+    }
+}
+
+/**
  * OOBE 引导页通用单选卡片（同时用于主题选择与三模式选择）。
+ *
+ * @param title 选项标题。
+ * @param badgeText 右上角状态徽章文案。
+ * @param badgePositive 状态徽章是否代表就绪/正向状态。
+ * @param description 选项用途说明。
+ * @param selected 当前是否处于选中态。
+ * @param icon 左侧选项图标。
+ * @param onClick 点击选中回调。
  */
 @Composable
 private fun OobeOptionCard(

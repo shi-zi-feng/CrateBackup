@@ -26,6 +26,76 @@ import rikka.shizuku.Shizuku
 open class ShizukuShellHelper {
 
     /**
+     * Shizuku 授权结果回调句柄，用于向外部隔离 `rikka.shizuku.Shizuku` SDK 类型。
+     */
+    private var permissionResultListener: Shizuku.OnRequestPermissionResultListener? = null
+
+    /**
+     * Shizuku Binder 上线回调句柄。
+     */
+    private var binderReceivedListener: Shizuku.OnBinderReceivedListener? = null
+
+    /**
+     * Shizuku Binder 断开回调句柄。
+     */
+    private var binderDeadListener: Shizuku.OnBinderDeadListener? = null
+
+    /**
+     * 注册 Shizuku 授权结果与 Binder 存活状态监听。
+     *
+     * 重复调用时会先注销旧监听，避免内存泄漏或重复回调；
+     * 若当前环境未安装或初始化 Shizuku，所有异常均安全捕获并记录告警日志。
+     *
+     * @param onPermissionResult 授权弹窗返回后的回调，参数依次为请求码与是否已授予权限。
+     * @param onBinderStateChanged Shizuku Binder 上线或断开时的回调。
+     */
+    open fun registerStateListeners(
+        onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
+        onBinderStateChanged: () -> Unit
+    ) {
+        unregisterStateListeners()
+        val permListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+            onPermissionResult(requestCode, grantResult == PackageManager.PERMISSION_GRANTED)
+        }
+        val receivedListener = Shizuku.OnBinderReceivedListener {
+            onBinderStateChanged()
+        }
+        val deadListener = Shizuku.OnBinderDeadListener {
+            onBinderStateChanged()
+        }
+
+        permissionResultListener = permListener
+        binderReceivedListener = receivedListener
+        binderDeadListener = deadListener
+
+        runCatching {
+            Shizuku.addRequestPermissionResultListener(permListener)
+            Shizuku.addBinderReceivedListener(receivedListener)
+            Shizuku.addBinderDeadListener(deadListener)
+        }.onFailure { err ->
+            Log.w(TAG, "注册 Shizuku 状态监听失败: ${err.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 注销先前注册的 Shizuku 授权结果与 Binder 存活状态监听，释放引用防止泄漏。
+     */
+    open fun unregisterStateListeners() {
+        permissionResultListener?.let { listener ->
+            runCatching { Shizuku.removeRequestPermissionResultListener(listener) }
+        }
+        binderReceivedListener?.let { listener ->
+            runCatching { Shizuku.removeBinderReceivedListener(listener) }
+        }
+        binderDeadListener?.let { listener ->
+            runCatching { Shizuku.removeBinderDeadListener(listener) }
+        }
+        permissionResultListener = null
+        binderReceivedListener = null
+        binderDeadListener = null
+    }
+
+    /**
      * 检测 Shizuku Binder 服务是否处于存活可用状态。
      *
      * 若设备未安装 Shizuku 或服务未启动，严格捕获所有 [Throwable] 并返回 `false`。
