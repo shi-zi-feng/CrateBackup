@@ -1907,7 +1907,8 @@ class BackupPipelineRepository(
                         userId = targetUserId,
                         packageName = archive.packageName,
                         unpackedCeDir = ceDir,
-                        unpackedDeDir = deDir
+                        unpackedDeDir = deDir,
+                        cancelCheck = { cancelFlag.exists() }
                     )
                     if (!dataRes.isSuccess) {
                         return@withContext RestoreOutcome(
@@ -1918,7 +1919,18 @@ class BackupPipelineRepository(
                 }
 
                 onProgress(0.90f, "正在恢复外部存储数据...")
-                rootShellHelper.restoreExternalMediaDirs(targetUserId, archive.packageName, restoreDir)
+                val externalDataRes = rootShellHelper.restoreExternalMediaDirs(
+                    targetUserId,
+                    archive.packageName,
+                    restoreDir,
+                    cancelCheck = { cancelFlag.exists() }
+                )
+                if (!externalDataRes.isSuccess) {
+                    return@withContext RestoreOutcome(
+                        success = false,
+                        message = "恢复外部存储数据失败: ${externalDataRes.stderr.ifBlank { externalDataRes.stdout }}"
+                    )
+                }
 
                 val recordedPerms = manifest?.grantedPermissions.orEmpty()
                 if (recordedPerms.isNotEmpty()) {

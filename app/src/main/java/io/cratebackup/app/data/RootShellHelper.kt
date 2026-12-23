@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Process as AndroidProcess
 import android.util.Log
 import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -628,13 +629,15 @@ open class RootShellHelper {
      * @param packageName 目标应用包名。
      * @param unpackedCeDir 解包后的 CE 数据目录（`data_ce/` 或旧版 `data/`），可为 `null`。
      * @param unpackedDeDir 解包后的 DE 数据目录（`data_de/`），可为 `null`。
+     * @param cancelCheck 可选取消检测回调；取消时在短时间内终止 Root 复制进程。
      * @return 命令执行结果。
      */
     open suspend fun restorePrivateDataCeAndDe(
         userId: Int,
         packageName: String,
         unpackedCeDir: File?,
-        unpackedDeDir: File?
+        unpackedDeDir: File?,
+        cancelCheck: (() -> Boolean)? = null
     ): ShellCommandResult {
         if (userId < 0 || !isValidPackageName(packageName)) {
             return ShellCommandResult(exitCode = -1, stdout = "", stderr = "非法用户或应用包名")
@@ -650,7 +653,8 @@ open class RootShellHelper {
             unpackedCeDirPath = unpackedCeDir?.takeIf { ceExists }?.absolutePath,
             unpackedDeDirPath = unpackedDeDir?.takeIf { deExists }?.absolutePath
         )
-        return execSu(script, timeoutMs = 120_000L)
+        val timeoutMs = estimateRestoreTimeoutMs(unpackedCeDir, unpackedDeDir)
+        return execSu(script, timeoutMs = timeoutMs, cancelCheck = cancelCheck)
     }
 
     /**
@@ -659,12 +663,14 @@ open class RootShellHelper {
      * @param userId 目标用户 ID。
      * @param packageName 目标应用包名。
      * @param unpackedRootDir 解包根目录。
+     * @param cancelCheck 可选取消检测回调；取消时在短时间内终止 Root 复制进程。
      * @return 命令执行结果。
      */
     open suspend fun restoreExternalMediaDirs(
         userId: Int,
         packageName: String,
-        unpackedRootDir: File
+        unpackedRootDir: File,
+        cancelCheck: (() -> Boolean)? = null
     ): ShellCommandResult {
         if (userId < 0 || !isValidPackageName(packageName)) {
             return ShellCommandResult(exitCode = -1, stdout = "", stderr = "非法用户或应用包名")
@@ -684,7 +690,8 @@ open class RootShellHelper {
             val qDst = quoteShellArg(dst)
             "mkdir -p $qDst && cp -a $qSrc/. $qDst/"
         }
-        return execSu(script, timeoutMs = 120_000L)
+        val timeoutMs = estimateRestoreTimeoutMs(pairs.map { it.first })
+        return execSu(script, timeoutMs = timeoutMs, cancelCheck = cancelCheck)
     }
 
     /**
@@ -1004,6 +1011,51 @@ open class RootShellHelper {
     }
 
     companion object {
+        private const val ROOT_RESTORE_MIN_TIMEOUT_MS = 120_000L
+        private const val ROOT_RESTORE_MAX_TIMEOUT_MS = 45 * 60 * 1_000L
+        private const val ROOT_RESTORE_BYTES_PER_SECOND = 4L * 1024L * 1024L
+
+        /**
+         * 按待恢复目录大小估算 Root 复制、递归改属主和 SELinux 上下文修复所需的最长时间。
+         *
+         * @param directories 待写入设备数据目录的本地解包目录列表。
+         * @return 估算超时时间，至少两分钟，最多 45 分钟。
+         */
+        private fun estimateRestoreTimeoutMs(vararg directories: File?): Long =
+            estimateRestoreTimeoutMs(directories.filterNotNull())
+
+        /**
+         * 按待恢复目录大小估算 Root 复制、递归改属主和 SELinux 上下文修复所需的最长时间。
+         *
+         * @param directories 待写入设备数据目录的本地解包目录列表。
+         * @return 估算超时时间，至少两分钟，最多 45 分钟。
+         */
+        internal fun estimateRestoreTimeoutMs(directories: List<File>): Long {
+            val totalBytes = directories.sumOf { directorySizeBytes(it) }.coerceAtLeast(0L)
+            val transferMs = if (totalBytes == 0L) {
+                0L
+            } else {
+                ((totalBytes * 1_000L) / ROOT_RESTORE_BYTES_PER_SECOND).coerceAtLeast(1_000L)
+            }
+            return (ROOT_RESTORE_MIN_TIMEOUT_MS + transferMs)
+                .coerceAtMost(ROOT_RESTORE_MAX_TIMEOUT_MS)
+        }
+
+        /**
+         * 递归统计目录中普通文件大小，用于避免大归档恢复采用固定短超时。
+         *
+         * @param directory 待统计的文件或目录。
+         * @return 可读普通文件的字节数，符号链接和不可读项按零计入。
+         */
+        private fun directorySizeBytes(directory: File): Long {
+            if (!directory.exists() || Files.isSymbolicLink(directory.toPath())) return 0L
+            if (directory.isFile) return directory.length().coerceAtLeast(0L)
+            return directory.walkTopDown()
+                .onEnter { !Files.isSymbolicLink(it.toPath()) }
+                .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
+                .sumOf { it.length().coerceAtLeast(0L) }
+        }
+
         private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
         private val PERMISSION_REGEX = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
         /** 全设备日志访问权限由系统单独确认，不应随应用归档跨设备重新授予。 */

@@ -4,6 +4,7 @@ import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupSettings
 import java.io.File
+import java.io.RandomAccessFile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -257,6 +258,28 @@ class RootShellHelperTest {
         assertTrue(script.contains("chown -R"))
         assertTrue(script.contains("restorecon -RF '/data/user/999/com.example.demo'"))
         assertTrue(script.contains("restorecon -RF '/data/user_de/999/com.example.demo'"))
+    }
+
+    /**
+     * 验证大目录恢复会获得随数据量增长的超时时间，并限制在 45 分钟以内，防止 4GB 级应用数据被固定两分钟误杀。
+     *
+     * @return 无；断言失败时由 JUnit 将测试标记为失败。
+     */
+    @Test
+    fun estimateRestoreTimeoutMs_scalesWithDataSizeAndHasUpperBound() {
+        val smallDir = tempFolder.newFolder("small_restore")
+        val smallFile = File(smallDir, "small.bin").apply { writeBytes(ByteArray(1)) }
+        val smallTimeout = RootShellHelper.estimateRestoreTimeoutMs(listOf(smallDir))
+
+        val largeDir = tempFolder.newFolder("large_restore")
+        RandomAccessFile(File(largeDir, "large.bin"), "rw").use { file ->
+            file.setLength(20L * 1024L * 1024L * 1024L)
+        }
+        val largeTimeout = RootShellHelper.estimateRestoreTimeoutMs(listOf(largeDir))
+
+        assertTrue(smallFile.exists())
+        assertTrue(largeTimeout > smallTimeout)
+        assertEquals(45L * 60L * 1_000L, largeTimeout)
     }
 
     /**
