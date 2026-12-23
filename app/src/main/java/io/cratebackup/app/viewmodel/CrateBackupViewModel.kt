@@ -2733,6 +2733,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val cancelFlag = File(getApplication<Application>().cacheDir, "cloud_up_${System.currentTimeMillis()}.flag")
             var succeeded = 0
             var failed = 0
+            var lastError: String? = null
             var completedBytes = 0L
             var lastSpeed = 0L
             try {
@@ -2805,11 +2806,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         resumeFile.delete()
                     } else {
                         failed++
+                        lastError = result.error?.takeIf { it.isNotBlank() }
                     }
                 }
 
                 val msg = when {
                     failed == 0 -> "${cfg.protocol.label} 上传完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)}）"
+                    succeeded == 0 && !lastError.isNullOrBlank() -> "${cfg.protocol.label} 上传失败：$lastError（已保留断点）"
                     succeeded == 0 -> "${cfg.protocol.label} 上传失败（已保留断点，下次可续传）"
                     else -> "${cfg.protocol.label} 上传完成：成功 $succeeded 个，失败 $failed 个"
                 }

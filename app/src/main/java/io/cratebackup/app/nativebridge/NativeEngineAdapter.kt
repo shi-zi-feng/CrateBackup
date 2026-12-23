@@ -1,5 +1,8 @@
 package io.cratebackup.app.nativebridge
 
+import io.cratebackup.app.data.WebDavEndpoint
+import io.cratebackup.app.data.WebDavTlsClient
+import io.cratebackup.app.data.WebDavTlsErrorFormatter
 import io.cratebackup.app.domain.ArchiveFileEntry
 import io.cratebackup.app.domain.BenchmarkEntry
 import io.cratebackup.app.domain.LanPeer
@@ -1572,6 +1575,17 @@ class DefaultRustNativeEngine : BackupNativeEngine {
         }
     }
 
+    /**
+     * 用于处理 WebDAV HTTPS/TLS 请求的系统标准 TLS 客户端（避免 Rust 侧引入 OpenSSL 或重编 `.so`）。
+     */
+    private val webDavTlsClient = WebDavTlsClient()
+
+    /**
+     * 判断当前远程请求是否需要交由 Android/JVM 标准 TLS 栈的 WebDAV 客户端处理。
+     */
+    private fun shouldUseWebDavTlsClient(protocol: String, host: String, useTls: Boolean): Boolean =
+        protocol.equals("webdav", ignoreCase = true) && (useTls || WebDavEndpoint.hasHttpsScheme(host))
+
     override fun cloudTestConnection(
         protocol: String,
         host: String,
@@ -1581,16 +1595,20 @@ class DefaultRustNativeEngine : BackupNativeEngine {
         remotePath: String,
         useTls: Boolean
     ): CloudTestResult {
+        if (shouldUseWebDavTlsClient(protocol, host, useTls)) {
+            return webDavTlsClient.testConnection(host, port, username, password, remotePath, true)
+        }
+        val (normHost, normPort, normPath) = normalizePlainWebDavArgs(protocol, host, port, remotePath)
         if (!RustBackupBridge.isNativeLoaded) {
             return CloudTestResult(ok = false, error = nativeUnavailableMessage())
         }
         return try {
             val raw = RustBackupBridge.nativeCloudTestConnection(
-                protocol, host, port, username, password, remotePath, useTls
+                protocol, normHost, normPort, username, password, normPath, useTls
             )
             RustJsonResultParser.parseCloudTest(raw)
         } catch (t: Throwable) {
-            CloudTestResult(ok = false, error = "测试远程连接失败: ${t.message ?: t.javaClass.simpleName}")
+            CloudTestResult(ok = false, error = "测试远程连接失败: ${WebDavTlsErrorFormatter.sanitize(t.message ?: t.javaClass.simpleName)}")
         }
     }
 
@@ -1608,17 +1626,33 @@ class DefaultRustNativeEngine : BackupNativeEngine {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): CloudTransferResult {
+        if (shouldUseWebDavTlsClient(protocol, host, useTls)) {
+            return webDavTlsClient.upload(
+                host = host,
+                port = port,
+                username = username,
+                password = password,
+                remotePath = remotePath,
+                useTls = true,
+                localFilePath = localFilePath,
+                remoteFileName = remoteFileName,
+                resumeStatePath = resumeStatePath,
+                cancelFlagPath = cancelFlagPath,
+                callback = callback
+            )
+        }
+        val (normHost, normPort, normPath) = normalizePlainWebDavArgs(protocol, host, port, remotePath)
         if (!RustBackupBridge.isNativeLoaded) {
             return CloudTransferResult(ok = false, error = nativeUnavailableMessage())
         }
         return try {
             val raw = RustBackupBridge.nativeCloudUpload(
-                protocol, host, port, username, password, remotePath, useTls,
+                protocol, normHost, normPort, username, password, normPath, useTls,
                 localFilePath, remoteFileName, resumeStatePath, cancelFlagPath, callback
             )
             RustJsonResultParser.parseCloudTransfer(raw)
         } catch (t: Throwable) {
-            CloudTransferResult(ok = false, error = "远程上传失败: ${t.message ?: t.javaClass.simpleName}")
+            CloudTransferResult(ok = false, error = "远程上传失败: ${WebDavTlsErrorFormatter.sanitize(t.message ?: t.javaClass.simpleName)}")
         }
     }
 
@@ -1636,18 +1670,52 @@ class DefaultRustNativeEngine : BackupNativeEngine {
         cancelFlagPath: String,
         callback: BackupProgressCallback
     ): CloudTransferResult {
+        if (shouldUseWebDavTlsClient(protocol, host, useTls)) {
+            return webDavTlsClient.download(
+                host = host,
+                port = port,
+                username = username,
+                password = password,
+                remotePath = remotePath,
+                useTls = true,
+                remoteFileName = remoteFileName,
+                localOutputPath = localOutputPath,
+                resumeStatePath = resumeStatePath,
+                cancelFlagPath = cancelFlagPath,
+                callback = callback
+            )
+        }
+        val (normHost, normPort, normPath) = normalizePlainWebDavArgs(protocol, host, port, remotePath)
         if (!RustBackupBridge.isNativeLoaded) {
             return CloudTransferResult(ok = false, error = nativeUnavailableMessage())
         }
         return try {
             val raw = RustBackupBridge.nativeCloudDownload(
-                protocol, host, port, username, password, remotePath, useTls,
+                protocol, normHost, normPort, username, password, normPath, useTls,
                 remoteFileName, localOutputPath, resumeStatePath, cancelFlagPath, callback
             )
             RustJsonResultParser.parseCloudTransfer(raw)
         } catch (t: Throwable) {
-            CloudTransferResult(ok = false, error = "远程下载失败: ${t.message ?: t.javaClass.simpleName}")
+            CloudTransferResult(ok = false, error = "远程下载失败: ${WebDavTlsErrorFormatter.sanitize(t.message ?: t.javaClass.simpleName)}")
         }
+    }
+
+    /**
+     * 当用户填写了完整 `http://` WebDAV URL 时，将其拆解为纯主机、端口与目录后再交给 Rust HTTP 客户端。
+     */
+    private fun normalizePlainWebDavArgs(
+        protocol: String,
+        host: String,
+        port: Int,
+        remotePath: String
+    ): Triple<String, Int, String> {
+        if (!protocol.equals("webdav", ignoreCase = true) || !WebDavEndpoint.hasHttpScheme(host)) {
+            return Triple(host, port, remotePath)
+        }
+        return runCatching {
+            val ep = WebDavEndpoint.parse(host, port, remotePath, useTls = false)
+            Triple(ep.host, ep.port, ep.basePath)
+        }.getOrDefault(Triple(host, port, remotePath))
     }
 
     /**

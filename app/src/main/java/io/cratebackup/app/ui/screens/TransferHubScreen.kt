@@ -96,6 +96,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.data.WebDavEndpoint
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
@@ -1886,7 +1887,15 @@ private fun RemoteCloudAndFtpTabContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("启用 HTTPS 安全连接", style = MaterialTheme.typography.titleMedium)
-                    Switch(checked = useTls, onCheckedChange = { useTls = it })
+                    Switch(
+                        checked = useTls,
+                        onCheckedChange = { enabled ->
+                            useTls = enabled
+                            // 仅在当前仍为默认端口（80/443）时自动联动切换，保留用户自定义端口。
+                            val currentPort = port.toIntOrNull() ?: 0
+                            port = WebDavEndpoint.togglePortForTls(currentPort, enabled).toString()
+                        }
+                    )
                 }
             }
 
