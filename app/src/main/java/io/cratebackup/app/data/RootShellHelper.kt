@@ -1035,10 +1035,13 @@ open class RootShellHelper {
             val transferMs = if (totalBytes == 0L) {
                 0L
             } else {
-                ((totalBytes * 1_000L) / ROOT_RESTORE_BYTES_PER_SECOND).coerceAtLeast(1_000L)
+                val wholeSecondsMs = (totalBytes / ROOT_RESTORE_BYTES_PER_SECOND) * 1_000L
+                val remainderMs = (totalBytes % ROOT_RESTORE_BYTES_PER_SECOND) * 1_000L /
+                    ROOT_RESTORE_BYTES_PER_SECOND
+                (wholeSecondsMs + remainderMs).coerceAtLeast(1_000L)
             }
-            return (ROOT_RESTORE_MIN_TIMEOUT_MS + transferMs)
-                .coerceAtMost(ROOT_RESTORE_MAX_TIMEOUT_MS)
+            val availableTransferMs = ROOT_RESTORE_MAX_TIMEOUT_MS - ROOT_RESTORE_MIN_TIMEOUT_MS
+            return ROOT_RESTORE_MIN_TIMEOUT_MS + transferMs.coerceAtMost(availableTransferMs)
         }
 
         /**
