@@ -982,7 +982,8 @@ class BackupPipelineAndPaletteTest {
             userId: Int,
             packageName: String,
             unpackedCeDir: File?,
-            unpackedDeDir: File?
+            unpackedDeDir: File?,
+            cancelCheck: (() -> Boolean)?
         ): ShellCommandResult {
             restoredCeDeUsers.add(userId to packageName)
             return ShellCommandResult(0, "", "")
@@ -991,7 +992,8 @@ class BackupPipelineAndPaletteTest {
         override suspend fun restoreExternalMediaDirs(
             userId: Int,
             packageName: String,
-            unpackedRootDir: File
+            unpackedRootDir: File,
+            cancelCheck: (() -> Boolean)?
         ): ShellCommandResult = ShellCommandResult(0, "", "")
 
         override suspend fun regrantRuntimePermissions(
