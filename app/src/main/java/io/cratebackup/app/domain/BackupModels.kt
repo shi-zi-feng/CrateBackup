@@ -100,14 +100,43 @@ data class CloudRemoteConfig(
  * @property requireWifi 是否仅在 Wi-Fi（非计量网络）环境下执行。
  * @property nightOnly 是否仅在夜间（00:00–06:00）静默执行。
  * @property maxRetainedSnapshots 自动保留最近未锁定备份的份数（超出后自动清理旧未锁定归档，已锁定归档永不删除）。
+ * @property scheduledHour 定时执行小时（24 小时制 `0..23`，默认 `2`，兼容原夜间窗口）。
+ * @property scheduledMinute 定时执行分钟（`0..59`，默认 `0`）。
  */
 data class ScheduleBackupConfig(
     val enabled: Boolean = false,
     val requireCharging: Boolean = true,
     val requireWifi: Boolean = true,
     val nightOnly: Boolean = true,
-    val maxRetainedSnapshots: Int = 5
-)
+    val maxRetainedSnapshots: Int = 5,
+    val scheduledHour: Int = DEFAULT_SCHEDULED_HOUR,
+    val scheduledMinute: Int = DEFAULT_SCHEDULED_MINUTE
+) {
+    /**
+     * 将当前配置的定时执行时间格式化为 24 小时制 `HH:mm` 字符串。
+     *
+     * 对越界数值自动钳制到 `0..23` 与 `0..59`，防止异常持久化数据导致界面展示错误。
+     *
+     * @return 补零后的 24 小时制时间文本（例如 `"02:00"`）。
+     */
+    fun formattedTime(): String {
+        val safeHour = scheduledHour.coerceIn(0, 23)
+        val safeMinute = scheduledMinute.coerceIn(0, 59)
+        return "%02d:%02d".format(java.util.Locale.US, safeHour, safeMinute)
+    }
+
+    companion object {
+        /**
+         * 默认定时执行小时（凌晨 2 点，位于原 `00:00..06:00` 夜间静默窗口内）。
+         */
+        const val DEFAULT_SCHEDULED_HOUR = 2
+
+        /**
+         * 默认定时执行分钟（整点 0 分）。
+         */
+        const val DEFAULT_SCHEDULED_MINUTE = 0
+    }
+}
 
 /**
  * 后台保活前台服务配置。

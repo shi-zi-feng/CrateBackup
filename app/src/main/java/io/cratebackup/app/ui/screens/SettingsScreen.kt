@@ -59,8 +59,9 @@ import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,6 +70,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDefaults
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,6 +101,7 @@ import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.ScheduleBackupConfig
 import io.cratebackup.app.service.BatteryOptimizationHelper
+import io.cratebackup.app.worker.ScheduledBackupWorker
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -180,6 +185,7 @@ fun SettingsScreen(
     var recentLogLines by remember { mutableStateOf<List<String>>(emptyList()) }
     var isLoadingLogs by remember { mutableStateOf(false) }
     var showLogsDialog by remember { mutableStateOf(false) }
+    var showScheduleTimeDialog by remember { mutableStateOf(false) }
     val logRefreshScope = rememberCoroutineScope()
     val displayedLogLines = recentLogLines.takeLast(40).asReversed()
 
@@ -639,11 +645,44 @@ fun SettingsScreen(
                             SettingsSwitchRow(
                                 icon = Icons.Rounded.Schedule,
                                 title = "定时自动增量备份",
-                                subtitle = "按条件静默执行增量备份并清理过期未锁定快照",
+                                subtitle = if (sched.enabled) {
+                                    "每天 ${sched.formattedTime()} 按条件静默执行增量备份并清理过期未锁定快照"
+                                } else {
+                                    "按条件静默执行增量备份并清理过期未锁定快照"
+                                },
                                 checked = sched.enabled,
                                 onCheckedChange = { onUpdateScheduleConfig(sched.copy(enabled = it)) }
                             )
                             if (sched.enabled) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "执行时间：",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                    CartoonChip(
+                                        text = sched.formattedTime(),
+                                        icon = Icons.Rounded.Schedule,
+                                        containerColor = CrateColors.TapeAmber,
+                                        onClick = { showScheduleTimeDialog = true }
+                                    )
+                                    Text(
+                                        text = "点击修改",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                }
+                                // 当用户手动开启「仅夜间」但当前设定时刻不在 00:00..05:59 时给出醒目提示，避免被后台静默跳过。
+                                if (sched.nightOnly && !ScheduledBackupWorker.isNightHour(sched.scheduledHour)) {
+                                    Text(
+                                        text = "提示：当前设定时间不在夜间 00:00–06:00 窗口内，任务将被跳过；可点击上方时间调整或关闭「仅夜间」。",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.error
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     CartoonChip(
                                         text = "仅充电",
@@ -900,6 +939,34 @@ fun SettingsScreen(
         item(key = "settings_bottom_spacer", contentType = "spacer") {
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+
+    if (showScheduleTimeDialog) {
+        val currentSchedule = settings.scheduleConfig
+        ScheduleTimePickerDialog(
+            initialHour = currentSchedule.scheduledHour,
+            initialMinute = currentSchedule.scheduledMinute,
+            onDismiss = { showScheduleTimeDialog = false },
+            onConfirm = { selectedHour, selectedMinute ->
+                showScheduleTimeDialog = false
+                // 若用户主动选择了白天时段（06:00..23:59），自动关闭「仅夜间」限制以免 Worker 静默跳过。
+                val autoDisableNightOnly =
+                    currentSchedule.nightOnly && !ScheduledBackupWorker.isNightHour(selectedHour)
+                val updatedConfig = currentSchedule.copy(
+                    scheduledHour = selectedHour,
+                    scheduledMinute = selectedMinute,
+                    nightOnly = if (autoDisableNightOnly) false else currentSchedule.nightOnly
+                )
+                onUpdateScheduleConfig(updatedConfig)
+                if (autoDisableNightOnly) {
+                    Toast.makeText(
+                        context,
+                        "已设为 ${updatedConfig.formattedTime()}，并自动关闭「仅夜间」限制",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        )
     }
 
     if (showLogsDialog) {
@@ -1280,4 +1347,86 @@ private fun ThemePreviewCapsule(
             )
         }
     }
+}
+
+/**
+ * 定时自动增量备份执行时间选择对话框（24 小时制）。
+ *
+ * 采用 Material 3 [TimePicker] 并结合当前主题配色表，同时适配卡通纸箱工坊（浅/深色）与
+ * Material Design 3（浅/深色）四态主题。
+ *
+ * @param initialHour 初始小时（`0..23`）。
+ * @param initialMinute 初始分钟（`0..59`）。
+ * @param onDismiss 关闭对话框回调（不保存修改）。
+ * @param onConfirm 确认选择回调，参数依次为 `(hour, minute)`。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ScheduleTimePickerDialog(
+    initialHour: Int,
+    initialMinute: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int, Int) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val timePickerState = rememberTimePickerState(
+        initialHour = initialHour.coerceIn(0, 23),
+        initialMinute = initialMinute.coerceIn(0, 59),
+        is24Hour = true
+    )
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = scheme.surfaceContainerHigh,
+        title = {
+            Text(
+                text = "设置定时备份时间",
+                style = MaterialTheme.typography.titleLarge,
+                color = scheme.onSurface
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "选择每天尝试静默执行增量备份的时刻（24 小时制）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
+                TimePicker(
+                    state = timePickerState,
+                    colors = TimePickerDefaults.colors(
+                        clockDialColor = scheme.surfaceContainerHighest,
+                        selectorColor = scheme.primary,
+                        containerColor = scheme.surfaceContainerHigh,
+                        timeSelectorSelectedContainerColor = semantics.accentContainer,
+                        timeSelectorSelectedContentColor = semantics.onAccentContainer,
+                        timeSelectorUnselectedContainerColor = scheme.surfaceContainerHighest,
+                        timeSelectorUnselectedContentColor = scheme.onSurface
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            CartoonButton(
+                text = "确定",
+                containerColor = CrateColors.TapeAmber,
+                shadowOffset = 2.dp,
+                onClick = { onConfirm(timePickerState.hour, timePickerState.minute) }
+            )
+        },
+        dismissButton = {
+            CartoonButton(
+                text = "取消",
+                containerColor = CrateColors.KraftPaperSurface,
+                shadowOffset = 2.dp,
+                onClick = onDismiss
+            )
+        }
+    )
 }

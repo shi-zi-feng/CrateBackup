@@ -200,6 +200,8 @@ class SettingsRepository(private val context: Context) {
     /**
      * 持久化定时自动增量备份策略配置。
      *
+     * 对保留份数、执行小时与执行分钟做范围钳制，确保落盘数据始终合法。
+     *
      * @param config 新的定时备份策略配置。
      */
     suspend fun updateScheduleConfig(config: ScheduleBackupConfig) {
@@ -209,6 +211,8 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_SCHEDULE_WIFI] = config.requireWifi
             prefs[KEY_SCHEDULE_NIGHT_ONLY] = config.nightOnly
             prefs[KEY_SCHEDULE_MAX_RETAINED] = config.maxRetainedSnapshots.coerceIn(1, 50)
+            prefs[KEY_SCHEDULE_HOUR] = config.scheduledHour.coerceIn(0, 23)
+            prefs[KEY_SCHEDULE_MINUTE] = config.scheduledMinute.coerceIn(0, 59)
         }
     }
 
@@ -365,7 +369,11 @@ class SettingsRepository(private val context: Context) {
             requireCharging = prefs[KEY_SCHEDULE_CHARGING] ?: true,
             requireWifi = prefs[KEY_SCHEDULE_WIFI] ?: true,
             nightOnly = prefs[KEY_SCHEDULE_NIGHT_ONLY] ?: true,
-            maxRetainedSnapshots = (prefs[KEY_SCHEDULE_MAX_RETAINED] ?: 5).coerceIn(1, 50)
+            maxRetainedSnapshots = (prefs[KEY_SCHEDULE_MAX_RETAINED] ?: 5).coerceIn(1, 50),
+            scheduledHour = (prefs[KEY_SCHEDULE_HOUR] ?: ScheduleBackupConfig.DEFAULT_SCHEDULED_HOUR)
+                .coerceIn(0, 23),
+            scheduledMinute = (prefs[KEY_SCHEDULE_MINUTE] ?: ScheduleBackupConfig.DEFAULT_SCHEDULED_MINUTE)
+                .coerceIn(0, 59)
         )
 
         val keepAliveConfig = KeepAliveConfig(
@@ -415,6 +423,8 @@ class SettingsRepository(private val context: Context) {
         private val KEY_SCHEDULE_WIFI = booleanPreferencesKey("schedule_wifi")
         private val KEY_SCHEDULE_NIGHT_ONLY = booleanPreferencesKey("schedule_night_only")
         private val KEY_SCHEDULE_MAX_RETAINED = intPreferencesKey("schedule_max_retained")
+        private val KEY_SCHEDULE_HOUR = intPreferencesKey("schedule_hour")
+        private val KEY_SCHEDULE_MINUTE = intPreferencesKey("schedule_minute")
         private val KEY_KEEP_ALIVE_ENABLED = booleanPreferencesKey("keep_alive_enabled")
         private val KEY_CLOUD_PROTOCOL = stringPreferencesKey("cloud_protocol")
         private val KEY_CLOUD_HOST = stringPreferencesKey("cloud_host")
