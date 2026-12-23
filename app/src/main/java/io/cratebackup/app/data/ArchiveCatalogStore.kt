@@ -152,6 +152,45 @@ class ArchiveCatalogStore(private val indexFile: File) {
         }
 
     /**
+     * 批量从索引中移除满足给定 ID 集合的记录，并原子落盘。
+     *
+     * @param archiveIds 待移除的归档 ID 集合。
+     * @return 更新后的完整倒序归档列表。
+     */
+    suspend fun removeRecords(archiveIds: Set<String>): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val previous = readRecordsUnsafe()
+                val updated = if (archiveIds.isEmpty()) {
+                    previous
+                } else {
+                    previous.filterNot { it.id in archiveIds }
+                }.sortedByDescending { it.createdAtEpochMs }
+                if (updated.size != previous.size) {
+                    writeRecordsUnsafe(updated)
+                }
+                updated
+            }
+        }
+
+    /**
+     * 对索引中的全部归档记录执行逻辑去重，清理因 SAF 镜像重复导入产生的双份条目，并仅在存在重复时原子回写磁盘。
+     *
+     * @return 去重后的完整倒序归档列表。
+     */
+    suspend fun deduplicateRecords(): List<ArchiveRecord> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                val previous = readRecordsUnsafe()
+                val (deduped, removedIds) = ArchiveImportSupport.deduplicateRecords(previous)
+                if (removedIds.isNotEmpty()) {
+                    writeRecordsUnsafe(deduped)
+                }
+                deduped
+            }
+        }
+
+    /**
      * 在已持有 [mutex] 锁的前提下读取并反序列化索引文件。
      *
      * @return 索引中的全部记录；文件不存在或损坏时安全返回空列表。

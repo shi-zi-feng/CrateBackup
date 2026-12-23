@@ -1,12 +1,15 @@
 package io.cratebackup.app.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.data.ArchiveImportSupport
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.DualTrackBackupScheduler
@@ -530,17 +533,37 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val records = if (transferInProgress) {
                 catalogStore.loadRecords(pruneMissing = true)
             } else {
+                // 优先扫描本地备份目录，确保本地主归档先于 SAF 缓存副本进入索引，避免产生双份记录。
+                pipelineRepository.importUnindexedArchives(
+                    directory = File(settings.backupDirPath),
+                    passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+                )
+                val currentRecords = catalogStore.loadRecords(pruneMissing = true)
                 // Root 直写外置卷时，归档已在目标卷就地登记；跳过 SAF 复制导入避免产生双份大文件与重复索引。
                 val rootDirectSameDir = settings.mode == BackupMode.ROOT &&
                     RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
                     !settings.backupDirTreeUri.isNullOrBlank() &&
                     RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath
-                if (!rootDirectSameDir) {
+                if (!rootDirectSameDir && !settings.backupDirTreeUri.isNullOrBlank()) {
+                    val safCacheRoot = File(
+                        getApplication<Application>().filesDir,
+                        ArchiveImportSupport.SAF_CACHE_DIR_NAME
+                    )
                     val importedSafArchives = safMirrorHelper.importArchivesFromTree(
                         treeUriString = settings.backupDirTreeUri,
-                        importRoot = File(getApplication<Application>().filesDir, "saf_archive_cache")
+                        importRoot = safCacheRoot,
+                        shouldSkip = { name, sizeBytes ->
+                            // 仅在本地/Root 主记录已覆盖该文件名与字节数时跳过复制与导入，
+                            // 既消除重复条目，又避免无意义的 GB 级缓存拷贝。
+                            ArchiveImportSupport.matchesExistingRecord(
+                                fileName = name,
+                                fileSizeBytes = sizeBytes,
+                                existingRecords = currentRecords,
+                                preferNonSafCache = true
+                            )
+                        }
                     )
-                    val knownPaths = catalogStore.loadRecords(pruneMissing = false)
+                    val knownPaths = currentRecords
                         .mapTo(HashSet()) { record ->
                             runCatching { File(record.archivePath).canonicalPath }
                                 .getOrDefault(record.archivePath)
@@ -556,10 +579,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             )
                         }
                 }
-                pipelineRepository.importUnindexedArchives(
-                    directory = File(settings.backupDirPath),
-                    passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-                )
+                // 自动清理旧版本已落盘的 SAF 镜像重复条目，并剔除失效路径。
+                catalogStore.deduplicateRecords()
+                    .let { catalogStore.loadRecords(pruneMissing = true) }
             }
             updateArchivesState(records, failureStore.loadRecords())
         }
@@ -2402,6 +2424,47 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             )
             settingsRepository.updateBackupDirectory(resolvedDirPath ?: dirPath, treeUri)
             _uiState.update { it.copy(toastMessage = "已更新备份输出目录") }
+        }
+    }
+
+    /**
+     * 恢复默认本地备份目录：释放旧的 SAF 持久化目录授权，清除 SAF 配置与私有缓存副本，
+     * 并移除索引中仅指向 SAF 缓存的过期条目，保留全部本地归档不受影响。
+     *
+     * 权限释放失败（例如授权已被系统回收）时安全降级继续重置偏好；文件与索引清理在 IO 调度器执行。
+     *
+     * @return 无返回值；完成后通过 [CrateBackupUiState.toastMessage] 反馈结果。
+     */
+    fun resetBackupDirectoryToDefault() {
+        viewModelScope.launch {
+            val previousTreeUri = _uiState.value.settings.backupDirTreeUri
+            if (!previousTreeUri.isNullOrBlank()) {
+                runCatching {
+                    val uri = Uri.parse(previousTreeUri)
+                    getApplication<Application>().contentResolver.releasePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                }
+            }
+            settingsRepository.resetBackupDirectoryToDefault()
+            withContext(Dispatchers.IO) {
+                val safCacheRoot = File(
+                    getApplication<Application>().filesDir,
+                    ArchiveImportSupport.SAF_CACHE_DIR_NAME
+                )
+                if (safCacheRoot.exists()) {
+                    runCatching { safCacheRoot.deleteRecursively() }
+                }
+                val staleSafIds = catalogStore.loadRecords(pruneMissing = false)
+                    .filter { ArchiveImportSupport.isSafCachePath(it.archivePath) }
+                    .mapTo(HashSet()) { it.id }
+                if (staleSafIds.isNotEmpty()) {
+                    catalogStore.removeRecords(staleSafIds)
+                }
+            }
+            refreshArchives()
+            _uiState.update { it.copy(toastMessage = "已恢复默认备份目录") }
         }
     }
 

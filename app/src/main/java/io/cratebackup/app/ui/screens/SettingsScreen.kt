@@ -146,6 +146,7 @@ import kotlinx.coroutines.launch
  * @param onUpdateKeepAliveEnabled 切换后台保活守护通知回调。
  * @param onUpdateIncludeSystemApps 切换是否显示系统应用回调。
  * @param onUpdateBackupDirectory 更新备份目录与 SAF Tree URI 回调。
+ * @param onResetBackupDirectoryToDefault 恢复默认备份目录并清理 SAF 授权/缓存回调。
  * @param onOpenTransferHub 打开局域网互传 / FTP / 性能压测实验室回调。
  * @return 设置页 Compose 内容；备份目录选取通过参数回调交由上层处理。
  */
@@ -171,7 +172,8 @@ fun SettingsScreen(
     onUpdateIncludeSystemApps: (Boolean) -> Unit,
     onUpdateBackupDirectory: (dirPath: String, treeUri: String?) -> Unit,
     onOpenTransferHub: () -> Unit,
-    onUpdateShowMediaThumbnailsInAnimation: (Boolean) -> Unit = {}
+    onUpdateShowMediaThumbnailsInAnimation: (Boolean) -> Unit = {},
+    onResetBackupDirectoryToDefault: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
@@ -538,6 +540,14 @@ fun SettingsScreen(
                         SettingsGroupDivider()
 
                         // 3.5 本地备份目录与 SAF 归档来源选择器。
+                        val defaultDirPath = remember(context) {
+                            (context.getExternalFilesDir("CrateBackups")
+                                ?: java.io.File(context.filesDir, "CrateBackups")).absolutePath
+                        }
+                        val hasCustomSafUri = !settings.backupDirTreeUri.isNullOrBlank()
+                        val isCustomLocalDir = settings.backupDirPath.isNotBlank() &&
+                            settings.backupDirPath != defaultDirPath
+                        val isUsingCustomDir = hasCustomSafUri || isCustomLocalDir
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
                                 text = "备份目录与 SAF 导入/镜像",
@@ -545,23 +555,49 @@ fun SettingsScreen(
                                 color = scheme.onSurface
                             )
                             Text(
-                                text = settings.backupDirTreeUri ?: settings.backupDirPath.ifBlank {
-                                    "默认应用外部专属归档目录"
+                                text = when {
+                                    hasCustomSafUri -> "当前已配置 SAF 外部目录：${settings.backupDirTreeUri}"
+                                    isCustomLocalDir -> "当前自定义目录：${settings.backupDirPath}"
+                                    else -> "当前使用默认目录：${settings.backupDirPath.ifBlank { defaultDirPath }}"
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = scheme.onSurfaceVariant,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            CartoonButton(
-                                text = "选择备份或恢复目录",
-                                leadingIcon = Icons.Rounded.FolderOpen,
-                                containerColor = CrateColors.KraftPaperSurface,
-                                shadowOffset = 2.dp,
-                                onClick = { dirPicker.launch(null) }
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CartoonButton(
+                                    text = "选择目录",
+                                    leadingIcon = Icons.Rounded.FolderOpen,
+                                    containerColor = CrateColors.KraftPaperSurface,
+                                    shadowOffset = 2.dp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { dirPicker.launch(null) }
+                                )
+                                CartoonButton(
+                                    text = "恢复默认目录",
+                                    leadingIcon = Icons.Rounded.Refresh,
+                                    containerColor = if (isUsingCustomDir) {
+                                        scheme.secondaryContainer
+                                    } else {
+                                        scheme.surfaceVariant
+                                    },
+                                    contentColor = if (isUsingCustomDir) {
+                                        scheme.onSecondaryContainer
+                                    } else {
+                                        scheme.onSurfaceVariant
+                                    },
+                                    enabled = isUsingCustomDir,
+                                    shadowOffset = 2.dp,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = onResetBackupDirectoryToDefault
+                                )
+                            }
                             Text(
-                                text = "卸载重装后，Android 会清除目录授权。重新选择原备份文件夹，应用会自动扫描其中的 .cbak 归档。",
+                                text = "卸载重装后，Android 会清除目录授权。重新选择原备份文件夹，应用会自动扫描其中的 .cbak 归档；点击「恢复默认目录」会释放 SAF 授权并清理缓存副本，不删除已有本地备份。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = scheme.onSurfaceVariant
                             )

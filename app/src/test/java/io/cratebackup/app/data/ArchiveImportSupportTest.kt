@@ -221,6 +221,204 @@ class ArchiveImportSupportTest {
         assertTrue(importedRecords.all { it.sessionLabel == "跨设备导入批次" })
     }
 
+    /**
+     * 验证 `isSafCachePath` 能准确识别 POSIX 与 Windows 分隔符下的 SAF 私有缓存路径，且不误判普通备份目录。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun isSafCachePath_distinguishesSafCacheFromPrimaryDirectories() {
+        assertTrue(
+            ArchiveImportSupport.isSafCachePath(
+                "/data/user/0/io.cratebackup.app/files/saf_archive_cache/abc123/demo.cbak"
+            )
+        )
+        assertTrue(
+            ArchiveImportSupport.isSafCachePath(
+                "C:\\app\\files\\saf_archive_cache\\abc123\\demo.cbak"
+            )
+        )
+        assertTrue(
+            !ArchiveImportSupport.isSafCachePath(
+                "/storage/emulated/0/Android/data/io.cratebackup.app/files/CrateBackups/demo.cbak"
+            )
+        )
+    }
+
+    /**
+     * 验证 `matchesExistingRecord` 仅在本地主记录已覆盖相同文件名与正数体积时跳过 SAF 重复复制，
+     * 避免遗漏不同大小或尚无本地主记录的归档。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun matchesExistingRecord_skipsOnlyWhenNonSafPrimaryMatchesNameAndSize() {
+        val localRecord = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_com.example.demo_1",
+            packageName = "com.example.demo",
+            appName = "演示应用",
+            versionName = "1.0",
+            backupMode = BackupMode.NON_ROOT,
+            archivePath = "/sdcard/CrateBackups/demo.cbak",
+            archiveSizeBytes = 1024L,
+            blake3Hash = "hash-1",
+            encrypted = false,
+            createdAtEpochMs = 1_765_000_000_000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            verifiedState = VerifyState.VALID
+        )
+        val safOnlyRecord = localRecord.copy(
+            id = "import_saf_only",
+            archivePath = "/data/user/0/io.cratebackup.app/files/saf_archive_cache/tree1/saf_only.cbak",
+            archiveSizeBytes = 2048L
+        )
+        val existing = listOf(localRecord, safOnlyRecord)
+
+        assertTrue(ArchiveImportSupport.matchesExistingRecord("demo.cbak", 1024L, existing))
+        assertTrue(!ArchiveImportSupport.matchesExistingRecord("demo.cbak", 2048L, existing))
+        assertTrue(!ArchiveImportSupport.matchesExistingRecord("saf_only.cbak", 2048L, existing))
+        assertTrue(!ArchiveImportSupport.matchesExistingRecord("demo.cbak", 0L, existing))
+    }
+
+    /**
+     * 验证逻辑去重会将本地完好主记录与损坏的 SAF 镜像缓存副本合并为单一记录，
+     * 并保留原有备注与锁定状态，防止查看备份时出现双份且其一校验异常。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun deduplicateRecords_keepsValidPrimaryAndMergesMetadata() = kotlinx.coroutines.test.runTest {
+        val primary = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_com.example.demo_1",
+            packageName = "com.example.demo",
+            appName = "演示应用",
+            versionName = "2.4.1",
+            backupMode = BackupMode.SHIZUKU,
+            archivePath = "/sdcard/CrateBackups/com.example.demo_v2.4.1_20261223_120000.cbak",
+            archiveSizeBytes = 4096L,
+            blake3Hash = "same-blake3",
+            encrypted = false,
+            createdAtEpochMs = 1_765_000_000_000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            verifiedState = VerifyState.VALID,
+            note = "",
+            isLocked = false
+        )
+        val corruptedSafDuplicate = primary.copy(
+            id = "import_duplicate_uuid",
+            archivePath = "/data/user/0/io.cratebackup.app/files/saf_archive_cache/deadbeef/com.example.demo_v2.4.1_20261223_120000.cbak",
+            verifiedState = VerifyState.CORRUPTED,
+            note = "重要备份",
+            isLocked = true
+        )
+        val otherApp = primary.copy(
+            id = "u0_com.example.other_2",
+            packageName = "com.example.other",
+            appName = "另一个应用",
+            archivePath = "/sdcard/CrateBackups/com.example.other_v1.0_20261223_120500.cbak",
+            archiveSizeBytes = 8192L,
+            blake3Hash = "other-blake3",
+            createdAtEpochMs = 1_765_000_300_000L
+        )
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "dedup_catalog.json"))
+        store.upsertRecord(corruptedSafDuplicate)
+        store.upsertRecord(primary)
+        store.upsertRecord(otherApp)
+
+        val deduped = store.deduplicateRecords()
+        assertEquals(2, deduped.size)
+        val keptDemo = deduped.first { it.packageName == "com.example.demo" }
+        assertEquals(primary.id, keptDemo.id)
+        assertEquals(VerifyState.VALID, keptDemo.verifiedState)
+        assertEquals("重要备份", keptDemo.note)
+        assertTrue(keptDemo.isLocked)
+
+        val reloaded = store.loadRecords(pruneMissing = false)
+        assertEquals(2, reloaded.size)
+    }
+
+    /**
+     * 验证恢复默认备份目录时的清理语义：仅移除索引中指向 SAF 缓存的过期记录，
+     * 保留全部本地主备份记录不被误删。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun removeRecords_removesOnlyStaleSafCacheEntriesAndKeepsLocalRecords() = kotlinx.coroutines.test.runTest {
+        val local = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_com.example.local_1",
+            packageName = "com.example.local",
+            appName = "本地应用",
+            versionName = "1.0",
+            backupMode = BackupMode.NON_ROOT,
+            archivePath = "/sdcard/CrateBackups/local.cbak",
+            archiveSizeBytes = 1024L,
+            blake3Hash = "local-hash",
+            encrypted = false,
+            createdAtEpochMs = 1_765_000_000_000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            verifiedState = VerifyState.VALID
+        )
+        val safCached = local.copy(
+            id = "import_saf_cached",
+            packageName = "com.example.safonly",
+            appName = "SAF 缓存应用",
+            archivePath = "/data/user/0/io.cratebackup.app/files/saf_archive_cache/abc/saf.cbak",
+            blake3Hash = "saf-hash"
+        )
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "reset_catalog.json"))
+        store.upsertRecord(local)
+        store.upsertRecord(safCached)
+
+        val staleIds = store.loadRecords(pruneMissing = false)
+            .filter { ArchiveImportSupport.isSafCachePath(it.archivePath) }
+            .mapTo(HashSet()) { it.id }
+        val remaining = store.removeRecords(staleIds)
+
+        assertEquals(1, remaining.size)
+        assertEquals(local.id, remaining.single().id)
+    }
+
+    /**
+     * 验证 `importArchiveFile` 遇到 SAF 缓存镜像重复时不写入双份记录，
+     * 且当本地主归档后到时会自动取代对应的 SAF 缓存记录。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun importArchiveFile_prefersLocalPrimaryOverSafCacheMirror() = kotlinx.coroutines.test.runTest {
+        val localDir = temporaryFolder.newFolder("local_primary")
+        val safCacheDir = File(temporaryFolder.newFolder("app_files"), "saf_archive_cache/tree_hash").apply {
+            mkdirs()
+        }
+        val fileName = "com.example.demo_v2.4.1_20261223_120000.cbak"
+        val localArchive = File(localDir, fileName).apply { writeBytes(ByteArray(64)) }
+        val safArchive = File(safCacheDir, fileName).apply { writeBytes(ByteArray(64)) }
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "saf_dedup_catalog.json"))
+        val repo = BackupPipelineRepository(
+            workCacheDir = temporaryFolder.newFolder("saf_dedup_work"),
+            nativeEngine = FakeImportNativeEngine(),
+            rootShellHelper = io.cratebackup.app.data.RootShellHelper(),
+            catalogStore = store
+        )
+
+        // 先导入 SAF 缓存副本，再导入本地主归档：应由本地主归档取代 SAF 缓存记录。
+        val safRecord = repo.importArchiveFile(safArchive)
+        assertTrue(safRecord != null)
+        assertEquals(1, store.loadRecords(pruneMissing = false).size)
+
+        val localRecord = repo.importArchiveFile(localArchive)
+        assertTrue(localRecord != null)
+        val afterLocal = store.loadRecords(pruneMissing = false)
+        assertEquals(1, afterLocal.size)
+        assertTrue(!ArchiveImportSupport.isSafCachePath(afterLocal.single().archivePath))
+
+        // 再次导入 SAF 缓存副本：应直接复用已有本地主记录，不产生重复条目。
+        val repeatedSaf = repo.importArchiveFile(safArchive)
+        assertEquals(afterLocal.single().id, repeatedSaf?.id)
+        assertEquals(1, store.loadRecords(pruneMissing = false).size)
+    }
+
     /** 为目录导入测试提供确定性的归档校验结果，避免依赖 JNI 文件内容。 */
     private class FakeImportNativeEngine : io.cratebackup.app.nativebridge.BackupNativeEngine by
         io.cratebackup.app.nativebridge.DefaultRustNativeEngine() {

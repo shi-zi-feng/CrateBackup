@@ -175,7 +175,8 @@ class BackupPipelineRepository(
                     return@withLock null
                 }
                 val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
-                val existing = catalogStore.loadRecords(pruneMissing = false).firstOrNull { record ->
+                val existingRecords = catalogStore.loadRecords(pruneMissing = false)
+                val existing = existingRecords.firstOrNull { record ->
                     runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath) == canonicalPath
                 }
                 val verification = nativeEngine.verifyArchive(
@@ -185,12 +186,25 @@ class BackupPipelineRepository(
                 )
                 val importedRecord = ArchiveImportSupport.createRecord(file, verification)
                     ?: return@withLock null
+                val incomingIsSafCache = ArchiveImportSupport.isSafCachePath(canonicalPath)
+                // 检查逻辑重复（例如本地主归档与 saf_archive_cache 镜像副本），避免同一份备份在索引中出现双份记录。
+                val logicalDup = existingRecords.firstOrNull { record ->
+                    record.id != existing?.id &&
+                        ArchiveImportSupport.isLogicalDuplicate(record, importedRecord)
+                }
+                if (incomingIsSafCache && logicalDup != null && !ArchiveImportSupport.isSafCachePath(logicalDup.archivePath)) {
+                    return@withLock logicalDup
+                }
                 val record = importedRecord.copy(
                     id = existing?.id ?: importedRecord.id,
-                    note = existing?.note.orEmpty(),
-                    isLocked = existing?.isLocked ?: false
+                    note = existing?.note?.ifBlank { logicalDup?.note.orEmpty() } ?: logicalDup?.note.orEmpty(),
+                    isLocked = (existing?.isLocked ?: false) || (logicalDup?.isLocked ?: false)
                 )
                 catalogStore.upsertRecord(record)
+                if (!incomingIsSafCache && logicalDup != null && ArchiveImportSupport.isSafCachePath(logicalDup.archivePath)) {
+                    // 本地主归档已接管索引时，移除对应的 saf_archive_cache 冗余副本记录。
+                    catalogStore.removeRecord(logicalDup.id)
+                }
                 record
             }
         }

@@ -340,6 +340,7 @@ fun CrateBackupApp(
                                                 onUpdateKeepAliveEnabled = viewModel::updateKeepAliveConfig,
                                                 onUpdateIncludeSystemApps = viewModel::updateIncludeSystemApps,
                                                 onUpdateBackupDirectory = viewModel::updateBackupDirectory,
+                                                onResetBackupDirectoryToDefault = viewModel::resetBackupDirectoryToDefault,
                                                 onOpenTransferHub = {
                                                     subFlow = SubFlowRoute.TRANSFER_HUB
                                                 }

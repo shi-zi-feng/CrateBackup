@@ -291,6 +291,23 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * 将备份输出目录恢复为应用默认本地目录，并清除已保存的 SAF 目录树 URI 配置。
+     *
+     * 本方法仅修改 DataStore 偏好设置，不删除任何本地或外部目录中的已有归档文件；
+     * 持久化 URI 权限的释放由上层 ViewModel 通过 `ContentResolver` 负责。
+     *
+     * @return 恢复后的默认备份目录绝对路径。
+     */
+    suspend fun resetBackupDirectoryToDefault(): String {
+        val defaultPath = defaultBackupDirPath()
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_BACKUP_DIR_PATH] = defaultPath
+            prefs.remove(KEY_BACKUP_DIR_TREE_URI)
+        }
+        return defaultPath
+    }
+
+    /**
      * 将 DataStore [Preferences] 映射为不可变的领域配置模型 [BackupSettings]。
      *
      * @param prefs 原始偏好键值对。
