@@ -29,6 +29,7 @@ import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveBrowserUiState
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
@@ -882,11 +883,25 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val backup = state.activeBackup
             val completedCount = backup.completedPackages.size
             val failedCount = backup.failedPackages.size
+            // 从当前失败映射与已知应用/历史记录解析可读应用名，让通知栏直接提示失败软件。
+            val failedAppSummary = if (failedCount > 0) {
+                val knownAppsByKey = state.apps.associateBy { it.appKey }
+                val failedRecords = BackupFailureDetails.mapActiveFailuresToRecords(
+                    failedPackages = backup.failedPackages,
+                    knownApps = knownAppsByKey,
+                    persistedFailures = state.backupFailures,
+                    backupMode = state.settings.mode
+                )
+                BackupFailureDetails.buildFailureSummaryText(failedRecords.map { it.appName })
+            } else {
+                ""
+            }
+            val failedSuffix = if (failedAppSummary.isNotEmpty()) " · $failedAppSummary" else ""
             val statusText = when (backup.stage) {
-                BackupStage.COMPLETED -> "备份完成：成功 $completedCount 个，失败 $failedCount 个"
-                BackupStage.FAILED -> "备份失败：成功 $completedCount 个，失败 $failedCount 个" +
+                BackupStage.COMPLETED -> "备份完成：成功 $completedCount 个，失败 $failedCount 个$failedSuffix"
+                BackupStage.FAILED -> "备份失败：成功 $completedCount 个，失败 $failedCount 个$failedSuffix" +
                     backup.statusMessage.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                BackupStage.CANCELLED -> "备份已取消：成功 $completedCount 个，失败 $failedCount 个" +
+                BackupStage.CANCELLED -> "备份已取消：成功 $completedCount 个，失败 $failedCount 个$failedSuffix" +
                     backup.statusMessage.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 else -> backup.statusMessage.ifBlank { "备份任务已结束" }
             }
@@ -1059,7 +1074,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     userLabel: String,
                     reason: String
                 ) {
-                    val safeReason = reason.ifBlank { "未知错误" }
+                    val safeReason = BackupFailureDetails.sanitizeFailureReason(reason)
                     failed[appKey] = safeReason
                     completed.remove(appKey)
                     inProgressFractions.remove(appKey)
@@ -4563,18 +4578,14 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             return batches
         }
 
-        fun possibleCauseFor(reason: String): String {
-            val value = reason.lowercase(Locale.ROOT)
-            return when {
-                value.contains("no space") || value.contains("空间不足") || value.contains("enospc") -> "备份目录或暂存目录空间不足，请清理空间后重试。"
-                value.contains("permission") || value.contains("denied") || value.contains("权限") || value.contains("eacces") -> "可能未授予 Root、Shizuku 或目录访问权限，请检查授权。"
-                value.contains("password") || value.contains("passphrase") || value.contains("口令") || value.contains("decrypt") -> "加密口令不正确或当前加密设置不可用，请检查口令。"
-                value.contains("not found") || value.contains("no such file") || value.contains("未能采集") || value.contains("不存在") -> "应用可能已卸载、数据目录不可读，或本次未选择可访问的备份内容。"
-                value.contains("timeout") || value.contains("超时") -> "文件访问、Root 命令或外部存储响应超时，请检查设备负载与存储连接。"
-                value.contains("native") || value.contains("原生") || value.contains("rust") -> "原生备份引擎加载或执行失败，请检查安装包是否与设备架构匹配。"
-                else -> "可能由目录访问失败、存储空间不足或应用数据变化引起，请按错误信息检查后重试。"
-            }
-        }
+        /**
+         * 根据失败原因推断面向用户的排查建议，委托给 [BackupFailureDetails.possibleCauseForReason] 以保持前后台规则一致。
+         *
+         * @param reason 失败原因文本。
+         * @return 排查建议文案。
+         */
+        fun possibleCauseFor(reason: String): String =
+            BackupFailureDetails.possibleCauseForReason(reason)
 
         /**
          * 为无 `sessionId` 的旧版归档计算按天分桶键（`legacy_yyyyMMdd`）。

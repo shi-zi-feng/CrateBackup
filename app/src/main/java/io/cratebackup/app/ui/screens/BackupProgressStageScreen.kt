@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
@@ -72,6 +73,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.ExtendedVisualFrame
@@ -82,6 +84,7 @@ import io.cratebackup.app.ui.animation.ChoreographyItem
 import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
 import io.cratebackup.app.ui.animation.FAST_LANE_SIZE_THRESHOLD_BYTES
 import io.cratebackup.app.ui.components.AppIconImage
+import io.cratebackup.app.ui.components.BackupFailureDetailDialog
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -275,12 +278,43 @@ fun BackupProgressStageScreen(
     var visualActiveKey by remember { mutableStateOf<String?>(null) }
     var visualCompletedCount by remember { mutableIntStateOf(0) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var showFailureDetailsDialog by remember { mutableStateOf(false) }
 
     val carouselState = rememberLazyListState()
     val highlightKey = visualActiveKey ?: uiState.activeBackupMainKey ?: active.currentApp?.appKey
     val totalCount = batchEntries.size.coerceAtLeast(active.totalApps)
     val failedCount = active.failedPackages.size
     val backendSucceededCount = active.completedPackages.size
+
+    // 将当前批次失败映射组装为完整明细列表（优先复用已持久化记录以保留准确时间戳与空间信息）。
+    val activeFailureRecords = remember(
+        active.failedPackages,
+        batchEntries,
+        uiState.backupFailures,
+        uiState.settings.mode
+    ) {
+        if (active.failedPackages.isEmpty()) {
+            emptyList()
+        } else {
+            val knownApps = batchEntries.mapNotNull { entry -> entry.app?.let { entry.key to it } }.toMap()
+            val knownLabels = batchEntries.associate { it.key to it.label }
+            BackupFailureDetails.mapActiveFailuresToRecords(
+                failedPackages = active.failedPackages,
+                knownApps = knownApps,
+                knownLabels = knownLabels,
+                persistedFailures = uiState.backupFailures,
+                backupMode = uiState.settings.mode
+            )
+        }
+    }
+
+    if (showFailureDetailsDialog) {
+        BackupFailureDetailDialog(
+            title = "失败应用明细",
+            failures = activeFailureRecords,
+            onDismiss = { showFailureDetailsDialog = false }
+        )
+    }
 
     // 仅在视觉聚焦键或队列数量变化时平滑滚动至对应卡片，避免高频取消滚动动画。
     LaunchedEffect(highlightKey, batchEntries.size) {
@@ -325,7 +359,7 @@ fun BackupProgressStageScreen(
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
                 )
             }
-            // 统一计数口径：「已封箱」仅统计成功项，存在失败时明确标注「失败 N」，与底部后台进度保持一致。
+            // 统一计数口径：「已封箱」仅统计成功项，存在失败时明确标注「失败 N」并支持点击查看明细。
             val sealedText = if (failedCount > 0) {
                 "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount · 失败 $failedCount"
             } else {
@@ -333,7 +367,18 @@ fun BackupProgressStageScreen(
             }
             CartoonChip(
                 text = sealedText,
-                containerColor = CrateColors.KraftPaperSurface
+                icon = if (failedCount > 0) Icons.Rounded.ErrorOutline else null,
+                containerColor = if (failedCount > 0) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    CrateColors.KraftPaperSurface
+                },
+                contentColor = if (failedCount > 0) {
+                    MaterialTheme.colorScheme.onErrorContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                onClick = if (failedCount > 0) ({ showFailureDetailsDialog = true }) else null
             )
         }
 
@@ -479,6 +524,18 @@ fun BackupProgressStageScreen(
                         ),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                if (failedCount > 0) {
+                    val scheme = MaterialTheme.colorScheme
+                    CartoonButton(
+                        text = "查看失败应用明细 ($failedCount)",
+                        leadingIcon = Icons.Rounded.ErrorOutline,
+                        containerColor = scheme.errorContainer,
+                        contentColor = scheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { showFailureDetailsDialog = true }
                     )
                 }
 
@@ -646,7 +703,24 @@ private fun StageQueueAppCard(
                 )
             }
 
-            if (isCompleted) {
+            if (isFailed) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error)
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = "备份失败",
+                        tint = MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            } else if (isCompleted) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)

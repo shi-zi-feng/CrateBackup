@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
@@ -45,6 +46,7 @@ import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.ui.components.AppIconImage
+import io.cratebackup.app.ui.components.BackupFailureDetailDialog
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -154,6 +156,17 @@ fun ArchiveVaultScreen(
 ) {
     var pendingVerifySession by remember { mutableStateOf<BackupSession?>(null) }
     var deleteConfirmSession by remember { mutableStateOf<BackupSession?>(null) }
+    var failureDetailSession by remember { mutableStateOf<BackupSession?>(null) }
+
+    // 批次失败应用明细弹窗，无需进入恢复选择页即可直接查看未备份成功的软件与原因。
+    val failureTarget = failureDetailSession
+    if (failureTarget != null) {
+        BackupFailureDetailDialog(
+            title = "${failureTarget.label} · 失败明细",
+            failures = failureTarget.failedApps,
+            onDismiss = { failureDetailSession = null }
+        )
+    }
 
     // 加密批次校验口令弹窗。
     val verifyTarget = pendingVerifySession
@@ -325,6 +338,7 @@ fun ArchiveVaultScreen(
                                     onVerifySession(session.sessionId, null)
                                 }
                             },
+                            onViewFailuresClick = { failureDetailSession = session },
                             onDeleteClick = { deleteConfirmSession = session }
                         )
                     }
@@ -340,6 +354,7 @@ fun ArchiveVaultScreen(
  * @param session 备份批次聚合模型。
  * @param onOpenClick 点击打开批次进入恢复应用选择页回调。
  * @param onVerifyClick 点击批量 BLAKE3 校验回调。
+ * @param onViewFailuresClick 点击查看该批次失败应用明细弹窗回调。
  * @param onDeleteClick 点击删除批次回调。
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -348,6 +363,7 @@ private fun BackupSessionCard(
     session: BackupSession,
     onOpenClick: () -> Unit,
     onVerifyClick: () -> Unit,
+    onViewFailuresClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
     // 单次遍历完成所有统计指标、预览切片与时间/容量文本格式化，彻底消除滑动重组期间的重复计算。
@@ -508,6 +524,16 @@ private fun BackupSessionCard(
                     CartoonChip(
                         text = if (summary.totalSkipped > 0) "增量 · 跳过 ${summary.totalSkipped} 项" else "增量",
                         containerColor = CrateColors.TapeAmber
+                    )
+                }
+                if (session.failedApps.isNotEmpty()) {
+                    val scheme = MaterialTheme.colorScheme
+                    CartoonChip(
+                        text = "失败 ${session.failedApps.size} 个 · 查看明细",
+                        icon = Icons.Rounded.ErrorOutline,
+                        containerColor = scheme.errorContainer,
+                        contentColor = scheme.onErrorContainer,
+                        onClick = onViewFailuresClick
                     )
                 }
                 if (summary.verifiedValidCount == session.archives.size && session.archives.isNotEmpty() && session.failedApps.isEmpty()) {

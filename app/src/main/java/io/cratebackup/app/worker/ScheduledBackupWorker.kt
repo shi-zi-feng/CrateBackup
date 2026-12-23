@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.RootShellHelper
@@ -12,6 +13,8 @@ import io.cratebackup.app.data.SafMirrorHelper
 import io.cratebackup.app.data.SettingsRepository
 import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupFailureDetails
+import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import io.cratebackup.app.nativebridge.RustBackupBridge
@@ -71,6 +74,10 @@ class ScheduledBackupWorker(
         val catalogStore = ArchiveCatalogStore(
             File(applicationContext.filesDir, CATALOG_FILE_NAME)
         )
+        // 与前台备份共用同一失败索引文件，确保定时/一键增量备份失败后可在纸箱仓库查看明细。
+        val failureStore = BackupFailureStore(
+            File(applicationContext.filesDir, FAILURES_FILE_NAME)
+        )
         val safMirrorHelper = SafMirrorHelper(applicationContext)
         val appScanner = InstalledAppScanner(applicationContext, rootShellHelper)
         val pipelineRepository = BackupPipelineRepository(
@@ -119,6 +126,7 @@ class ScheduledBackupWorker(
 
             val completed = LinkedHashSet<String>()
             val failed = LinkedHashMap<String, String>()
+            val failedNames = ArrayList<String>()
 
             targetApps.forEachIndexed { idx, app ->
                 if (isStopped) {
@@ -148,7 +156,29 @@ class ScheduledBackupWorker(
                 if (outcome.record != null) {
                     completed.add(app.appKey)
                 } else if (!outcome.cancelled && !outcome.error.isNullOrBlank()) {
-                    failed[app.appKey] = outcome.error
+                    val safeReason = BackupFailureDetails.sanitizeFailureReason(outcome.error)
+                    failed[app.appKey] = safeReason
+                    failedNames.add(app.appName)
+                    // 将单应用失败记录持久化到本地索引，写入异常仅记录日志而不中断后续应用的备份。
+                    runCatching {
+                        failureStore.upsert(
+                            BackupFailureRecord(
+                                appKey = app.appKey,
+                                packageName = app.packageName,
+                                appName = app.appName,
+                                userId = app.userId,
+                                userLabel = app.userLabel,
+                                sessionId = sessionId,
+                                sessionLabel = sessionLabel,
+                                createdAtEpochMs = System.currentTimeMillis(),
+                                backupMode = effectiveSettings.mode,
+                                reason = safeReason,
+                                possibleCause = BackupFailureDetails.possibleCauseForReason(safeReason)
+                            )
+                        )
+                    }.onFailure { err ->
+                        Log.w(TAG, "写入定时备份失败明细异常: ${err.javaClass.simpleName}")
+                    }
                 }
             }
 
@@ -160,9 +190,11 @@ class ScheduledBackupWorker(
                 backupDirPath = settings.backupDirPath
             )
 
+            val failedSummary = BackupFailureDetails.buildFailureSummaryText(failedNames)
+            val summarySuffix = if (failedSummary.isNotEmpty()) "（$failedSummary）" else ""
             Log.i(
                 TAG,
-                "后台自动增量备份完成：成功=${completed.size}，失败=${failed.size}，总目标=${targetApps.size}"
+                "后台自动增量备份完成：成功=${completed.size}，失败=${failed.size}，总目标=${targetApps.size}$summarySuffix"
             )
             return Result.success()
         } catch (t: Throwable) {
@@ -230,6 +262,8 @@ class ScheduledBackupWorker(
     companion object {
         private const val TAG = "CrateBackup.AutoWorker"
         private const val CATALOG_FILE_NAME = "cratebackup_catalog.json"
+        /** 与前台备份共享的失败明细索引文件名。 */
+        private const val FAILURES_FILE_NAME = "cratebackup_failures.json"
         private const val CDC_VAULT_DIR_NAME = "cdc_vault"
 
         /**

@@ -1,5 +1,6 @@
 package io.cratebackup.app.data
 
+import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import java.io.File
@@ -13,23 +14,61 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 独立于归档记录存储备份失败项，支持保留没有任何成功归档的批次失败记录。 */
+/**
+ * 独立于归档目录的备份失败明细 JSON 索引存储。
+ *
+ * 设计意图：
+ * - 允许保留“没有任何成功归档”的纯失败批次记录，避免失败信息随任务结束而丢失；
+ * - 全部读写在 [Dispatchers.IO] 与内部 [Mutex] 保护下执行，确保并发双轨打包时写入原子且不丢记录；
+ * - 文件读写显式指定 `UTF-8`（[Charsets.UTF_8]），并通过临时文件 + 原子替换避免半写入损坏。
+ *
+ * @property indexFile 失败索引 JSON 文件路径（通常位于 `filesDir/cratebackup_failures.json`）。
+ */
 class BackupFailureStore(private val indexFile: File) {
+    /** 保护索引文件读-改-写临界区的协程互斥锁。 */
     private val mutex = Mutex()
 
+    /**
+     * 读取全部已持久化的备份失败记录（按创建时间倒序排列）。
+     *
+     * @return 失败记录列表；文件不存在或内容损坏时安全降级为空列表。
+     */
     suspend fun loadRecords(): List<BackupFailureRecord> = withContext(Dispatchers.IO) {
         mutex.withLock { readRecordsUnsafe().sortedByDescending { it.createdAtEpochMs } }
     }
 
+    /**
+     * 新增或覆盖指定批次与应用的失败记录（按 `(sessionId, appKey)` 唯一去重），并原子落盘。
+     *
+     * 写入前统一对失败原因执行敏感信息脱敏，避免密码或令牌落入本地索引文件。
+     *
+     * @param record 待写入的备份失败记录。
+     * @return 更新后的完整失败记录列表（按创建时间倒序）。
+     */
     suspend fun upsert(record: BackupFailureRecord): List<BackupFailureRecord> = withContext(Dispatchers.IO) {
+        val sanitizedRecord = record.copy(
+            reason = BackupFailureDetails.sanitizeFailureReason(record.reason),
+            possibleCause = record.possibleCause.ifBlank {
+                BackupFailureDetails.possibleCauseForReason(record.reason)
+            }
+        )
         mutex.withLock {
             val records = readRecordsUnsafe().toMutableList()
-            val existing = records.indexOfFirst { it.sessionId == record.sessionId && it.appKey == record.appKey }
-            if (existing >= 0) records[existing] = record else records.add(record)
+            val existing = records.indexOfFirst {
+                it.sessionId == sanitizedRecord.sessionId && it.appKey == sanitizedRecord.appKey
+            }
+            if (existing >= 0) records[existing] = sanitizedRecord else records.add(sanitizedRecord)
             records.sortedByDescending { it.createdAtEpochMs }.also(::writeRecordsUnsafe)
         }
     }
 
+    /**
+     * 移除指定批次中单个应用的失败记录（例如用户重试成功后清理）。
+     *
+     * @param sessionId 备份批次唯一标识。
+     * @param appKey 应用唯一键（通常为 `userId:packageName`）。
+     * @return 清理后的完整失败记录列表（按创建时间倒序）。
+     */
     suspend fun remove(sessionId: String, appKey: String): List<BackupFailureRecord> = withContext(Dispatchers.IO) {
         mutex.withLock {
             val previous = readRecordsUnsafe()
@@ -40,6 +79,12 @@ class BackupFailureStore(private val indexFile: File) {
         }
     }
 
+    /**
+     * 移除指定批次的全部失败记录（例如用户在纸箱仓库中删除整批记录时调用）。
+     *
+     * @param sessionId 待删除的备份批次唯一标识。
+     * @return 清理后的完整失败记录列表（按创建时间倒序）。
+     */
     suspend fun removeSession(sessionId: String): List<BackupFailureRecord> = withContext(Dispatchers.IO) {
         mutex.withLock {
             val previous = readRecordsUnsafe()
@@ -50,6 +95,13 @@ class BackupFailureStore(private val indexFile: File) {
         }
     }
 
+    /**
+     * 在持有 [mutex] 的前提下读取并解析 JSON 失败索引文件。
+     *
+     * 对缺失字段与未知枚举值提供向后兼容默认值；文件解析失败时降级返回空列表，不阻塞主流程。
+     *
+     * @return 解析出的失败记录列表。
+     */
     private fun readRecordsUnsafe(): List<BackupFailureRecord> {
         if (!indexFile.isFile) return emptyList()
         return runCatching {
@@ -63,11 +115,12 @@ class BackupFailureStore(private val indexFile: File) {
                     val mode = runCatching {
                         BackupMode.valueOf(item.optString("backupMode", BackupMode.NON_ROOT.name))
                     }.getOrDefault(BackupMode.NON_ROOT)
+                    val packageName = item.optString("packageName", "")
                     add(
                         BackupFailureRecord(
                             appKey = appKey,
-                            packageName = item.optString("packageName", ""),
-                            appName = item.optString("appName", item.optString("packageName", "未知应用")),
+                            packageName = packageName,
+                            appName = item.optString("appName", packageName.ifBlank { "未知应用" }),
                             userId = item.optInt("userId", 0),
                             userLabel = item.optString("userLabel", "主空间"),
                             sessionId = sessionId,
@@ -83,6 +136,13 @@ class BackupFailureStore(private val indexFile: File) {
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * 在持有 [mutex] 的前提下将失败记录列表以 UTF-8 编码原子写入磁盘。
+     *
+     * 优先尝试 `ATOMIC_MOVE`，文件系统不支持时自动降级为 `REPLACE_EXISTING` 覆盖移动。
+     *
+     * @param records 待落盘的失败记录列表。
+     */
     private fun writeRecordsUnsafe(records: List<BackupFailureRecord>) {
         indexFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
         val array = JSONArray()
