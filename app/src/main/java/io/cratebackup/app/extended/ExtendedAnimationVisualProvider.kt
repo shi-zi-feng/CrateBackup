@@ -191,6 +191,19 @@ object ExtendedAnimationVisualProvider {
             isMedia = false,
             isVideo = false
         ),
+        ExtendedDataType.FILES to buildSpec(
+            type = ExtendedDataType.FILES,
+            badgeLabel = "文件",
+            accentColors = listOf(0xFFBA7433.toInt(), 0xFFE5B275.toInt(), 0xFFF4D39D.toInt(), 0xFF79542E.toInt()),
+            pattern = intArrayOf(
+                1, 1, 0, 0,
+                2, 2, 2, 2,
+                2, 1, 1, 2,
+                3, 3, 3, 3
+            ),
+            isMedia = false,
+            isVideo = false
+        ),
         ExtendedDataType.PHOTOS to buildSpec(
             type = ExtendedDataType.PHOTOS,
             badgeLabel = "照片",

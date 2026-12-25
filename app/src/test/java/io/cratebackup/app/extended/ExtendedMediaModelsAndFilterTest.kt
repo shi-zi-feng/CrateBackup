@@ -22,7 +22,7 @@ class ExtendedMediaModelsAndFilterTest {
 
     /**
      * 验证 [ExtendedDataType] 拆出 `PHOTOS` 与 `VIDEOS` 后，`selectableEntries` 过滤掉旧版 `PHOTOS_VIDEOS`，
-     * 同时历史兼容解析与展开工具保持 100% 向后兼容。
+     * 同时保留历史兼容解析和展开，并确认文件归档属于单独可选的扩展类型。
      *
      * 回归风险：旧版归档的 `PHOTOS_VIDEOS` 反序列化失败，或新建备份页面重复展示旧版合并卡片。
      */
@@ -31,13 +31,15 @@ class ExtendedMediaModelsAndFilterTest {
         val selectable = ExtendedDataType.selectableEntries
         assertTrue(ExtendedDataType.PHOTOS in selectable)
         assertTrue(ExtendedDataType.VIDEOS in selectable)
+        assertTrue(ExtendedDataType.FILES in selectable)
         assertFalse(ExtendedDataType.PHOTOS_VIDEOS in selectable)
-        assertEquals(9, selectable.size)
+        assertEquals(10, selectable.size)
 
         assertTrue(ExtendedDataType.PHOTOS_VIDEOS.isLegacyAlias)
         assertFalse(ExtendedDataType.PHOTOS.isLegacyAlias)
         assertTrue(ExtendedDataType.PHOTOS.isMediaType)
         assertTrue(ExtendedDataType.VIDEOS.isMediaType)
+        assertFalse(ExtendedDataType.FILES.isMediaType)
 
         assertEquals(
             listOf(ExtendedDataType.PHOTOS, ExtendedDataType.VIDEOS),

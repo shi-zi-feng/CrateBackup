@@ -81,6 +81,7 @@ import io.cratebackup.app.domain.MediaFolderBucket
 import io.cratebackup.app.domain.MediaKind
 import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.extended.ExtendedFileOperations
+import io.cratebackup.app.extended.UserFileBackup
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
@@ -130,6 +131,8 @@ fun ExtendedBackupScreen(
     var recordingsFolderName by remember {
         mutableStateOf(ExtendedDataSourceStore.displayName(context, ExtendedDataType.RECORDINGS).orEmpty())
     }
+    var showUserFilePicker by rememberSaveable { mutableStateOf(false) }
+    var userFileSelections by remember { mutableStateOf(UserFileBackup.selections(context)) }
 
     // 异步预计大小与相册文件夹扫描状态
     var estimates by remember { mutableStateOf<Map<ExtendedDataType, ExtendedDataEstimate>>(emptyMap()) }
@@ -287,6 +290,23 @@ fun ExtendedBackupScreen(
         )
     }
 
+    if (showUserFilePicker) {
+        UserFileBackupPicker(
+            initialSelections = userFileSelections,
+            rootAvailable = uiState.rootAvailable,
+            onDismiss = { showUserFilePicker = false },
+            onConfirm = { selections ->
+                UserFileBackup.saveSelections(context, selections)
+                userFileSelections = selections
+                showUserFilePicker = false
+                if ((ExtendedDataType.FILES in uiState.selectedExtendedTypes) != selections.isNotEmpty()) {
+                    onToggleExtendedType(ExtendedDataType.FILES)
+                }
+                refreshEstimateFor(ExtendedDataType.FILES)
+            }
+        )
+    }
+
     val selectedAppCount = uiState.selectedPackages.size
     val selectedExtCount = uiState.selectedExtendedTypes.size
     val canStartBackup = selectedAppCount > 0 || selectedExtCount > 0
@@ -378,6 +398,11 @@ fun ExtendedBackupScreen(
                 val selectedSourceFolder = when (type) {
                     ExtendedDataType.NOTES -> notesFolderName
                     ExtendedDataType.RECORDINGS -> recordingsFolderName
+                    ExtendedDataType.FILES -> when (userFileSelections.size) {
+                        0 -> ""
+                        1 -> userFileSelections.single().name
+                        else -> "${userFileSelections.size} 个目录"
+                    }
                     else -> ""
                 }
                 val excludedSet = when (mediaKind) {
@@ -403,6 +428,8 @@ fun ExtendedBackupScreen(
                     onToggleCard = {
                         if (checked) {
                             onToggleExtendedType(type)
+                        } else if (type == ExtendedDataType.FILES && userFileSelections.isEmpty()) {
+                            showUserFilePicker = true
                         } else if (type == ExtendedDataType.NOTES || type == ExtendedDataType.RECORDINGS) {
                             if (selectedSourceFolder.isBlank()) {
                                 selectSourceFolder(type)
@@ -429,7 +456,10 @@ fun ExtendedBackupScreen(
                             }
                         }
                     },
-                    onSelectSourceFolder = { selectSourceFolder(type) },
+                    onSelectSourceFolder = {
+                        if (type == ExtendedDataType.FILES) showUserFilePicker = true
+                        else selectSourceFolder(type)
+                    },
                     onToggleFolderDropdown = {
                         when (mediaKind) {
                             MediaKind.PHOTOS -> {
@@ -587,7 +617,7 @@ fun ExtendedBackupScreen(
  * @param rootAvailable 设备是否具备可用 Root 权限。
  * @param isEstimating 是否正在异步估算本项大小。
  * @param estimate 异步估算结果（未完成时为 `null`）。
- * @param selectedSourceFolder 笔记/录音已选 SAF 来源文件夹名称。
+ * @param selectedSourceFolder 笔记、录音或文件备份已选的 SAF 来源目录名称。
  * @param excludedMediaFolders 相册类卡片当前被取消勾选的文件夹相对路径集合。
  * @param isFolderDropdownExpanded 相册文件夹下拉列表是否处于展开状态。
  * @param onToggleCard 切换卡片勾选状态回调。
@@ -694,16 +724,19 @@ private fun ExtendedDataTypeCard(
                             }
                         }
 
-                        if (type == ExtendedDataType.NOTES || type == ExtendedDataType.RECORDINGS) {
+                        if (type == ExtendedDataType.NOTES || type == ExtendedDataType.RECORDINGS ||
+                            type == ExtendedDataType.FILES
+                        ) {
                             TextButton(
                                 onClick = onSelectSourceFolder,
                                 contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
                             ) {
                                 Text(
-                                    text = if (selectedSourceFolder.isBlank()) {
-                                        "选择来源文件夹"
-                                    } else {
-                                        "来源：$selectedSourceFolder · 更换"
+                                    text = when {
+                                        type == ExtendedDataType.FILES && selectedSourceFolder.isBlank() -> "选择文件或文件夹"
+                                        type == ExtendedDataType.FILES -> "来源：$selectedSourceFolder · 编辑选项"
+                                        selectedSourceFolder.isBlank() -> "选择来源文件夹"
+                                        else -> "来源：$selectedSourceFolder · 更换"
                                     }
                                 )
                             }
@@ -1127,6 +1160,7 @@ private fun permissionsFor(type: ExtendedDataType): Array<String> = when (type) 
     ExtendedDataType.WIFI_CONFIG,
     ExtendedDataType.LAUNCHER_LAYOUT,
     ExtendedDataType.NOTES,
+    ExtendedDataType.FILES,
     ExtendedDataType.RECORDINGS -> emptyArray()
 }
 
@@ -1145,6 +1179,7 @@ private fun iconForExtendedType(type: ExtendedDataType): ImageVector = when (typ
     ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
     ExtendedDataType.NOTES -> Icons.Rounded.EditNote
     ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.FILES -> Icons.Rounded.Folder
     ExtendedDataType.PHOTOS -> Icons.Rounded.Photo
     ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
     ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
@@ -1165,6 +1200,7 @@ private fun descriptionForExtendedType(type: ExtendedDataType): String = when (t
     ExtendedDataType.LAUNCHER_LAYOUT -> "备份系统桌面图标排列与小组件布局"
     ExtendedDataType.NOTES -> "选择笔记导出文件夹可免 Root 备份与恢复笔记文件和附件。备份笔记应用数据需 Root，可在“选择备份应用”中勾选笔记应用"
     ExtendedDataType.RECORDINGS -> "选择录音文件夹可免 Root 备份与恢复，兼容不同品牌录音目录。小米录音目录和录音应用数据需 Root，可在“选择备份应用”中勾选录音应用"
+    ExtendedDataType.FILES -> "一次备份多个目录中的文件和文件夹，默认分别写回原处"
     ExtendedDataType.PHOTOS -> "按文件夹细选备份相册照片，可排除截图或缓存目录"
     ExtendedDataType.VIDEOS -> "按文件夹细选备份相册视频，实时重算预计体积"
     ExtendedDataType.PHOTOS_VIDEOS -> "备份相册中的照片和视频，范围取决于系统授权"

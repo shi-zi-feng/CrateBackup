@@ -436,8 +436,8 @@ fun CrateBackupApp(
                             onSelectAll = viewModel::selectAllRestoreInSession,
                             onClearSelection = viewModel::clearRestoreSelection,
                             onRefreshArchives = viewModel::refreshArchives,
-                            onConfirmStartRestore = { passphraseOverride ->
-                                viewModel.startBatchRestore(passphraseOverride)
+                            onConfirmStartRestore = { passphraseOverride, fileRestoreTarget ->
+                                viewModel.startBatchRestore(passphraseOverride, fileRestoreTarget)
                                 subFlow = SubFlowRoute.RESTORE_STAGE
                             },
                             restoreScope = uiState.activeRestoreScope,

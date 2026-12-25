@@ -14,6 +14,8 @@ use rustix::fs::{
 use rustix::io::Errno;
 use serde::Deserialize;
 
+pub(super) mod root_files;
+
 /// 同步媒体文件流复制时复用的缓冲区大小。
 const COPY_BUFFER_BYTES: usize = 256 * 1024;
 
@@ -101,7 +103,8 @@ fn restore_files(
             return Err(CoreError::InvalidArgument("相册载荷含非普通文件".into()));
         }
         let to = open_directory(&target, Path::new(parent), Some(owner))?;
-        let published = publish_file(&mut input, &metadata, &to, name, owner, &mut buffer, cancel)?;
+        let published = publish_file(&mut input, &metadata, &to, name, owner, &mut buffer, cancel, 10_000)?
+            .ok_or_else(|| CoreError::Io("相册文件重名过多".into()))?;
         if parent.is_empty() {
             on_published(&published)?;
         } else {
@@ -114,7 +117,7 @@ fn restore_files(
 /// 从系统根目录逐段打开给定绝对路径，同步返回持有目录的描述符。
 ///
 /// 所有段都禁止跟随符号链接；目录不存在或不可访问时返回 I/O 错误。
-fn open_storage_root(path: &Path) -> CoreResult<OwnedFd> {
+pub(super) fn open_storage_root(path: &Path) -> CoreResult<OwnedFd> {
     let root = fs_result(openat(
         CWD,
         "/",
@@ -131,7 +134,7 @@ fn open_storage_root(path: &Path) -> CoreResult<OwnedFd> {
 ///
 /// 返回目标目录描述符。源目录不得新建，且每一段均禁止跟随符号链接。
 /// 并发创建目录时重用对方已经创建的目录，避免修改已有目录的属主。
-fn open_directory(
+pub(super) fn open_directory(
     root: &OwnedFd,
     relative: &Path,
     owner: Option<(Uid, Gid)>,
@@ -166,9 +169,10 @@ fn open_directory(
 
 /// 将 input 写入目标目录的隐藏临时文件，校验长度并原子发布。
 ///
-/// metadata 提供原始长度和时间戳，owner 来自共享存储根目录，buffer 由调用方跨文件复用。
-/// 返回实际发布的文件名。若同名则追加序号，取消或 I/O 失败时清理尚未发布的临时文件。
-fn publish_file(
+/// metadata 提供原始长度和时间戳，owner 来自目标目录，buffer 由调用方跨文件复用。
+/// max_candidates 为 1 时同名文件直接跳过，更多候选名允许追加序号。返回实际名称或无可用名称。
+/// 取消、无可用名称或 I/O 失败时清理尚未发布的临时文件。
+pub(super) fn publish_file(
     input: &mut File,
     metadata: &std::fs::Metadata,
     target: &OwnedFd,
@@ -176,7 +180,8 @@ fn publish_file(
     owner: (Uid, Gid),
     buffer: &mut [u8],
     cancel: &CancelChecker,
-) -> CoreResult<String> {
+    max_candidates: u32,
+) -> CoreResult<Option<String>> {
     let temp_name = format!(".cratebackup-{:016x}.tmp", rand::random::<u64>());
     let output = fs_result(openat(
         target,
@@ -197,7 +202,7 @@ fn publish_file(
             output.set_modified(time)?;
         }
         output.sync_all()?;
-        for index in 0..10_000 {
+        for index in 0..max_candidates {
             cancel.check()?;
             let candidate = if index == 0 {
                 name.to_owned()
@@ -212,7 +217,7 @@ fn publish_file(
                 candidate.as_str(),
                 RenameFlags::NOREPLACE,
             ) {
-                Ok(()) => return Ok(candidate),
+                Ok(()) => return Ok(Some(candidate)),
                 Err(Errno::EXIST) => continue,
                 // 部分旧内核或 FUSE/sdcardfs 挂载不支持 RENAME_NOREPLACE，降级到同样原子且防覆盖的 linkat+unlinkat。
                 Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
@@ -225,7 +230,7 @@ fn publish_file(
                     ) {
                         Ok(()) => {
                             let _ = unlinkat(target, temp_name.as_str(), AtFlags::empty());
-                            return Ok(candidate);
+                            return Ok(Some(candidate));
                         }
                         Err(Errno::EXIST) => continue,
                         Err(error) => return fs_result(Err(error)),
@@ -234,16 +239,16 @@ fn publish_file(
                 Err(error) => return fs_result(Err(error)),
             }
         }
-        Err(CoreError::Io("相册文件重名过多".into()))
+        Ok(None)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(Some(_))) {
         let _ = unlinkat(target, temp_name.as_str(), AtFlags::empty());
     }
     result
 }
 
 /// 将底层文件系统返回值转换为核心错误，保留系统错误类型且不拼接媒体文件路径。
-fn fs_result<T>(result: rustix::io::Result<T>) -> CoreResult<T> {
+pub(super) fn fs_result<T>(result: rustix::io::Result<T>) -> CoreResult<T> {
     result.map_err(|error| CoreError::from(io::Error::from(error)))
 }
 

@@ -1900,8 +1900,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * `failedIds`、`bytesRestored`、`totalBytes`，全部结束后标记 `isEngineFinished = true` 以供前端决定是否跳过追赶动画。
      *
      * @param passphraseOverride 可选本次临时覆盖解密口令（为空时回落设置中的默认口令；严禁记录日志）。
+     * @param fileRestoreTarget 本批次文件归档另选的 SAF 目录，留空时尝试原目录。
      */
-    fun startBatchRestore(passphraseOverride: String? = null) {
+    fun startBatchRestore(passphraseOverride: String? = null, fileRestoreTarget: Uri? = null) {
         val snapshot = _uiState.value
         if (snapshot.restoreState.isRunning) return
 
@@ -1955,6 +1956,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         batchRestoreJob = viewModelScope.launch {
             val completedIds = LinkedHashSet<String>()
             val failedIds = LinkedHashMap<String, String>()
+            var fileRestoreMessage: String? = null
             val liveRestoreFrames = ConcurrentHashMap<String, List<ExtendedVisualFrame>>(initialRestoreFrames)
             var bytesRestored = 0L
             var cancelled = false
@@ -1999,6 +2001,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         activeMode = activeMode,
                         passphrase = effectivePassphrase,
                         externalCancelFlag = cancelFlag,
+                        fileRestoreTarget = fileRestoreTarget,
                         onExtendedMediaExtracted = if (showMediaThumbs && mediaExtType != null) {
                             { extractedDir ->
                                 // 归档解压出媒体文件后立即在内存中零落盘采样模糊缩略图帧并实时推入解包舞台。
@@ -2054,6 +2057,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     } else if (outcome.success) {
                         completedIds.add(archive.id)
                         bytesRestored += archive.archiveSizeBytes.coerceAtLeast(0L)
+                        if (archive.extendedDataType == ExtendedDataType.FILES && totalCount == 1) {
+                            fileRestoreMessage = outcome.message
+                        }
                     } else {
                         failedIds[archive.id] = outcome.message
                     }
@@ -2066,7 +2072,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
                 val finalMessage = when {
                     cancelled -> "已取消批量还原（已完成 ${completedIds.size}/$totalCount）"
-                    failedIds.isEmpty() -> "全部 ${completedIds.size} 个应用已还原完成（${formatByteSize(bytesRestored)}）"
+                    fileRestoreMessage != null -> fileRestoreMessage
+                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）"
                     completedIds.isEmpty() -> "批量还原失败：${failedIds.values.firstOrNull() ?: "请检查权限"}"
                     else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个"
                 }

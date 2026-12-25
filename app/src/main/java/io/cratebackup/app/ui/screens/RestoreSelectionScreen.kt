@@ -1,5 +1,8 @@
 package io.cratebackup.app.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -61,6 +64,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -346,6 +350,7 @@ private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (ty
     ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
     ExtendedDataType.NOTES -> Icons.Rounded.EditNote
     ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.FILES -> Icons.Rounded.Folder
     ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
     ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
     ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
@@ -372,7 +377,7 @@ private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (ty
  * @param onSelectAll 全选当前批次所有归档回调。
  * @param onClearSelection 清空当前批次勾选回调。
  * @param onRefreshArchives 刷新当前仓库与批次归档回调。
- * @param onConfirmStartRestore 确认启动批量恢复并跳转反向拆箱动画舞台回调。
+ * @param onConfirmStartRestore 以临时口令与可选文件恢复目录启动批量恢复的回调。
  * @param restoreScope 第 2 步选定的恢复范围（默认 [RestoreScope.ALL] 保持向后兼容）。
  * @param onBackToScope 可选的返回第 2 步「选择恢复范围」回调（为空时沿用 [onNavigateBack]）。
  * @param onApplyScopeSelection 可选的按范围批量覆写勾选集合回调（提供后进入页与全选动作精准作用于当前范围）。
@@ -389,7 +394,7 @@ fun RestoreSelectionScreen(
     onSelectAll: () -> Unit,
     onClearSelection: () -> Unit,
     onRefreshArchives: () -> Unit,
-    onConfirmStartRestore: (passphraseOverride: String?) -> Unit,
+    onConfirmStartRestore: (passphraseOverride: String?, fileRestoreTarget: Uri?) -> Unit,
     restoreScope: RestoreScope = RestoreScope.ALL,
     onBackToScope: (() -> Unit)? = null,
     onApplyScopeSelection: ((Set<String>) -> Unit)? = null
@@ -519,6 +524,11 @@ fun RestoreSelectionScreen(
     val selectedTotalBytes = remember(selectedAllInSession) {
         selectedAllInSession.sumOf { it.archiveSizeBytes }
     }
+    val hasFileArchives = selectedAllInSession.any { it.extendedDataType == ExtendedDataType.FILES }
+    var fileRestoreTarget by rememberSaveable(activeSession?.sessionId) { mutableStateOf<Uri?>(null) }
+    val restoreDirectoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) fileRestoreTarget = uri
+    }
 
     val selectScopedAll = {
         if (onApplyScopeSelection != null && restoreScope != RestoreScope.ALL) {
@@ -581,7 +591,7 @@ fun RestoreSelectionScreen(
         if (needsPassphrase) {
             showPassphrasePrompt = true
         } else {
-            onConfirmStartRestore(null)
+            onConfirmStartRestore(null, fileRestoreTarget.takeIf { hasFileArchives })
         }
     }
 
@@ -640,7 +650,7 @@ fun RestoreSelectionScreen(
             onDismiss = { showPassphrasePrompt = false },
             onConfirm = { passphrase ->
                 showPassphrasePrompt = false
-                onConfirmStartRestore(passphrase)
+                onConfirmStartRestore(passphrase, fileRestoreTarget.takeIf { hasFileArchives })
             }
         )
     }
@@ -1170,6 +1180,23 @@ fun RestoreSelectionScreen(
                             fontWeight = FontWeight.ExtraBold
                         )
                     )
+                }
+
+                if (hasFileArchives) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (fileRestoreTarget == null) "文件恢复到原目录" else "文件恢复到本次所选目录",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { restoreDirectoryPicker.launch(null) }) { Text("另选目录") }
+                        if (fileRestoreTarget != null) {
+                            TextButton(onClick = { fileRestoreTarget = null }) { Text("用原目录") }
+                        }
+                    }
                 }
 
                 CartoonButton(

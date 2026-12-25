@@ -48,6 +48,7 @@ import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
@@ -679,6 +680,7 @@ private fun TransferAppPickerView(
                                 ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.Dashboard
                                 ExtendedDataType.NOTES -> Icons.Rounded.EditNote
                                 ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+                                ExtendedDataType.FILES -> Icons.Rounded.Folder
                                 ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
                                 ExtendedDataType.VIDEOS -> Icons.Rounded.PhotoLibrary
                                 ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary

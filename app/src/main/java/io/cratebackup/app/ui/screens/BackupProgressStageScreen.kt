@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -927,6 +928,7 @@ internal fun extendedDataRoundedIcon(type: ExtendedDataType): ImageVector = when
     ExtendedDataType.LAUNCHER_LAYOUT -> Icons.Rounded.GridView
     ExtendedDataType.NOTES -> Icons.Rounded.Description
     ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
+    ExtendedDataType.FILES -> Icons.Rounded.Folder
     ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
     ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
     @Suppress("DEPRECATION")

@@ -45,11 +45,11 @@ enum class RestoreScope(
     ),
 
     /**
-     * 仅恢复其他扩展数据：联系人、短信、通话记录、Wi-Fi 配置、桌面布局、笔记与录音。
+     * 仅恢复其他扩展数据，其中包含用户自行备份的文件与文件夹。
      */
     EXTENDED_ONLY(
         title = "仅恢复其他扩展数据",
-        subtitle = "联系人、短信、通话记录、Wi-Fi 配置、桌面布局、笔记与录音",
+        subtitle = "文件与文件夹、联系人、短信、通话记录、Wi-Fi 配置、桌面布局、笔记与录音",
         badgeLabel = "仅扩展"
     )
 }
@@ -271,6 +271,7 @@ fun ArchiveRecord.extractFolderGroupLabel(): String {
         ExtendedDataType.PHOTOS_VIDEOS -> "默认相册"
         ExtendedDataType.NOTES -> "笔记目录"
         ExtendedDataType.RECORDINGS -> "录音目录"
+        ExtendedDataType.FILES -> "文件与文件夹"
         else -> extendedDataType?.label ?: "默认目录"
     }
 }

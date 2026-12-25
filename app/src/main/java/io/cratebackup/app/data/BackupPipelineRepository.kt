@@ -2,6 +2,7 @@ package io.cratebackup.app.data
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Process
 import androidx.core.content.FileProvider
@@ -1666,6 +1667,7 @@ class BackupPipelineRepository(
      * @param externalCancelFlag 可选由批量还原任务共享的取消标志文件；为 `null` 时内部创建单次临时取消标记。
      * @param onExtendedMediaExtracted 可选回调：当扩展数据归档解压至临时目录后、尚未开始写入系统前触发，
      *   供上层在内存中零落盘采样模糊缩略图帧以驱动解包纸箱动画。
+     * @param fileRestoreTarget 用户为本次文件归档选择的 SAF 目录，留空时使用原目录授权。
      * @param onProgress 还原进度回调（0f..1f 及实时文案）。
      * @return 还原结果与提示文案。
      */
@@ -1675,6 +1677,7 @@ class BackupPipelineRepository(
         passphrase: String?,
         externalCancelFlag: File? = null,
         onExtendedMediaExtracted: (suspend (File) -> Unit)? = null,
+        fileRestoreTarget: Uri? = null,
         onProgress: (Float, String) -> Unit
     ): RestoreOutcome = withContext(Dispatchers.IO) {
         workCacheDir.mkdirs()
@@ -1833,7 +1836,8 @@ class BackupPipelineRepository(
                 val extRes = service.restoreSingle(
                     archive.extendedDataType,
                     restoreDir.absolutePath,
-                    mode = activeMode
+                    mode = activeMode,
+                    fileRestoreTarget = fileRestoreTarget
                 ) { cancelFlag.exists() }
                 onProgress(1f, extRes.message)
                 return@withContext RestoreOutcome(

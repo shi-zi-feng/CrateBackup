@@ -188,6 +188,9 @@ enum class ExtendedDataType(
     /** 用户选择文件夹中的录音文件，兼容不同厂商的目录结构。 */
     RECORDINGS("录音", false),
 
+    /** 用户通过系统目录授权选取的普通文件与文件夹。 */
+    FILES("文件与文件夹", false),
+
     /** 系统相册中的照片文件（支持按文件夹细选备份与恢复）。 */
     PHOTOS("相册照片", false),
 

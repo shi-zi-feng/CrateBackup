@@ -201,7 +201,7 @@ fn collect_cli_flag_values(args: &[String], flag: &str) -> Vec<String> {
     values
 }
 
-/// CLI 主入口：从 UTF-8 请求文件读取任务，按参数执行备份或相册恢复。
+/// CLI 主入口：从 UTF-8 请求文件读取任务，按参数执行备份、相册恢复或共享目录操作。
 ///
 /// `--restore-media` 使用独立请求结构；备份可附带目录过滤参数。参数或 I/O 失败时返回非零退出码，执行结果通过标准输出回传。
 fn main() -> ExitCode {
@@ -223,6 +223,9 @@ fn main() -> ExitCode {
 
     if args.get(1).is_some_and(|arg| arg == "--restore-media") {
         return media_restore::run(&raw);
+    }
+    if args.get(1).is_some_and(|arg| arg == "--root-files") {
+        return media_restore::run_root_files(&raw);
     }
 
     let req: CliBackupRequest = match serde_json::from_str(&raw) {

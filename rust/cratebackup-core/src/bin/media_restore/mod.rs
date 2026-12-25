@@ -3,6 +3,30 @@
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod storage;
 
+/// 执行应用私有任务文件中的共享目录操作，仅输出供调用方读取的结构化结果。
+///
+/// raw 为 UTF-8 JSON 文本。读取或写入失败时输出受控状态，进程退出码表示结果是否成功传回。
+pub(super) fn run_root_files(raw: &str) -> std::process::ExitCode {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let result = storage::root_files::run(raw);
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    let result: cratebackup_core::error::CoreResult<serde_json::Value> = {
+        let _ = raw;
+        Err(cratebackup_core::error::CoreError::InvalidArgument(
+            "当前平台不支持 Android 共享存储目录".into(),
+        ))
+    };
+    let status = result.unwrap_or_else(|error| serde_json::json!({
+        "ok": false,
+        "cancelled": error.is_cancelled()
+    }));
+    if emit(super::RESULT_PREFIX, &status.to_string()).is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
 use std::io::{self, Write};
 
 use serde::Serialize;

@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Environment
 import android.os.Process
 import android.provider.CallLog
@@ -161,6 +162,7 @@ class ExtendedDataBackupService(
                 ExtendedDataType.LAUNCHER_LAYOUT -> estimateLauncherLayout(rootAvailable, startedMs)
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> estimateSelectedSafFolder(type, startedMs)
+                ExtendedDataType.FILES -> UserFileBackup.estimate(context, rootShellHelper)
 
                 ExtendedDataType.PHOTOS -> estimateMediaKind(type, MediaKind.PHOTOS, rootAvailable)
                 ExtendedDataType.VIDEOS -> estimateMediaKind(type, MediaKind.VIDEOS, rootAvailable)
@@ -340,6 +342,8 @@ class ExtendedDataBackupService(
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.backupSelectedFolder(context, type, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
+                ExtendedDataType.FILES -> UserFileBackup.backup(context, extendedDir, rootShellHelper, isCancelled)
+                    .toBackupResult(type, extendedDir)
                 ExtendedDataType.PHOTOS -> ExtendedArchiveContent.backupPhotos(
                     context = context,
                     extendedDir = extendedDir,
@@ -400,6 +404,7 @@ class ExtendedDataBackupService(
      * @param selectedMediaFolders 可选的相册文件夹白名单（仅对 [ExtendedDataType.PHOTOS] / [ExtendedDataType.VIDEOS] 生效；
      * 为 `null` 时恢复归档内该分类的全部文件夹）。
      * @param mode 本次恢复的运行模式，Root 模式允许写入小米录音机目录。
+     * @param fileRestoreTarget 仅用于文件归档的本次恢复目录，留空时使用原目录授权。
      * @param shouldCancel 取消状态检测回调。
      * @return 结构化恢复结果 [ExtendedBackupResult]。
      */
@@ -408,6 +413,7 @@ class ExtendedDataBackupService(
         backupDirPath: String,
         selectedMediaFolders: Set<String>? = null,
         mode: BackupMode = BackupMode.NON_ROOT,
+        fileRestoreTarget: Uri? = null,
         shouldCancel: () -> Boolean = { false }
     ): ExtendedBackupResult = withContext(Dispatchers.IO) {
         val extendedDir = resolveExtendedDir(backupDirPath)
@@ -421,6 +427,8 @@ class ExtendedDataBackupService(
                 ExtendedDataType.CALL_LOGS -> restoreCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> restoreWifiConfig(extendedDir)
                 ExtendedDataType.LAUNCHER_LAYOUT -> restoreLauncherLayout(extendedDir)
+                ExtendedDataType.FILES -> UserFileBackup.restore(context, extendedDir, fileRestoreTarget, rootShellHelper, isCancelled)
+                    .toBackupResult(type, extendedDir)
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.restoreSelectedFolder(
                     context = context,
@@ -490,6 +498,7 @@ class ExtendedDataBackupService(
             ExtendedDataType.WIFI_CONFIG,
             ExtendedDataType.LAUNCHER_LAYOUT,
             ExtendedDataType.NOTES,
+            ExtendedDataType.FILES,
             ExtendedDataType.RECORDINGS -> return true
             ExtendedDataType.PHOTOS -> return forWrite ||
                 ExtendedArchiveContent.canReadMediaKind(context, MediaKind.PHOTOS)
