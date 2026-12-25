@@ -241,7 +241,11 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证恢复私有数据脚本包含强停目标用户应用、读取 `stat -c '%u:%g'`、恢复 CE 与 DE 目录并执行 `chown` + `restorecon`。
+     * 验证 CE/DE 私有数据恢复脚本强停目标应用、读取真实属主，并逐路径修正 SELinux 标签。
+     *
+     * 该断言防止恢复归档时复制进来的旧 MCS 分类留在嵌套文件上，避免相册偏好文件或数据库在重启后持续报 `EACCES`。
+     *
+     * @return 无返回值；当恢复脚本缺少 CE/DE 路径校正或仍依赖递归标签修复时，JUnit 会将测试判为失败。
      */
     @Test
     fun buildRestorePrivateDataScript_restoresBothCeAndDeWithChownAndRestorecon() {
@@ -256,8 +260,9 @@ class RootShellHelperTest {
         assertTrue(script.contains("'/data/user/999/com.example.demo'"))
         assertTrue(script.contains("'/data/user_de/999/com.example.demo'"))
         assertTrue(script.contains("chown -R"))
-        assertTrue(script.contains("restorecon -RF '/data/user/999/com.example.demo'"))
-        assertTrue(script.contains("restorecon -RF '/data/user_de/999/com.example.demo'"))
+        assertTrue(script.contains("find '/data/user/999/com.example.demo' -exec restorecon -F {} +"))
+        assertTrue(script.contains("find '/data/user_de/999/com.example.demo' -exec restorecon -F {} +"))
+        assertFalse(script.contains("restorecon -RF"))
     }
 
     /**

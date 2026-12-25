@@ -622,15 +622,19 @@ open class RootShellHelper {
     }
 
     /**
-     * 通过 Root 权限将解包出的 CE/DE 私有数据恢复到 `/data/user/<uid>/<pkg>` 与 `/data/user_de/<uid>/<pkg>`，
-     * 并使用真实 `stat -c '%u:%g'` 修复两者属主及 SELinux 上下文（`restorecon -RF`）。
+     * 通过 Root 权限恢复目标应用的 CE/DE 私有数据，并修复属主及每个路径的 SELinux 标签。
      *
-     * @param userId 目标用户 ID。
-     * @param packageName 目标应用包名。
-     * @param unpackedCeDir 解包后的 CE 数据目录（`data_ce/` 或旧版 `data/`），可为 `null`。
-     * @param unpackedDeDir 解包后的 DE 数据目录（`data_de/`），可为 `null`。
-     * @param cancelCheck 可选取消检测回调；取消时在短时间内终止 Root 复制进程。
-     * @return 命令执行结果。
+     * 恢复会先停止目标应用，再把解包目录内容复制到 `/data/user/<uid>/<pkg>` 和
+     * `/data/user_de/<uid>/<pkg>`。复制后逐项执行 `restorecon -F`，以兼容部分设备上
+     * `restorecon -RF` 未递归修复子文件、却仍返回成功的行为。整个过程会改写目标应用私有目录，
+     * 由 Root 子进程执行，取消回调会请求尽快终止该子进程。
+     *
+     * @param userId 目标 Android 用户 ID，用于定位 CE/DE 数据目录。
+     * @param packageName 目标应用包名，必须合法且对应已安装应用。
+     * @param unpackedCeDir 解包后的 CE 数据目录（`data_ce/` 或旧版 `data/`），为空或不存在时跳过 CE 复制。
+     * @param unpackedDeDir 解包后的 DE 数据目录（`data_de/`），为空或不存在时跳过 DE 复制。
+     * @param cancelCheck 可选取消检测回调，由 Root 命令执行期间轮询；返回 `true` 时请求终止子进程。
+     * @return Root 命令执行结果；退出状态为零表示脚本成功，非零表示校验、复制、属主或标签修复失败。
      */
     open suspend fun restorePrivateDataCeAndDe(
         userId: Int,
@@ -1633,13 +1637,17 @@ open class RootShellHelper {
         }
 
         /**
-         * 构造恢复指定用户空间 CE 与 DE 私有数据并修复真实 `uid:gid` 属主与 SELinux 上下文的 Shell 脚本。
+         * 构造恢复指定用户空间 CE 与 DE 私有数据并修复属主和 SELinux 标签的 Shell 脚本。
          *
-         * @param userId 目标用户 ID。
-         * @param packageName 目标应用包名。
-         * @param unpackedCeDirPath 解包后的 CE 数据目录路径（可为 `null`）。
-         * @param unpackedDeDirPath 解包后的 DE 数据目录路径（可为 `null`）。
-         * @return 完整恢复脚本。
+         * 脚本由特权 Shell 顺序执行，先停止应用并读取目标目录的真实 `uid:gid`，再复制数据、设置属主，
+         * 最后通过 `find -exec restorecon -F` 修正目标树中的根目录和全部子路径。逐项调用可避免部分
+         * Android 厂商实现让递归 `restorecon -RF` 静默遗漏子项。复制、属主或标签命令失败会使脚本返回非零。
+         *
+         * @param userId 目标 Android 用户 ID，用于构造 CE/DE 目录路径。
+         * @param packageName 目标应用包名，按 Shell 参数规则转义后用于命令。
+         * @param unpackedCeDirPath 解包后的 CE 数据目录路径；为空时跳过 CE 数据写入。
+         * @param unpackedDeDirPath 解包后的 DE 数据目录路径；为空时跳过 DE 数据写入。
+         * @return 可供特权 Shell 执行的完整命令文本；目标 CE 目录不存在或必须操作失败时退出非零。
          */
         fun buildRestorePrivateDataScript(
             userId: Int,
@@ -1658,14 +1666,15 @@ open class RootShellHelper {
                     val qCeSrc = quoteShellArg(unpackedCeDirPath)
                     append(" && cp -a $qCeSrc/. $qCeDir/")
                     append(" && chown -R \"\$APP_UID_GID\" $qCeDir")
-                    append(" && (restorecon -RF $qCeDir 2>/dev/null || true)")
+                    // 逐个路径重置 MCS 分类，避免设备上的 restorecon -R 静默保留归档源标签。
+                    append(" && find $qCeDir -exec restorecon -F {} +")
                 }
                 if (!unpackedDeDirPath.isNullOrBlank()) {
                     val qDeSrc = quoteShellArg(unpackedDeDirPath)
                     append(" && mkdir -p $qDeDir")
                     append(" && cp -a $qDeSrc/. $qDeDir/")
                     append(" && chown -R \"\$APP_UID_GID\" $qDeDir")
-                    append(" && (restorecon -RF $qDeDir 2>/dev/null || true)")
+                    append(" && find $qDeDir -exec restorecon -F {} +")
                 }
             }
         }

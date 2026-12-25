@@ -4,28 +4,39 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.os.Process
+import android.util.Log
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
 /**
- * 将所选相册文件交给 Rust 特权进程落盘，并将它已发布的路径通知 Android 媒体扫描器。
+ * 将所选相册文件交给 Rust 特权进程落盘，重叠执行媒体扫描，并在返回前等待系统索引回调。
  */
 internal object RootMediaRestore {
     /** 单次提交给媒体扫描器的最大路径数，避免一次排入过多扫描任务。 */
     private const val SCAN_BATCH_SIZE = 128
+
+    /** 等待已发布媒体完成系统索引的总时限，避免系统扫描服务异常时恢复任务无限挂起。 */
+    private const val SCAN_WAIT_TIMEOUT_MS = 120_000L
+
+    /** 仅输出不含媒体路径的扫描诊断信息。 */
+    private const val TAG = "RootMediaRestore"
 
     /** 特权进程逐个输出已完成文件的 JSON 字符串所用的前缀。 */
     private const val MEDIA_PREFIX = "@@MEDIA:"
@@ -45,7 +56,7 @@ internal object RootMediaRestore {
      * @param kind 待恢复的媒体分类。
      * @param files 应用根据文件夹选项筛选出的源文件。
      * @param shouldCancel 取消状态回调，可由进程轮询线程调用。
-     * @return Rust 已发布的文件数，重名文件以实际新名称申请异步扫描。
+     * @return Rust 已发布的文件数；返回前等待系统媒体库完成扫描，超时时仍保留已恢复文件并记录诊断。
      * @throws IOException 当无法启动 CLI、恢复失败或结果不完整时抛出，不重试已发布文件。
      * @throws CancellationException 当任务取消时抛出，已发布文件仍会提交扫描。
      */
@@ -64,6 +75,7 @@ internal object RootMediaRestore {
         val taskDir = Files.createTempDirectory(context.cacheDir.toPath(), "media-restore-").toFile()
         val cancelFlag = File(taskDir, "cancel")
         val pendingScan = ArrayList<String>(SCAN_BATCH_SIZE)
+        val scanCompletions = ArrayList<Deferred<Boolean>>()
         val published = AtomicInteger(0)
         val status = AtomicReference<JSONObject?>(null)
         val cancelFlagCreatedAtMs = AtomicLong(0L)
@@ -121,7 +133,10 @@ internal object RootMediaRestore {
                                             null
                                         }
                                     }
-                                    if (batchToScan != null) scanBatch(context, batchToScan)
+                                    if (batchToScan != null) {
+                                        val completion = requestScanBatch(context, batchToScan)
+                                        synchronized(scanCompletions) { scanCompletions.add(completion) }
+                                    }
                                 }
                             }
 
@@ -144,22 +159,104 @@ internal object RootMediaRestore {
             }
             return finalPublished
         } finally {
-            val remaining = synchronized(pendingScan) {
+            val remainingPaths = synchronized(pendingScan) {
                 ArrayList(pendingScan).also { pendingScan.clear() }
             }
-            scanBatch(context, remaining)
-            taskDir.deleteRecursively()
+            if (remainingPaths.isNotEmpty()) {
+                val completion = requestScanBatch(context, remainingPaths)
+                synchronized(scanCompletions) { scanCompletions.add(completion) }
+            }
+            val completionSnapshot = synchronized(scanCompletions) {
+                ArrayList(scanCompletions).also { scanCompletions.clear() }
+            }
+            try {
+                val scanCompleted = withContext(NonCancellable) {
+                    awaitScanBatches(completionSnapshot)
+                }
+                if (!scanCompleted && completionSnapshot.isNotEmpty()) {
+                    Log.w(TAG, "媒体扫描等待超时或部分文件未能完成索引")
+                }
+            } finally {
+                taskDir.deleteRecursively()
+            }
         }
     }
 
     /**
-     * 将已完成的一批全路径异步交给系统媒体扫描器。
+     * 等待文件复制期间已分批提交的扫描任务，避免文件恢复与系统媒体索引完全串行。
      *
-     * @param context 应用上下文，供扫描器绑定到系统媒体服务。
-     * @param paths 已从缓冲队列快照出的待扫描绝对路径列表。
+     * @param completions 已启动扫描批次的异步完成句柄。
+     * @return 所有扫描均收到非空媒体 URI 时返回 `true`；服务异常、单项失败或超时返回 `false`。
+     * @throws CancellationException 当调用方协程被取消时传播；恢复清理阶段使用 `NonCancellable` 等待回调。
      */
-    private fun scanBatch(context: Context, paths: List<String>) {
-        if (paths.isEmpty()) return
-        runCatching { MediaScannerConnection.scanFile(context.applicationContext, paths.toTypedArray(), null, null) }
+    private suspend fun awaitScanBatches(completions: List<Deferred<Boolean>>): Boolean {
+        if (completions.isEmpty()) return true
+        val completed = withTimeoutOrNull(SCAN_WAIT_TIMEOUT_MS) {
+            var allSucceeded = true
+            completions.forEach { completion ->
+                val batchSucceeded = completion.await()
+                allSucceeded = batchSucceeded && allSucceeded
+            }
+            allSucceeded
+        }
+        return completed == true
+    }
+
+    /**
+     * 在媒体恢复过程中提交单批媒体路径，异步等待由恢复收尾阶段统一处理。
+     *
+     * @param context 应用上下文，供扫描器访问系统媒体服务。
+     * @param paths 当前批次的已发布绝对路径，调用方保证数量不超过 [SCAN_BATCH_SIZE]。
+     * @return 扫描回调聚合结果句柄；扫描提交异常时句柄以 `false` 完成。
+     */
+    private fun requestScanBatch(context: Context, paths: List<String>): Deferred<Boolean> =
+        startScanBatch(paths) { batch, onCompleted ->
+            MediaScannerConnection.scanFile(
+                context.applicationContext,
+                batch,
+                null
+            ) { _, uri -> onCompleted(uri != null) }
+        }
+
+    /**
+     * 提交单批路径并在线程安全的回调计数归零后恢复协程。
+     *
+     * @param paths 当前批次路径，仅用于确定应等待的回调数量。
+     * @param startScan 接收路径数组和逐项完成回调的扫描提交函数；回调可在任意线程触发。
+     * @return 全部回调报告成功时为 `true`；提交异常或任一回调报告失败时为 `false`。
+     * @throws CancellationException 当等待协程被外层超时或主动取消时传播。
+     */
+    internal suspend fun awaitScanBatch(
+        paths: List<String>,
+        startScan: (Array<String>, (Boolean) -> Unit) -> Unit
+    ): Boolean = startScanBatch(paths, startScan).await()
+
+    /**
+     * 启动扫描并聚合每个文件的完成结果，扫描线程可并发触发回调。
+     *
+     * @param paths 当前批次路径，仅用于确定应等待的回调数量。
+     * @param startScan 接收路径数组和逐项完成回调的扫描提交函数。
+     * @return 批次扫描结果句柄；提交异常时以 `false` 完成。
+     */
+    private fun startScanBatch(
+        paths: List<String>,
+        startScan: (Array<String>, (Boolean) -> Unit) -> Unit
+    ): Deferred<Boolean> {
+        if (paths.isEmpty()) return CompletableDeferred(true)
+        // Android 可能在不同线程回调各文件，用原子计数和状态汇总避免提前结束或丢失失败结果。
+        val remaining = AtomicInteger(paths.size)
+        val allSucceeded = AtomicBoolean(true)
+        val completion = CompletableDeferred<Boolean>()
+        try {
+            startScan(paths.toTypedArray()) { succeeded ->
+                if (!succeeded) allSucceeded.set(false)
+                if (remaining.decrementAndGet() == 0) {
+                    completion.complete(allSucceeded.get())
+                }
+            }
+        } catch (_: RuntimeException) {
+            completion.complete(false)
+        }
+        return completion
     }
 }
