@@ -5,6 +5,10 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,6 +57,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +78,9 @@ import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import kotlinx.coroutines.launch
 
@@ -115,6 +123,7 @@ fun OobeScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val reducedMotion = rememberReducedMotionEnabled()
     var currentStep by rememberSaveable { mutableIntStateOf(1) }
     var selectedMode by rememberSaveable {
         mutableStateOf(
@@ -130,6 +139,7 @@ fun OobeScreen(
     var isVerifyingMode by remember { mutableStateOf(false) }
     var selectedTreeUri by rememberSaveable { mutableStateOf(uiState.settings.backupDirTreeUri) }
     var directoryError by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastDirectoryError by remember { mutableStateOf("") }
     var keepAliveChecked by rememberSaveable { mutableStateOf(false) }
     var autoScheduleChecked by rememberSaveable { mutableStateOf(false) }
     val selectedTheme = uiState.settings.themeStyle
@@ -140,6 +150,21 @@ fun OobeScreen(
         shizukuAvailable = uiState.shizukuAvailable,
         shizukuGranted = uiState.shizukuGranted
     )
+    val activeWarningText = modeValidationError ?: modePermissionCheck.reason.orEmpty()
+    var lastWarningText by remember { mutableStateOf(activeWarningText) }
+
+    // 保留最近一次非空校验/目录错误文案，避免收起动画播放期间文本提前变空闪烁。
+    LaunchedEffect(activeWarningText) {
+        if (activeWarningText.isNotBlank()) {
+            lastWarningText = activeWarningText
+        }
+    }
+    LaunchedEffect(directoryError) {
+        val currentError = directoryError
+        if (!currentError.isNullOrBlank()) {
+            lastDirectoryError = currentError
+        }
+    }
 
     // 仅在用户尚未手动点选模式时，随异步权限探测结果更新推荐模式，避免覆盖用户显式选择。
     LaunchedEffect(uiState.rootAvailable, uiState.shizukuAvailable, uiState.shizukuGranted) {
@@ -254,18 +279,43 @@ fun OobeScreen(
                     fontWeight = FontWeight.ExtraBold
                 )
             )
-            CartoonChip(
-                text = when (currentStep) {
-                    1 -> "1 / 4 · 视觉主题"
-                    2 -> "2 / 4 · 运行模式"
-                    3 -> "3 / 4 · 备份目录"
-                    else -> "4 / 4 · 后台守护"
+            AnimatedContent(
+                targetState = currentStep,
+                transitionSpec = {
+                    MotionTokens.metricTickerSpec(
+                        forward = targetState >= initialState,
+                        reducedMotion = reducedMotion
+                    )
                 },
-                containerColor = CrateColors.TapeAmber
-            )
+                label = "oobeStepChip"
+            ) { step ->
+                CartoonChip(
+                    text = when (step) {
+                        1 -> "1 / 4 · 视觉主题"
+                        2 -> "2 / 4 · 运行模式"
+                        3 -> "3 / 4 · 备份目录"
+                        else -> "4 / 4 · 后台守护"
+                    },
+                    containerColor = CrateColors.TapeAmber
+                )
+            }
         }
 
-        when (currentStep) {
+        AnimatedContent(
+            targetState = currentStep,
+            transitionSpec = {
+                MotionTokens.directionalHorizontalSlideSpec(
+                    forward = targetState > initialState,
+                    reducedMotion = reducedMotion
+                )
+            },
+            label = "oobeStepContent"
+        ) { step ->
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (step) {
             1 -> {
                 CartoonCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -394,10 +444,13 @@ fun OobeScreen(
                 )
 
                 // 所选模式未通过权限校验时展示统一拦截卡片与修复入口，杜绝未授权误点下一步。
-                if (!modePermissionCheck.isAllowed || modeValidationError != null) {
-                    val errorText = modeValidationError ?: modePermissionCheck.reason.orEmpty()
+                AnimatedVisibility(
+                    visible = !modePermissionCheck.isAllowed || modeValidationError != null,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion)
+                ) {
                     OobePermissionWarningCard(
-                        message = errorText,
+                        message = activeWarningText.ifBlank { lastWarningText },
                         actionType = modePermissionCheck.actionType,
                         isBusy = isVerifyingMode,
                         onRequestShizukuPermission = onRequestShizukuPermission,
@@ -504,14 +557,22 @@ fun OobeScreen(
                     }
                 }
 
-                if (directoryError != null) {
+                AnimatedVisibility(
+                    visible = directoryError != null,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion)
+                ) {
                     Text(
-                        text = directoryError.orEmpty(),
+                        text = directoryError ?: lastDirectoryError,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
-                if (selectedTreeUri != null) {
+                AnimatedVisibility(
+                    visible = selectedTreeUri != null,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion)
+                ) {
                     CartoonButton(
                         text = "改用默认目录",
                         containerColor = CrateColors.KraftPaperSurface,
@@ -725,6 +786,8 @@ fun OobeScreen(
                 }
             }
         }
+            }
+        }
     }
 }
 
@@ -885,10 +948,25 @@ private fun OobeOptionCard(
     icon: ImageVector,
     onClick: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    // 预先合成不透明选中底色，避免半透明插值色在过渡期间被 CartoonCard 的透明度适配分支截获而硬切。
+    val selectedBg = scheme.primaryContainer.copy(alpha = 0.52f).compositeOver(scheme.surfaceContainerLow)
+    val animatedBg by animateColorAsState(
+        targetValue = if (selected) selectedBg else scheme.surfaceContainerLow,
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "oobeOptionBg"
+    )
+    val animatedBorder by animateColorAsState(
+        targetValue = if (selected) scheme.primary else semantics.borderColor,
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "oobeOptionBorder"
+    )
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
-        containerColor = if (selected) CrateColors.CardboardLight.copy(alpha = 0.42f) else CrateColors.CreamCard,
-        borderColor = CrateColors.InkOutline,
+        containerColor = animatedBg,
+        borderColor = animatedBorder,
         onClick = onClick,
         contentPadding = PaddingValues(14.dp)
     ) {
@@ -938,12 +1016,21 @@ private fun OobeOptionCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Icon(
-                imageVector = if (selected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                contentDescription = if (selected) "已选中" else "未选中",
-                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                modifier = Modifier.size(24.dp)
-            )
+            AnimatedContent(
+                targetState = selected,
+                transitionSpec = {
+                    MotionTokens.badgePopEnter(reducedMotion) togetherWith
+                        MotionTokens.badgePopExit(reducedMotion)
+                },
+                label = "oobeOptionCheckIcon"
+            ) { isSelected ->
+                Icon(
+                    imageVector = if (isSelected) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                    contentDescription = if (isSelected) "已选中" else "未选中",
+                    tint = if (isSelected) scheme.primary else scheme.outline,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
         }
     }
 }

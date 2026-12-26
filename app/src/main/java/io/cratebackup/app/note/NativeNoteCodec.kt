@@ -1,5 +1,6 @@
 package io.cratebackup.app.note
 
+import android.util.Log
 import io.cratebackup.app.nativebridge.RustBackupBridge
 import java.io.File
 import java.io.IOException
@@ -18,6 +19,8 @@ import org.json.JSONObject
  * 仅在 JVM 单元测试等未加载 `.so` 的环境下回退到等价 Kotlin 实现，确保测试与运行一致性。
  */
 internal object NativeNoteCodec {
+
+    private const val TAG = "CrateBackup.NoteCodec"
 
     /**
      * 计算指定本地文件的十六进制摘要，优先走 Rust 256 KiB 分块流式实现。
@@ -327,11 +330,36 @@ internal object NativeNoteCodec {
     /**
      * 调用 Rust 原生转换入口并解析 JSON 响应。
      *
+     * 当 Rust 返回非预期失败或抛出非取消异常时输出不含敏感正文内容的诊断告警，
+     * 以便排查原生编解码退化为 Kotlin 回退的路径；若捕获 [CancellationException] 则原样重抛。
+     *
      * @param request UTF-8 请求对象。
-     * @return 解析后的 JSON 响应对象；解析失败时返回空对象由调用方安全降级。
+     * @return 解析后的 JSON 响应对象；解析或调用失败时返回空对象由调用方安全降级。
+     * @throws CancellationException 当协程取消异常被捕获时原样抛出。
      */
-    private fun invokeNative(request: JSONObject): JSONObject =
-        runCatching {
-            JSONObject(RustBackupBridge.nativeTransformNotePayload(request.toString()))
-        }.getOrElse { JSONObject() }
+    private fun invokeNative(request: JSONObject): JSONObject {
+        val op = request.optString("op", "unknown")
+        return try {
+            val raw = RustBackupBridge.nativeTransformNotePayload(request.toString())
+            val json = JSONObject(raw)
+            if (!json.optBoolean("ok", false) && !json.optBoolean("unsupported", false)) {
+                // 仅记录操作类型与布尔元信息，严禁输出笔记正文、HTML 或附件名称等敏感内容。
+                val hasError = json.optString("error", "").isNotBlank()
+                val cancelled = json.optBoolean("cancelled", false)
+                Log.w(
+                    TAG,
+                    "原生笔记编解码未成功，回退 Kotlin 实现: op=$op, hasError=$hasError, cancelled=$cancelled, rawLength=${raw.length}"
+                )
+            }
+            json
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(
+                TAG,
+                "调用原生笔记编解码异常，回退 Kotlin 实现: op=$op, type=${t.javaClass.simpleName}"
+            )
+            JSONObject()
+        }
+    }
 }

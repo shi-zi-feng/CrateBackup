@@ -314,4 +314,64 @@ class RootShellHelperTest {
         assertFalse(scopedDu.contains("rm -rf"))
         assertFalse(scopedDu.contains("/*"))
     }
+
+    /**
+     * 验证外部存储恢复脚本在 `mkdir -p` 前优先保留已存在目标目录的属主，缺失或为 `0:0` 时从
+     * `/data/user/<uid>/<pkg>` 取应用 UID 搭配父目录 GID（最后才回退父目录属主），并逐路径执行 `restorecon -F`。
+     *
+     * 回归风险：防止把已存在包目录的 `<appUid>:ext_data_rw` 覆盖成父目录的 `media_rw:ext_data_rw`，
+     * 导致 Android 12–15 FUSE 模式下恢复后的应用报 `EACCES`。
+     */
+    @Test
+    fun buildRestoreExternalMediaScript_preservesExistingOwnerOrUsesAppUidWithParentGid() {
+        val srcDir = tempFolder.newFolder("ext_data_src")
+        val script = RootShellHelper.buildRestoreExternalMediaScript(
+            listOf(srcDir to "/data/media/0/Android/data/com.example.demo")
+        )
+        val preExistingOwnerIdx = script.indexOf("if [ -d '/data/media/0/Android/data/com.example.demo' ]; then OWNER=\$(stat -c '%u:%g' '/data/media/0/Android/data/com.example.demo' 2>/dev/null) ; fi")
+        val mkdirIdx = script.indexOf("mkdir -p '/data/media/0/Android/data/com.example.demo'")
+        assertTrue("必须在 mkdir -p 之前探测已有目标目录属主", preExistingOwnerIdx in 0 until mkdirIdx)
+        assertTrue(script.contains("if [ -z \"\$OWNER\" ] || [ \"\$OWNER\" = '0:0' ]; then"))
+        assertTrue(script.contains("APP_UID=\$(stat -c '%u' '/data/user/0/com.example.demo' 2>/dev/null)"))
+        assertTrue(script.contains("PARENT_GID=\$(stat -c '%g' '/data/media/0/Android/data' 2>/dev/null)"))
+        assertTrue(script.contains("OWNER=\"\$APP_UID:\$PARENT_GID\""))
+        assertTrue(script.contains("else OWNER=\$(stat -c '%u:%g' '/data/media/0/Android/data' 2>/dev/null) ; fi"))
+        assertTrue(script.contains("chown -R \"\$OWNER\" '/data/media/0/Android/data/com.example.demo'"))
+        assertTrue(script.contains("find '/data/media/0/Android/data/com.example.demo' -exec restorecon -F {} +"))
+    }
+
+    /**
+     * 验证 Root 直读 CLI 脚本不会用 `|| true` 吞掉 `chown`/`chmod` 失败，且在 CLI 退出码非零时优先返回 CLI 错误码。
+     */
+    @Test
+    fun buildRootNativeBackupCliScript_propagatesChownFailureAndCliExitCode() {
+        val script = RootShellHelper.buildRootNativeBackupCliScript(
+            cliExecutablePath = "/data/app/libcratebackup_cli.so",
+            requestJsonPath = "/data/user/0/io.cratebackup.app/cache/req.json",
+            chownTargets = listOf("/storage/emulated/0/CrateBackup/demo.cbak"),
+            callerUid = 10256
+        )
+        assertFalse(script.contains("|| true"))
+        assertTrue(script.contains("CHOWN_RC=0"))
+        assertTrue(script.contains("chown -R 10256:10256 '/storage/emulated/0/CrateBackup/demo.cbak' 2>/dev/null || CHOWN_RC=\$?"))
+        assertTrue(script.contains("chmod -R u+rwX '/storage/emulated/0/CrateBackup/demo.cbak' 2>/dev/null || CHOWN_RC=\$?"))
+        assertTrue(script.contains("if [ \"\$RC\" -ne 0 ]; then exit \"\$RC\"; fi ; exit \"\$CHOWN_RC\""))
+    }
+
+    /**
+     * 验证饱和算术与 `parseBatchedDuOutput` 在极端大数值下不会发生 `Long` 溢出回绕为负数。
+     */
+    @Test
+    fun saturatingArithmeticAndDuParsing_guardAgainstLongOverflow() {
+        assertEquals(Long.MAX_VALUE, RootShellHelper.saturatingAdd(Long.MAX_VALUE - 5L, 100L))
+        assertEquals(Long.MAX_VALUE, RootShellHelper.saturatingMultiply(Long.MAX_VALUE / 2L, 4L))
+
+        val hugeKib = Long.MAX_VALUE / 10L
+        val stdout = """
+            $hugeKib	/data/user/0/com.example.huge
+            $hugeKib	/data/user_de/0/com.example.huge
+        """.trimIndent()
+        val totals = RootShellHelper.parseBatchedDuOutput(stdout)
+        assertEquals(Long.MAX_VALUE, totals["0:com.example.huge"])
+    }
 }

@@ -6,9 +6,11 @@ import android.util.Log
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -292,25 +294,16 @@ open class RootShellHelper {
         cancelCheck: (() -> Boolean)? = null,
         onProgress: ((Int, Int, Long, Long, Long) -> Unit)? = null
     ): String? {
-        val qCli = quoteShellArg(cliExecutablePath)
-        val qReq = quoteShellArg(requestJsonFile.absolutePath)
-        val chownCmd = chownTargets
-            .filter { it.isNotBlank() }
-            .joinToString(" ; ") { target ->
-                val qTarget = quoteShellArg(target)
-                "if [ -e $qTarget ]; then chown -R $callerUid:$callerUid $qTarget 2>/dev/null || true; chmod -R u+rwX $qTarget 2>/dev/null || true; fi"
-            }
-        val script = buildString {
-            append("$qCli --request $qReq ; RC=\$? ; ")
-            if (chownCmd.isNotEmpty()) {
-                append("$chownCmd ; ")
-            }
-            append("exit \$RC")
-        }
+        val script = buildRootNativeBackupCliScript(
+            cliExecutablePath = cliExecutablePath,
+            requestJsonPath = requestJsonFile.absolutePath,
+            chownTargets = chownTargets,
+            callerUid = callerUid
+        )
 
         var resultJson: String? = null
         // 超大应用（如 25GB+ 微信）允许最长 30 分钟流式直读压缩，随时可通过 cancelCheck 秒级取消。
-        execSu(
+        val result = execSu(
             command = script,
             timeoutMs = 1_800_000L,
             cancelCheck = cancelCheck,
@@ -336,6 +329,16 @@ open class RootShellHelper {
                 }
             }
         )
+        // 必须校验退出码，避免 CLI 已打印 @@RESULT: 但后续 chown/chmod 失败时误信结果并遗留 root 属主文件。
+        if (!result.isSuccess) {
+            runCatching {
+                Log.w(
+                    "CrateBackup.RootDirect",
+                    "native CLI exited abnormally: exit=${result.exitCode} timedOut=${result.timedOut}"
+                )
+            }
+            return null
+        }
         return resultJson
     }
 
@@ -689,11 +692,7 @@ open class RootShellHelper {
             return ShellCommandResult(exitCode = 0, stdout = "无外部数据需要恢复", stderr = "")
         }
 
-        val script = pairs.joinToString(" && ") { (src, dst) ->
-            val qSrc = quoteShellArg(src.absolutePath)
-            val qDst = quoteShellArg(dst)
-            "mkdir -p $qDst && cp -a $qSrc/. $qDst/"
-        }
+        val script = buildRestoreExternalMediaScript(pairs)
         val timeoutMs = estimateRestoreTimeoutMs(pairs.map { it.first })
         return execSu(script, timeoutMs = timeoutMs, cancelCheck = cancelCheck)
     }
@@ -901,6 +900,9 @@ open class RootShellHelper {
     /**
      * 启动外部进程并并发排空 UTF-8 标准输出与标准错误流，彻底避免 64KB 管道缓冲区写满引发的永久死锁。
      *
+     * 取消或超时后除强杀进程外，必须主动关闭 stdin/stdout/stderr 管道，防止被孙进程继承的管道阻塞
+     * `readLine()`/`readText()` 导致 `coroutineScope` 永久挂起；[CancellationException] 一律向上重抛。
+     *
      * @param args 进程命令行参数列表。
      * @param timeoutMs 最大等待时间（毫秒）。
      * @param cancelCheck 可选取消检测回调。
@@ -914,13 +916,16 @@ open class RootShellHelper {
         onStdoutLine: ((String) -> Unit)? = null
     ): ShellCommandResult = coroutineScope {
         var process: Process? = null
+        var stdoutDeferred: kotlinx.coroutines.Deferred<String>? = null
+        var stderrDeferred: kotlinx.coroutines.Deferred<String>? = null
+        var completedNormally = false
         try {
             process = ProcessBuilder(args).start()
             val activeProcess = process
 
             // 必须先启动并行协程排空 stdout 与 stderr，绝不能在 waitFor 之后再读流，否则输出超 64KB 会永久死锁。
-            val stdoutDeferred = async(Dispatchers.IO) {
-                runCatching {
+            stdoutDeferred = async(Dispatchers.IO) {
+                try {
                     val sb = StringBuilder()
                     activeProcess.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                         var line: String? = reader.readLine()
@@ -932,18 +937,30 @@ open class RootShellHelper {
                         }
                     }
                     sb.toString()
-                }.getOrDefault("")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    ""
+                }
             }
-            val stderrDeferred = async(Dispatchers.IO) {
-                runCatching {
+            stderrDeferred = async(Dispatchers.IO) {
+                try {
                     activeProcess.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                }.getOrDefault("")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    ""
+                }
             }
 
-            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(100L))
+            val safeTimeoutMs = timeoutMs.coerceIn(100L, TimeUnit.DAYS.toMillis(1))
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(safeTimeoutMs)
             var finished = false
             var cancelledByCaller = false
             while (!finished) {
+                if (!coroutineContext.isActive) {
+                    throw CancellationException("Root 命令协程已取消")
+                }
                 if (cancelCheck?.invoke() == true) {
                     cancelledByCaller = true
                     break
@@ -952,12 +969,12 @@ open class RootShellHelper {
                 if (remainingMs <= 0L) {
                     break
                 }
-                val sliceMs = if (cancelCheck != null) minOf(remainingMs, 150L) else remainingMs
+                val sliceMs = minOf(remainingMs, 150L)
                 finished = activeProcess.waitFor(sliceMs, TimeUnit.MILLISECONDS)
             }
 
             if (cancelledByCaller) {
-                runCatching { activeProcess.destroyForcibly() }
+                forceStopAndCloseStreams(activeProcess)
                 stdoutDeferred.cancel()
                 stderrDeferred.cancel()
                 return@coroutineScope ShellCommandResult(
@@ -969,7 +986,7 @@ open class RootShellHelper {
             }
 
             if (!finished) {
-                runCatching { activeProcess.destroyForcibly() }
+                forceStopAndCloseStreams(activeProcess)
                 stdoutDeferred.cancel()
                 stderrDeferred.cancel()
                 return@coroutineScope ShellCommandResult(
@@ -982,21 +999,43 @@ open class RootShellHelper {
 
             val stdout = stdoutDeferred.await().trim()
             val stderr = stderrDeferred.await().trim()
+            completedNormally = true
             ShellCommandResult(
                 exitCode = activeProcess.exitValue(),
                 stdout = stdout,
                 stderr = stderr,
                 timedOut = false
             )
-        } catch (t: Throwable) {
-            runCatching { process?.destroyForcibly() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
             ShellCommandResult(
                 exitCode = -1,
                 stdout = "",
-                stderr = t.message ?: t.javaClass.simpleName,
+                stderr = error.message ?: error.javaClass.simpleName,
                 timedOut = false
             )
+        } finally {
+            if (!completedNormally) {
+                // 关闭可能被孙进程继承的管道，确保排空协程立刻解除阻塞并退出 coroutineScope。
+                forceStopAndCloseStreams(process)
+                stdoutDeferred?.cancel()
+                stderrDeferred?.cancel()
+            }
         }
+    }
+
+    /**
+     * 强制终止子进程并立即关闭其标准输入、输出与错误管道。
+     *
+     * @param process 待清理的外部进程；为空时忽略。
+     */
+    private fun forceStopAndCloseStreams(process: Process?) {
+        if (process == null) return
+        runCatching { process.destroyForcibly() }
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        runCatching { process.outputStream.close() }
     }
 
     /**
@@ -1029,20 +1068,49 @@ open class RootShellHelper {
             estimateRestoreTimeoutMs(directories.filterNotNull())
 
         /**
+         * 非负长整型饱和加法，防止超大目录或异常 `du` 输出导致 `Long` 溢出回绕为负数。
+         *
+         * @param a 非负左操作数。
+         * @param b 非负右操作数。
+         * @return 饱和后的和（上限为 [Long.MAX_VALUE]）。
+         */
+        internal fun saturatingAdd(a: Long, b: Long): Long {
+            val safeA = a.coerceAtLeast(0L)
+            val safeB = b.coerceAtLeast(0L)
+            return if (safeA > Long.MAX_VALUE - safeB) Long.MAX_VALUE else safeA + safeB
+        }
+
+        /**
+         * 非负长整型饱和乘法，防止异常 `du` 行 `kib * 1024L` 溢出回绕。
+         *
+         * @param a 非负左操作数。
+         * @param b 非负右操作数。
+         * @return 饱和后的积（上限为 [Long.MAX_VALUE]）。
+         */
+        internal fun saturatingMultiply(a: Long, b: Long): Long {
+            val safeA = a.coerceAtLeast(0L)
+            val safeB = b.coerceAtLeast(0L)
+            if (safeA == 0L || safeB == 0L) return 0L
+            return if (safeA > Long.MAX_VALUE / safeB) Long.MAX_VALUE else safeA * safeB
+        }
+
+        /**
          * 按待恢复目录大小估算 Root 复制、递归改属主和 SELinux 上下文修复所需的最长时间。
          *
          * @param directories 待写入设备数据目录的本地解包目录列表。
          * @return 估算超时时间，至少两分钟，最多 45 分钟。
          */
         internal fun estimateRestoreTimeoutMs(directories: List<File>): Long {
-            val totalBytes = directories.sumOf { directorySizeBytes(it) }.coerceAtLeast(0L)
+            val totalBytes = directories.fold(0L) { acc, dir ->
+                saturatingAdd(acc, directorySizeBytes(dir))
+            }
             val transferMs = if (totalBytes == 0L) {
                 0L
             } else {
                 val wholeSecondsMs = (totalBytes / ROOT_RESTORE_BYTES_PER_SECOND) * 1_000L
                 val remainderMs = (totalBytes % ROOT_RESTORE_BYTES_PER_SECOND) * 1_000L /
                     ROOT_RESTORE_BYTES_PER_SECOND
-                (wholeSecondsMs + remainderMs).coerceAtLeast(1_000L)
+                saturatingAdd(wholeSecondsMs, remainderMs).coerceAtLeast(1_000L)
             }
             val availableTransferMs = ROOT_RESTORE_MAX_TIMEOUT_MS - ROOT_RESTORE_MIN_TIMEOUT_MS
             return ROOT_RESTORE_MIN_TIMEOUT_MS + transferMs.coerceAtMost(availableTransferMs)
@@ -1060,7 +1128,7 @@ open class RootShellHelper {
             return directory.walkTopDown()
                 .onEnter { !Files.isSymbolicLink(it.toPath()) }
                 .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
-                .sumOf { it.length().coerceAtLeast(0L) }
+                .fold(0L) { acc, file -> saturatingAdd(acc, file.length().coerceAtLeast(0L)) }
         }
 
         private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
@@ -1173,8 +1241,8 @@ open class RootShellHelper {
                 if (!isValidPackageName(pkg)) return@forEach
 
                 val key = "$uid:$pkg"
-                val bytes = kib * 1024L
-                totals[key] = (totals[key] ?: 0L) + bytes
+                val bytes = saturatingMultiply(kib, 1024L)
+                totals[key] = saturatingAdd(totals[key] ?: 0L, bytes)
             }
             return totals
         }
@@ -1633,6 +1701,82 @@ open class RootShellHelper {
                     append("pm install-write -S $size \"\$SESSION\" $entryName $qFile && ")
                 }
                 append("pm install-commit \"\$SESSION\"")
+            }
+        }
+
+        /**
+         * 构造执行 Rust Root 零暂存 CLI 并在结束后归还输出文件属主与权限的安全 Shell 脚本。
+         *
+         * `chown`/`chmod` 失败不会被 `|| true` 吞掉：若 CLI 本身失败则优先返回 CLI 退出码，否则返回属主修复错误码。
+         *
+         * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
+         * @param requestJsonPath 临时 UTF-8 请求 JSON 文件路径。
+         * @param chownTargets 需要移交属主的输出文件或目录路径列表。
+         * @param callerUid 调用方应用进程 UID。
+         * @return 安全转义后的 POSIX Shell 脚本。
+         */
+        internal fun buildRootNativeBackupCliScript(
+            cliExecutablePath: String,
+            requestJsonPath: String,
+            chownTargets: List<String>,
+            callerUid: Int
+        ): String {
+            val qCli = quoteShellArg(cliExecutablePath)
+            val qReq = quoteShellArg(requestJsonPath)
+            val validTargets = chownTargets.filter { it.isNotBlank() }
+            if (validTargets.isEmpty()) {
+                return "$qCli --request $qReq"
+            }
+            val chownCmd = validTargets.joinToString(" ; ") { target ->
+                val qTarget = quoteShellArg(target)
+                "if [ -e $qTarget ]; then " +
+                    "chown -R $callerUid:$callerUid $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
+                    "chmod -R u+rwX $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
+                    "fi"
+            }
+            return "$qCli --request $qReq ; RC=\$? ; CHOWN_RC=0 ; $chownCmd ; " +
+                "if [ \"\$RC\" -ne 0 ]; then exit \"\$RC\"; fi ; exit \"\$CHOWN_RC\""
+        }
+
+        /**
+         * 构造恢复外部存储目录（`/data/media/<uid>/Android/{data,obb,media}/<pkg>`）并修复属主与 SELinux 上下文的脚本。
+         *
+         * 在执行 `mkdir -p` 之前优先保留目标目录已有的真实 `uid:gid`（避免把 `<appUid>:ext_data_rw` 覆盖为
+         * 父目录的 `media_rw:ext_data_rw`）；若目标目录尚未存在或异常为 `0:0`，则尝试从 `/data/user/<uid>/<pkg>`
+         * 读取应用 UID 并搭配父目录 GID，最后才回退为父目录属主。复制完成后逐项执行 `restorecon -F`，
+         * 防止 Android 12–15 FUSE 环境下恢复后的应用读写时报 `EACCES`。
+         *
+         * @param pairs `(本地解包源目录, 设备目标绝对路径)` 列表。
+         * @return 安全转义后的 POSIX Shell 脚本。
+         */
+        internal fun buildRestoreExternalMediaScript(pairs: List<Pair<File, String>>): String {
+            return pairs.joinToString(" && ") { (src, dst) ->
+                val normalizedDst = dst.trimEnd('/')
+                val qSrc = quoteShellArg(src.absolutePath)
+                val qDst = quoteShellArg(normalizedDst)
+                val qParent = quoteShellArg(normalizedDst.substringBeforeLast('/'))
+                val mediaMatch = DU_EXTERNAL_MEDIA_REGEX.matchEntire(normalizedDst)
+                val fallbackOwnerBlock = if (mediaMatch != null) {
+                    val uid = mediaMatch.groupValues[1]
+                    val pkg = mediaMatch.groupValues[2]
+                    val qCeDir = quoteShellArg("/data/user/$uid/$pkg")
+                    "APP_UID=\$(stat -c '%u' $qCeDir 2>/dev/null) ; " +
+                        "PARENT_GID=\$(stat -c '%g' $qParent 2>/dev/null) ; " +
+                        "if [ -n \"\$APP_UID\" ] && [ -n \"\$PARENT_GID\" ]; then " +
+                        "OWNER=\"\$APP_UID:\$PARENT_GID\" ; " +
+                        "else OWNER=\$(stat -c '%u:%g' $qParent 2>/dev/null) ; fi"
+                } else {
+                    "OWNER=\$(stat -c '%u:%g' $qParent 2>/dev/null)"
+                }
+                // 在当前 Shell 分组内先捕获已有属主（mkdir -p 之前），防止新建目录或父目录属主覆盖目标应用 UID。
+                "{ OWNER='' ; APP_UID='' ; PARENT_GID='' ; " +
+                    "if [ -d $qDst ]; then OWNER=\$(stat -c '%u:%g' $qDst 2>/dev/null) ; fi ; " +
+                    "if [ -z \"\$OWNER\" ] || [ \"\$OWNER\" = '0:0' ]; then $fallbackOwnerBlock ; fi ; " +
+                    "[ -n \"\$OWNER\" ] ; } && " +
+                    "mkdir -p $qDst && " +
+                    "cp -a $qSrc/. $qDst/ && " +
+                    "chown -R \"\$OWNER\" $qDst && " +
+                    "find $qDst -exec restorecon -F {} +"
             }
         }
 

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 桌面小组件深色主题配色（与后台通知深色纸箱工坊色板一致） -->
+    <color name="widget_bg">#FF211B17</color>
+    <color name="widget_title">#FFF5E8D6</color>
+    <color name="widget_subtitle">#FFD4C2AE</color>
+    <color name="widget_btn_bg">#FFA86F38</color>
+    <color name="widget_btn_text">#FFFFFDF8</color>
+</resources>

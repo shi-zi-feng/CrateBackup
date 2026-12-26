@@ -20,7 +20,6 @@ import io.cratebackup.app.domain.KeepAliveConfig
 import io.cratebackup.app.domain.ScheduleBackupConfig
 import java.io.File
 import java.io.IOException
-import java.util.Base64
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
@@ -35,8 +34,9 @@ private val Context.crateBackupDataStore: DataStore<Preferences> by preferencesD
 /**
  * 负责 [BackupSettings] 的持久化读写与默认值解析。
  *
- * 所有字符串编解码均显式采用 `Charsets.UTF_8`；默认加密口令使用 Base64（UTF-8 字节）存储
- * 且严禁在任何日志中输出明文口令。
+ * 所有字符串编解码均显式采用 `Charsets.UTF_8`；默认加密口令、FTP 密码与云端/NAS 密码均通过
+ * [SecretCipher] 使用 Android Keystore AES-GCM 加密（`enc:v1:` 前缀）落盘，并透明兼容读取历史 Base64 值，
+ * 严禁在任何日志中输出明文口令或密文。
  *
  * @property context 应用上下文，用于访问 DataStore 与解析默认备份存储目录。
  */
@@ -125,7 +125,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * 持久化远程 FTP 备份服务器配置；密码采用显式 UTF-8 Base64 编码存储且绝不写入日志。
+     * 持久化远程 FTP 备份服务器配置；密码经 [SecretCipher]（Android Keystore AES-GCM）加密存储且绝不写入日志。
      *
      * @param config 新的 FTP 配置对象。
      */
@@ -137,8 +137,7 @@ class SettingsRepository(private val context: Context) {
             if (config.password.isEmpty()) {
                 prefs.remove(KEY_FTP_PASSWORD_B64)
             } else {
-                prefs[KEY_FTP_PASSWORD_B64] = Base64.getEncoder()
-                    .encodeToString(config.password.toByteArray(Charsets.UTF_8))
+                prefs[KEY_FTP_PASSWORD_B64] = SecretCipher.encrypt(config.password)
             }
             prefs[KEY_FTP_REMOTE_DIR] = config.remoteDir.trim().ifBlank { "/CrateBackup" }
             prefs[KEY_FTP_AUTO_UPLOAD] = config.autoUploadAfterBackup
@@ -171,7 +170,7 @@ class SettingsRepository(private val context: Context) {
      * 更新归档加密开关与默认口令。
      *
      * @param enabled 是否启用 ChaCha20-Poly1305 加密。
-     * @param passphrase 默认口令；采用显式 UTF-8 Base64 编码保存，空串时清除保存的口令。
+     * @param passphrase 默认口令；经 [SecretCipher]（Android Keystore AES-GCM）加密保存，空串时清除保存的口令。
      */
     suspend fun updateEncryption(enabled: Boolean, passphrase: String) {
         context.crateBackupDataStore.edit { prefs ->
@@ -179,9 +178,7 @@ class SettingsRepository(private val context: Context) {
             if (passphrase.isEmpty()) {
                 prefs.remove(KEY_DEFAULT_PASSPHRASE_B64)
             } else {
-                val encoded = Base64.getEncoder()
-                    .encodeToString(passphrase.toByteArray(Charsets.UTF_8))
-                prefs[KEY_DEFAULT_PASSPHRASE_B64] = encoded
+                prefs[KEY_DEFAULT_PASSPHRASE_B64] = SecretCipher.encrypt(passphrase)
             }
         }
     }
@@ -228,7 +225,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * 持久化云端 / NAS（WebDAV / SFTP / SMB）远程存储配置；密码显式 UTF-8 Base64 编码保存且绝不写日志。
+     * 持久化云端 / NAS（WebDAV / SFTP / SMB）远程存储配置；密码经 [SecretCipher]（Android Keystore AES-GCM）加密保存且绝不写日志。
      *
      * @param config 新的远程存储配置。
      */
@@ -241,8 +238,7 @@ class SettingsRepository(private val context: Context) {
             if (config.password.isEmpty()) {
                 prefs.remove(KEY_CLOUD_PASSWORD_B64)
             } else {
-                prefs[KEY_CLOUD_PASSWORD_B64] = Base64.getEncoder()
-                    .encodeToString(config.password.toByteArray(Charsets.UTF_8))
+                prefs[KEY_CLOUD_PASSWORD_B64] = SecretCipher.encrypt(config.password)
             }
             prefs[KEY_CLOUD_REMOTE_PATH] = config.remotePath.trim().ifBlank { "/CrateBackup" }
             prefs[KEY_CLOUD_USE_TLS] = config.useTls
@@ -329,11 +325,7 @@ class SettingsRepository(private val context: Context) {
             ?: defaultBackupDirPath()
 
         val decodedPassphrase = prefs[KEY_DEFAULT_PASSPHRASE_B64]
-            ?.let { encoded ->
-                runCatching {
-                    String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
-                }.getOrDefault("")
-            }
+            ?.let { stored -> SecretCipher.decrypt(stored) }
             .orEmpty()
 
         val themeStyle = runCatching {
@@ -343,11 +335,7 @@ class SettingsRepository(private val context: Context) {
         }.getOrDefault(AppThemeStyle.CARTOON_CRAFT)
 
         val decodedFtpPassword = prefs[KEY_FTP_PASSWORD_B64]
-            ?.let { encoded ->
-                runCatching {
-                    String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
-                }.getOrDefault("")
-            }
+            ?.let { stored -> SecretCipher.decrypt(stored) }
             .orEmpty()
 
         val ftpConfig = FtpConfig(
@@ -364,11 +352,7 @@ class SettingsRepository(private val context: Context) {
         }.getOrDefault(CloudProtocol.WEBDAV)
 
         val decodedCloudPassword = prefs[KEY_CLOUD_PASSWORD_B64]
-            ?.let { encoded ->
-                runCatching {
-                    String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
-                }.getOrDefault("")
-            }
+            ?.let { stored -> SecretCipher.decrypt(stored) }
             .orEmpty()
 
         val cloudConfig = CloudRemoteConfig(

@@ -78,4 +78,23 @@ class RootMediaRestoreTest {
 
         assertTrue(waiting.isCancelled)
     }
+
+    /**
+     * 验证回传的媒体相对路径校验拒绝越界段、反斜杠、空字符与空路径段，防止拼接路径时越界。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun isValidRelativeMediaPath_rejectsTraversalBackslashAndNul() {
+        assertTrue(RootMediaRestore.isValidRelativeMediaPath("DCIM/Camera/IMG_001.jpg"))
+        assertTrue(RootMediaRestore.isValidRelativeMediaPath("clip.mp4"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath(""))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("/DCIM/a.jpg"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM/a.jpg/"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM//a.jpg"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM/../a.jpg"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM/./a.jpg"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM\\Camera/a.jpg"))
+        assertFalse(RootMediaRestore.isValidRelativeMediaPath("DCIM/a\u0000.jpg"))
+    }
 }

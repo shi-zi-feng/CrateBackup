@@ -103,7 +103,17 @@ fn restore_files(
             return Err(CoreError::InvalidArgument("相册载荷含非普通文件".into()));
         }
         let to = open_directory(&target, Path::new(parent), Some(owner))?;
-        let published = publish_file(&mut input, &metadata, &to, name, owner, &mut buffer, cancel, 10_000)?
+        let published = publish_file(
+            &mut input,
+            &metadata,
+            &to,
+            name,
+            owner,
+            Mode::from_raw_mode(0o664),
+            &mut buffer,
+            cancel,
+            10_000,
+        )?
             .ok_or_else(|| CoreError::Io("相册文件重名过多".into()))?;
         if parent.is_empty() {
             on_published(&published)?;
@@ -130,7 +140,7 @@ pub(super) fn open_storage_root(path: &Path) -> CoreResult<OwnedFd> {
     open_directory(&root, relative, None)
 }
 
-/// 以 root 描述符为边界逐段打开 relative，可按 owner 创建缺少的目标父目录。
+/// 以 root 描述符为边界逐段打开 relative，可按 owner 与默认共享存储权限（`0o775`）创建缺少的目标父目录。
 ///
 /// 返回目标目录描述符。源目录不得新建，且每一段均禁止跟随符号链接。
 /// 并发创建目录时重用对方已经创建的目录，避免修改已有目录的属主。
@@ -138,6 +148,18 @@ pub(super) fn open_directory(
     root: &OwnedFd,
     relative: &Path,
     owner: Option<(Uid, Gid)>,
+) -> CoreResult<OwnedFd> {
+    open_directory_with_mode(root, relative, owner, Mode::from_raw_mode(0o775))
+}
+
+/// 以 root 描述符为边界逐段打开 relative，可按指定属主与权限模式创建缺少的父目录。
+///
+/// 暂存到应用私有目录时应传入 `0o700`，发布到共享存储时传入 `0o775`。
+pub(super) fn open_directory_with_mode(
+    root: &OwnedFd,
+    relative: &Path,
+    owner: Option<(Uid, Gid)>,
+    dir_mode: Mode,
 ) -> CoreResult<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut current = fs_result(openat(root, ".", flags, Mode::empty()))?;
@@ -148,8 +170,7 @@ pub(super) fn open_directory(
         let opened = openat(&current, name, flags, Mode::empty());
         current = match (opened, owner) {
             (Err(Errno::NOENT), Some((uid, gid))) => {
-                let mode = Mode::from_raw_mode(0o775);
-                let created = match mkdirat(&current, name, mode) {
+                let created = match mkdirat(&current, name, dir_mode) {
                     Ok(()) => true,
                     Err(Errno::EXIST) => false,
                     Err(error) => return fs_result(Err(error)),
@@ -157,7 +178,7 @@ pub(super) fn open_directory(
                 let directory = fs_result(openat(&current, name, flags, Mode::empty()))?;
                 if created {
                     fs_result(fchown(&directory, Some(uid), Some(gid)))?;
-                    fs_result(fchmod(&directory, mode))?;
+                    fs_result(fchmod(&directory, dir_mode))?;
                 }
                 directory
             }
@@ -169,15 +190,17 @@ pub(super) fn open_directory(
 
 /// 将 input 写入目标目录的隐藏临时文件，校验长度并原子发布。
 ///
-/// metadata 提供原始长度和时间戳，owner 来自目标目录，buffer 由调用方跨文件复用。
-/// max_candidates 为 1 时同名文件直接跳过，更多候选名允许追加序号。返回实际名称或无可用名称。
-/// 取消、无可用名称或 I/O 失败时清理尚未发布的临时文件。
+/// metadata 提供原始长度和时间戳，owner 来自目标目录，file_mode 指定发布权限（私有暂存区 `0o600`、共享存储 `0o664`），
+/// buffer 由调用方跨文件复用。max_candidates 为 1 时同名文件直接跳过，更多候选名允许追加序号。
+/// 返回实际名称或无可用名称。取消、无可用名称或 I/O 失败时清理尚未发布的临时文件。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_file(
     input: &mut File,
     metadata: &std::fs::Metadata,
     target: &OwnedFd,
     name: &str,
     owner: (Uid, Gid),
+    file_mode: Mode,
     buffer: &mut [u8],
     cancel: &CancelChecker,
     max_candidates: u32,
@@ -196,7 +219,7 @@ pub(super) fn publish_file(
             return Err(CoreError::Io("相册恢复字节数校验失败".into()));
         }
         fs_result(fchown(&output, Some(owner.0), Some(owner.1)))?;
-        fs_result(fchmod(&output, Mode::from_raw_mode(0o664)))?;
+        fs_result(fchmod(&output, file_mode))?;
         if let Ok(time) = metadata.modified() {
             // 未提供 EXIF 拍摄时间时，系统可用文件时间作为图库排序依据。
             output.set_modified(time)?;

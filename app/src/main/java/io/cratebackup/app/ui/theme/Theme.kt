@@ -1,6 +1,8 @@
 package io.cratebackup.app.ui.theme
 
 import android.os.Build
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
@@ -324,9 +326,107 @@ private fun buildSemanticColors(
 }
 
 /**
+ * 使用统一颜色动画规格平滑插值单个主题色槽位。
+ *
+ * @param target 目标颜色。
+ * @param spec 动画规格（减弱动效时为 `snap()`）。
+ * @param label Compose 动画调试标签。
+ * @return 当前帧插值后的颜色。
+ */
+@Composable
+private fun animatedThemeColor(
+    target: Color,
+    spec: FiniteAnimationSpec<Color>,
+    label: String
+): Color {
+    val animated = animateColorAsState(
+        targetValue = target,
+        animationSpec = spec,
+        label = label
+    )
+    return animated.value
+}
+
+/**
+ * 平滑插值整套 Material 3 [ColorScheme] 色彩槽位，避免主题风格或深浅色切换时硬闪。
+ *
+ * @param target 目标配色方案。
+ * @param spec 颜色过渡动画规格。
+ * @return 当前帧插值后的 [ColorScheme]。
+ */
+@Composable
+private fun animateColorScheme(
+    target: ColorScheme,
+    spec: FiniteAnimationSpec<Color>
+): ColorScheme = target.copy(
+    primary = animatedThemeColor(target.primary, spec, "schemePrimary"),
+    onPrimary = animatedThemeColor(target.onPrimary, spec, "schemeOnPrimary"),
+    primaryContainer = animatedThemeColor(target.primaryContainer, spec, "schemePrimaryContainer"),
+    onPrimaryContainer = animatedThemeColor(target.onPrimaryContainer, spec, "schemeOnPrimaryContainer"),
+    inversePrimary = animatedThemeColor(target.inversePrimary, spec, "schemeInversePrimary"),
+    secondary = animatedThemeColor(target.secondary, spec, "schemeSecondary"),
+    onSecondary = animatedThemeColor(target.onSecondary, spec, "schemeOnSecondary"),
+    secondaryContainer = animatedThemeColor(target.secondaryContainer, spec, "schemeSecondaryContainer"),
+    onSecondaryContainer = animatedThemeColor(target.onSecondaryContainer, spec, "schemeOnSecondaryContainer"),
+    tertiary = animatedThemeColor(target.tertiary, spec, "schemeTertiary"),
+    onTertiary = animatedThemeColor(target.onTertiary, spec, "schemeOnTertiary"),
+    tertiaryContainer = animatedThemeColor(target.tertiaryContainer, spec, "schemeTertiaryContainer"),
+    onTertiaryContainer = animatedThemeColor(target.onTertiaryContainer, spec, "schemeOnTertiaryContainer"),
+    background = animatedThemeColor(target.background, spec, "schemeBackground"),
+    onBackground = animatedThemeColor(target.onBackground, spec, "schemeOnBackground"),
+    surface = animatedThemeColor(target.surface, spec, "schemeSurface"),
+    onSurface = animatedThemeColor(target.onSurface, spec, "schemeOnSurface"),
+    surfaceVariant = animatedThemeColor(target.surfaceVariant, spec, "schemeSurfaceVariant"),
+    onSurfaceVariant = animatedThemeColor(target.onSurfaceVariant, spec, "schemeOnSurfaceVariant"),
+    surfaceTint = animatedThemeColor(target.surfaceTint, spec, "schemeSurfaceTint"),
+    inverseSurface = animatedThemeColor(target.inverseSurface, spec, "schemeInverseSurface"),
+    inverseOnSurface = animatedThemeColor(target.inverseOnSurface, spec, "schemeInverseOnSurface"),
+    error = animatedThemeColor(target.error, spec, "schemeError"),
+    onError = animatedThemeColor(target.onError, spec, "schemeOnError"),
+    errorContainer = animatedThemeColor(target.errorContainer, spec, "schemeErrorContainer"),
+    onErrorContainer = animatedThemeColor(target.onErrorContainer, spec, "schemeOnErrorContainer"),
+    outline = animatedThemeColor(target.outline, spec, "schemeOutline"),
+    outlineVariant = animatedThemeColor(target.outlineVariant, spec, "schemeOutlineVariant"),
+    scrim = animatedThemeColor(target.scrim, spec, "schemeScrim"),
+    surfaceBright = animatedThemeColor(target.surfaceBright, spec, "schemeSurfaceBright"),
+    surfaceDim = animatedThemeColor(target.surfaceDim, spec, "schemeSurfaceDim"),
+    surfaceContainer = animatedThemeColor(target.surfaceContainer, spec, "schemeSurfaceContainer"),
+    surfaceContainerHigh = animatedThemeColor(target.surfaceContainerHigh, spec, "schemeSurfaceContainerHigh"),
+    surfaceContainerHighest = animatedThemeColor(target.surfaceContainerHighest, spec, "schemeSurfaceContainerHighest"),
+    surfaceContainerLow = animatedThemeColor(target.surfaceContainerLow, spec, "schemeSurfaceContainerLow"),
+    surfaceContainerLowest = animatedThemeColor(target.surfaceContainerLowest, spec, "schemeSurfaceContainerLowest")
+)
+
+/**
+ * 平滑插值语义化辅助色板，确保描边、投影与徽章容器色与主配色同步过渡。
+ *
+ * @param target 目标语义色板。
+ * @param spec 颜色过渡动画规格。
+ * @return 当前帧插值后的 [CrateSemanticColors]。
+ */
+@Composable
+private fun animateSemanticColors(
+    target: CrateSemanticColors,
+    spec: FiniteAnimationSpec<Color>
+): CrateSemanticColors = target.copy(
+    borderColor = animatedThemeColor(target.borderColor, spec, "semBorder"),
+    shadowColor = animatedThemeColor(target.shadowColor, spec, "semShadow"),
+    successContainer = animatedThemeColor(target.successContainer, spec, "semSuccessContainer"),
+    onSuccessContainer = animatedThemeColor(target.onSuccessContainer, spec, "semOnSuccessContainer"),
+    violetContainer = animatedThemeColor(target.violetContainer, spec, "semVioletContainer"),
+    onVioletContainer = animatedThemeColor(target.onVioletContainer, spec, "semOnVioletContainer"),
+    cyanContainer = animatedThemeColor(target.cyanContainer, spec, "semCyanContainer"),
+    onCyanContainer = animatedThemeColor(target.onCyanContainer, spec, "semOnCyanContainer"),
+    accentContainer = animatedThemeColor(target.accentContainer, spec, "semAccentContainer"),
+    onAccentContainer = animatedThemeColor(target.onAccentContainer, spec, "semOnAccentContainer"),
+    mutedText = animatedThemeColor(target.mutedText, spec, "semMutedText")
+)
+
+/**
  * CrateBackup 全局四态自适应主题入口 Composable。
  *
- * 完整支持以下四种视觉组合且全部满足 WCAG AA+ 高对比度：
+ * 完整支持以下四种视觉组合且全部满足 WCAG AA+ 高对比度，并在切换风格或深浅色时提供连续色彩过渡
+ * （系统开启减弱动效时自动切换为瞬时更新）：
  * 1. `CARTOON_CRAFT` 浅色（暖牛皮纸 + 深墨线）
  * 2. `CARTOON_CRAFT` 深色（深胡桃木纸箱 + 暖奶白文字）
  * 3. `MATERIAL_YOU` 浅色（莫奈动态浅色 / MD3 浅色兜底）
@@ -343,7 +443,12 @@ fun CrateBackupTheme(
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
-    val colorScheme = when (themeStyle) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val themeColorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_THEME,
+        reducedMotion = reducedMotion
+    )
+    val targetColorScheme = when (themeStyle) {
         AppThemeStyle.CARTOON_CRAFT -> if (darkTheme) CrateDarkColorScheme else CrateLightColorScheme
         AppThemeStyle.MATERIAL_YOU -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -353,9 +458,13 @@ fun CrateBackupTheme(
             }
         }
     }
-    val semantics = buildSemanticColors(themeStyle, darkTheme, colorScheme)
+    val targetSemantics = buildSemanticColors(themeStyle, darkTheme, targetColorScheme)
+    val colorScheme = animateColorScheme(targetColorScheme, themeColorSpec)
+    val semantics = animateSemanticColors(targetSemantics, themeColorSpec)
 
+    // 在主题根节点统一注入减弱动效状态，供全树组件 O(1) 读取而无需各自监听系统设置。
     CompositionLocalProvider(
+        LocalReducedMotionEnabled provides reducedMotion,
         LocalAppThemeStyle provides themeStyle,
         LocalCrateSemanticColors provides semantics
     ) {

@@ -1,16 +1,22 @@
 package io.cratebackup.app.data
 
+import android.util.Log
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -193,36 +199,100 @@ class ArchiveCatalogStore(private val indexFile: File) {
     /**
      * 在已持有 [mutex] 锁的前提下读取并反序列化索引文件。
      *
-     * @return 索引中的全部记录；文件不存在或损坏时安全返回空列表。
+     * 若索引 JSON 损坏，会将其隔离转移为 `.corrupt-<时间戳>` 备份文件以保留现场，防止后续写入静默覆盖原索引；
+     * 若隔离转移失败或发生底层 I/O 异常，则直接抛出异常阻止后续变更破坏磁盘文件。
+     *
+     * @return 索引中的全部记录；文件不存在或为空时返回空列表。
+     * @throws java.io.IOException 读取索引失败或损坏文件无法安全隔离时抛出。
      */
     private fun readRecordsUnsafe(): List<ArchiveRecord> {
         if (!indexFile.exists() || !indexFile.isFile) return emptyList()
+        val content = indexFile.readText(Charsets.UTF_8)
+        if (content.isBlank()) return emptyList()
         return try {
-            val content = indexFile.readText(Charsets.UTF_8)
-            if (content.isBlank()) return emptyList()
             parseRecordsJson(content)
-        } catch (_: Throwable) {
+        } catch (error: JSONException) {
+            quarantineCorruptIndexFile(error)
             emptyList()
+        }
+    }
+
+    /**
+     * 将解析失败的损坏索引文件安全隔离至同目录下的 `.corrupt-<时间戳>` 文件。
+     *
+     * @param cause 触发隔离的 JSON 解析异常。
+     * @throws IllegalStateException 无法重命名隔离损坏文件时抛出，阻止后续写入覆写原文件。
+     */
+    private fun quarantineCorruptIndexFile(cause: JSONException) {
+        val parentDir = indexFile.absoluteFile.parentFile
+        val baseStamp = "${indexFile.name}.corrupt-${System.currentTimeMillis()}"
+        var target = File(parentDir, baseStamp)
+        var suffix = 1
+        while (target.exists()) {
+            target = File(parentDir, "${baseStamp}_$suffix")
+            suffix++
+        }
+        try {
+            try {
+                Files.move(
+                    indexFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(indexFile.toPath(), target.toPath())
+            }
+            runCatching {
+                Log.w("CrateBackup.Catalog", "索引 JSON 损坏，已隔离备份至 ${target.name}")
+            }
+        } catch (moveError: Exception) {
+            throw IllegalStateException("归档索引文件已损坏且无法隔离备份，已中止读取/写入以防数据丢失", moveError.apply {
+                addSuppressed(cause)
+            })
         }
     }
 
     /**
      * 在已持有 [mutex] 锁的前提下以原子替换方式持久化索引列表。
      *
+     * 严禁在重命名完成前删除旧索引文件；写入临时文件后同步刷盘，再优先使用 `ATOMIC_MOVE` 覆盖目标文件，
+     * 文件系统不支持原子重命名标记时退化为 `REPLACE_EXISTING`，任何失败均清理临时文件并向上抛出。
+     *
      * @param records 待写入的归档记录列表。
      */
     private fun writeRecordsUnsafe(records: List<ArchiveRecord>) {
-        indexFile.parentFile?.let { parent ->
-            if (!parent.exists()) parent.mkdirs()
+        val parentDir = indexFile.absoluteFile.parentFile
+        if (parentDir != null && !parentDir.exists() && !parentDir.mkdirs()) {
+            throw IllegalStateException("无法创建归档索引目录: ${parentDir.absolutePath}")
         }
-        val tmpFile = File(indexFile.parentFile, "${indexFile.name}.tmp")
+        val tmpFile = File(parentDir, "${indexFile.name}.tmp")
         val jsonText = serializeRecordsJson(records)
-        tmpFile.writeText(jsonText, Charsets.UTF_8)
-        if (indexFile.exists() && !tmpFile.renameTo(indexFile)) {
-            indexFile.delete()
-            tmpFile.renameTo(indexFile)
-        } else if (!indexFile.exists()) {
-            tmpFile.renameTo(indexFile)
+        var moved = false
+        try {
+            FileOutputStream(tmpFile).use { stream ->
+                stream.write(jsonText.toByteArray(Charsets.UTF_8))
+                stream.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    indexFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                // 部分文件系统不支持 ATOMIC_MOVE，降级为普通 REPLACE_EXISTING 覆盖移动，仍不提前删除目标文件。
+                Files.move(
+                    tmpFile.toPath(),
+                    indexFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+            moved = true
+        } finally {
+            if (!moved) {
+                runCatching { tmpFile.delete() }
+            }
         }
     }
 

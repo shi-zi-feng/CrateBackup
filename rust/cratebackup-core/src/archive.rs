@@ -14,6 +14,9 @@ use serde::Serialize;
 
 use crate::crypto::{derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter};
 use crate::error::{io_cancelled_error, is_io_cancelled_error, CoreError, CoreResult};
+use crate::fs_safe::{
+    create_file_no_symlink, ensure_dir_no_symlink, read_bounded_io, MAX_MANIFEST_BYTES,
+};
 use crate::progress::{CancelChecker, NoopProgressCallback, ProgressCallback, ProgressTracker};
 
 /// tar 内部清单文件的固定归档路径。
@@ -257,12 +260,11 @@ impl BackupFilterOptions {
 
         let mut dirs = Vec::new();
         for raw in exclude_dirs {
-            for part in raw.split(',') {
-                let normalized = part.trim().replace('\\', "/");
-                let trimmed = normalized.trim_matches('/');
-                if !trimmed.is_empty() && !dirs.iter().any(|existing| existing == trimmed) {
-                    dirs.push(trimmed.to_string());
-                }
+            // 目录名可能合法包含逗号，因此不再按逗号切分。
+            let normalized = raw.trim().replace('\\', "/");
+            let trimmed = normalized.trim_matches('/');
+            if !trimmed.is_empty() && !dirs.iter().any(|existing| existing == trimmed) {
+                dirs.push(trimmed.to_string());
             }
         }
 
@@ -791,7 +793,7 @@ fn write_backup_to_temp(
             dir_header.set_cksum();
             tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
         } else {
-            append_file_with_progress(
+            let _ = append_file_with_progress(
                 &mut tar_builder,
                 &entry.source_path,
                 &entry.archive_path,
@@ -817,7 +819,8 @@ fn write_backup_to_temp(
 
 /// 将单个本地文件以流式方式追加至 tar 归档，并在读取块时上报进度与检查取消。
 ///
-/// 若文件在扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`），则静默跳过以保证宿主安全；
+/// 返回 `Ok(true)` 表示文件已实际写入归档；返回 `Ok(false)` 表示文件在扫描后瞬时消失
+/// （`NotFound`）或无权读取（`PermissionDenied`），已安全跳过，调用方不得将其计入已备份索引。
 /// 其他 I/O 错误将携带脱敏后的归档相对路径向上返回。
 pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
@@ -826,18 +829,18 @@ pub(crate) fn append_file_with_progress<W: Write>(
     expected_size: u64,
     copy_buf: &mut [u8],
     tracker: &mut ProgressTracker<'_>,
-) -> CoreResult<()> {
+) -> CoreResult<bool> {
     let src_file = match File::open(source_path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(());
+            return Ok(false);
         }
         Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
     let actual_size = match src_file.metadata() {
         Ok(m) => m.len().min(expected_size),
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(());
+            return Ok(false);
         }
         Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
@@ -853,7 +856,7 @@ pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder
         .append_data(&mut header, archive_path, &mut reader)
         .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    Ok(())
+    Ok(true)
 }
 
 /// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次增量备份零重复读盘）。
@@ -1015,9 +1018,8 @@ pub fn verify_archive_with_progress(
                 .to_string_lossy()
                 .replace('\\', "/");
             if path == MANIFEST_ENTRY_PATH {
-                let mut bytes = Vec::new();
-                entry
-                    .read_to_end(&mut bytes)
+                // 使用 read_bounded_io 保留底层 PermissionDenied/InvalidData 类型，避免误报为 CoreError::Io。
+                let bytes = read_bounded_io(&mut entry, MAX_MANIFEST_BYTES, MANIFEST_ENTRY_PATH)
                     .map_err(|e| map_decode_io_error(e, encrypted))?;
                 extracted_manifest = Some(String::from_utf8(bytes)?);
             } else {
@@ -1128,9 +1130,7 @@ pub fn restore_backup(
                 .replace('\\', "/");
 
             if raw_path == MANIFEST_ENTRY_PATH {
-                let mut bytes = Vec::new();
-                entry
-                    .read_to_end(&mut bytes)
+                let bytes = read_bounded_io(&mut entry, MAX_MANIFEST_BYTES, MANIFEST_ENTRY_PATH)
                     .map_err(|e| map_decode_io_error(e, encrypted))?;
                 extracted_manifest = Some(String::from_utf8(bytes)?);
                 continue;
@@ -1140,16 +1140,13 @@ pub fn restore_backup(
             if safe_rel.as_os_str().is_empty() {
                 continue;
             }
-            let dest_path = target_root.join(&safe_rel);
             let entry_type = entry.header().entry_type();
 
             if entry_type.is_dir() {
-                fs::create_dir_all(&dest_path)?;
+                ensure_dir_no_symlink(target_root, &safe_rel)?;
             } else if entry_type.is_file() {
-                if let Some(parent) = dest_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut out_file = BufWriter::with_capacity(COPY_BUF_SIZE, File::create(&dest_path)?);
+                let file = create_file_no_symlink(target_root, &safe_rel)?;
+                let mut out_file = BufWriter::with_capacity(COPY_BUF_SIZE, file);
                 loop {
                     let n = entry
                         .read(&mut copy_buf)
@@ -1221,14 +1218,14 @@ pub(crate) fn build_payload_reader<R: Read>(
 }
 
 /// 将解码/解密过程中的 `std::io::Error` 映射为语义精确的 `CoreError`。
-pub(crate) fn map_decode_io_error(err: io::Error, encrypted: bool) -> CoreError {
+///
+/// 仅将取消错误映射为 `Cancelled`，将 AEAD 认证失败（`PermissionDenied`）映射为 `AuthFailed`；
+/// 加密流在 AEAD 通过后若出现解压或帧格式损坏（`InvalidData`），准确归类为 `InvalidArchive`。
+pub(crate) fn map_decode_io_error(err: io::Error, _encrypted: bool) -> CoreError {
     if is_io_cancelled_error(&err) {
         return CoreError::Cancelled;
     }
     if err.kind() == io::ErrorKind::PermissionDenied {
-        return CoreError::AuthFailed(err.to_string());
-    }
-    if encrypted && err.kind() == io::ErrorKind::InvalidData {
         return CoreError::AuthFailed(err.to_string());
     }
     if err.kind() == io::ErrorKind::InvalidData || err.kind() == io::ErrorKind::UnexpectedEof {
@@ -1253,19 +1250,22 @@ pub(crate) fn plan_backup_entries_with_options(
         .map(|(src_str, entry_str)| {
             cancel_checker.check()?;
             let src_path = Path::new(src_str);
-            if !src_path.exists() {
-                return Err(CoreError::Io(format!(
-                    "source path does not exist: {}",
-                    src_str
-                )));
-            }
-            let normalized_entry = normalize_archive_entry(entry_str)?;
-            let effective_entry = filter.apply_prefix(&normalized_entry);
-            let meta = fs::symlink_metadata(src_path)
-                .map_err(|e| CoreError::io_with_path(&effective_entry, e))?;
+            let meta = match fs::symlink_metadata(src_path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(CoreError::Io(format!(
+                        "source path does not exist: {}",
+                        src_str
+                    )));
+                }
+                Err(e) => return Err(CoreError::io_with_path(entry_str, e)),
+            };
+            // 悬空或正常符号链接统一在打包阶段跳过，避免 `exists()` 与 `symlink_metadata()` 语义分歧。
             if meta.file_type().is_symlink() {
                 return Ok(Vec::new());
             }
+            let normalized_entry = normalize_archive_entry(entry_str)?;
+            let effective_entry = filter.apply_prefix(&normalized_entry);
             let mut local = Vec::new();
             if meta.is_file() {
                 if effective_entry.is_empty() || effective_entry == MANIFEST_ENTRY_PATH {
@@ -1455,10 +1455,13 @@ fn collect_directory_walk(
     Ok(())
 }
 
-/// 规范化打包时的归档内路径，统一使用 `/` 并拒绝路径穿越成分。
+/// 规范化打包时的归档内路径，统一使用 `/` 并拒绝前导根路径与路径穿越成分。
 fn normalize_archive_entry(raw: &str) -> CoreResult<String> {
     let cleaned = raw.replace('\\', "/");
-    let trimmed = cleaned.trim_matches('/');
+    if cleaned.starts_with('/') {
+        return Err(CoreError::PathTraversal(raw.to_string()));
+    }
+    let trimmed = cleaned.trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
     }

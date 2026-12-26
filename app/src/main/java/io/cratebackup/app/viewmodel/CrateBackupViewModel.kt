@@ -192,6 +192,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var currentBackupCancelRequested: java.util.concurrent.atomic.AtomicBoolean? = null
     private var batchRestoreJob: Job? = null
     private var currentRestoreCancelFlagFile: File? = null
+    private var appsScanJob: Job? = null
+    private var archivesRefreshJob: Job? = null
     private var dataSizeJob: Job? = null
     private var lanScanJob: Job? = null
     private var lanReceiveJob: Job? = null
@@ -214,7 +216,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         registerShizukuListeners()
         checkRootStatus()
         checkShizukuStatus()
-        refreshArchives()
+        // 归档列表的首次刷新由 observeSettings() 的初始快照统一触发，避免冷启动重复扫描。
     }
 
     /**
@@ -466,8 +468,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      *    `/data/system/diskstats_cache.json`）并交由 Rust 引擎聚合，毫秒级回填 `dataSizeBytes` 与 `estimatedSizeBytes`。
      */
     fun refreshApps() {
+        appsScanJob?.cancel()
         dataSizeJob?.cancel()
-        viewModelScope.launch {
+        appsScanJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingApps = true) }
             val snapshot = _uiState.value
             val includeSystem = snapshot.settings.includeSystemApps ||
@@ -525,7 +528,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @return 无返回值；异步任务由 ViewModel 作用域管理。
      */
     fun refreshArchives() {
-        viewModelScope.launch(Dispatchers.IO) {
+        archivesRefreshJob?.cancel()
+        archivesRefreshJob = viewModelScope.launch(Dispatchers.IO) {
             val settings = _uiState.value.settings
             val transferInProgress = _uiState.value.lanState.isReceiving ||
                 _uiState.value.cloudState.isTransferring ||
@@ -629,6 +633,11 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    /**
+     * 更新失败明细列表并同步重建按批次聚合的会话视图状态。
+     *
+     * @param failures 最新持久化的备份失败记录列表。
+     */
     private fun updateFailureState(failures: List<BackupFailureRecord>) {
         _uiState.update { state ->
             state.copy(
@@ -1016,20 +1025,37 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 else -> null
                             }
                             val excludedFolders = if (mediaKind != null) {
-                                runCatching {
+                                try {
                                     ExtendedDataSourceStore.excludedMediaFolders(getApplication(), mediaKind)
-                                }.getOrDefault(emptySet())
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (err: Throwable) {
+                                    // 排除列表损坏时采取失败关闭策略，跳过缩略图采样避免泄露已排除的隐私目录。
+                                    Log.w(
+                                        "CrateBackup.Backup",
+                                        "读取媒体排除目录失败，跳过缩略图采样: ${err.javaClass.simpleName}"
+                                    )
+                                    null
+                                }
                             } else {
                                 emptySet()
                             }
-                            val frames = runCatching {
-                                ExtendedAnimationVisualProvider.sampleMediaStoreFrames(
-                                    context = getApplication(),
-                                    type = mediaType,
-                                    showThumbnails = true,
-                                    excludedFolders = excludedFolders
-                                )
-                            }.getOrElse { ExtendedAnimationVisualProvider.defaultFallbackFrames(mediaType) }
+                            val frames = if (excludedFolders == null) {
+                                ExtendedAnimationVisualProvider.defaultFallbackFrames(mediaType)
+                            } else {
+                                try {
+                                    ExtendedAnimationVisualProvider.sampleMediaStoreFrames(
+                                        context = getApplication(),
+                                        type = mediaType,
+                                        showThumbnails = true,
+                                        excludedFolders = excludedFolders
+                                    )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    ExtendedAnimationVisualProvider.defaultFallbackFrames(mediaType)
+                                }
+                            }
                             val stageKey = ExtendedAnimationVisualProvider.extendedStageKey(mediaType)
                             sampledExtendedFrames[stageKey] = frames
                             if (!isCancelRequested() && isActive) {
@@ -1414,7 +1440,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     batchTotalBytes = maxOf(processed, currentBatchEstimatedTotalBytes()),
                     batchCompressedBytes = compressedBytes.get(),
                     avgSpeedBytesPerSec = if (processed > 0L) (processed / elapsedSec).toLong() else 0L,
-                    fallbackState = _uiState.value.activeBackup
+                    fallbackState = _uiState.value.activeBackup,
+                    itemUnit = if (selectedExtended.isEmpty()) "应用" else "项"
                 )
                 updateArchivesState(
                     catalogStore.loadRecords(pruneMissing = true),
@@ -1743,7 +1770,12 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             )
                         )
                     }
-                    runCatching { updateArchivesState(catalogStore.loadRecords(pruneMissing = true)) }
+                    runCatching {
+                        val refreshed = withContext(NonCancellable) {
+                            catalogStore.loadRecords(pruneMissing = true)
+                        }
+                        updateArchivesState(refreshed)
+                    }
                     throw error
                 }
                 val detail = error.message?.takeIf { it.isNotBlank() } ?: "读取归档索引失败"
@@ -1798,10 +1830,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    /**
+     * 隐藏完整性校验进度与结果弹窗（后台校验任务仍可继续运行）。
+     */
     fun hideVerificationDialog() {
         _uiState.update { it.copy(verification = it.verification.copy(dialogVisible = false)) }
     }
 
+    /**
+     * 展示完整性校验进度与结果弹窗。
+     */
     fun showVerificationDialog() {
         _uiState.update { it.copy(verification = it.verification.copy(dialogVisible = true)) }
     }
@@ -1904,7 +1942,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun startBatchRestore(passphraseOverride: String? = null, fileRestoreTarget: Uri? = null) {
         val snapshot = _uiState.value
-        if (snapshot.restoreState.isRunning) return
+        if (snapshot.restoreState.isRunning || snapshot.restoreState.stage == RestoreStage.RESTORING) return
 
         val session = snapshot.backupSessions.firstOrNull { it.sessionId == snapshot.activeRestoreSessionId }
         val targetArchives = session?.archives?.filter { it.id in snapshot.selectedRestoreIds }.orEmpty()
@@ -1953,10 +1991,30 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 )
             }
 
+        // 同步置位运行态，防止双击在协程启动前触发并发批量还原。
+        _uiState.update { state ->
+            state.copy(
+                restoreState = RestoreUiState(
+                    stage = RestoreStage.RESTORING,
+                    isRunning = true,
+                    targetArchiveId = targetArchives.firstOrNull()?.id,
+                    currentArchive = targetArchives.firstOrNull(),
+                    currentIndex = 1,
+                    totalCount = totalCount,
+                    progressFraction = 0f,
+                    message = "正在准备批量还原（共 $totalCount 项）...",
+                    bytesRestored = 0L,
+                    totalBytes = totalBytes,
+                    isEngineFinished = false,
+                    extendedVisualFrames = initialRestoreFrames
+                )
+            )
+        }
+
         batchRestoreJob = viewModelScope.launch {
             val completedIds = LinkedHashSet<String>()
             val failedIds = LinkedHashMap<String, String>()
-            var fileRestoreMessage: String? = null
+            val fileRestoreMessages = ArrayList<String>()
             val liveRestoreFrames = ConcurrentHashMap<String, List<ExtendedVisualFrame>>(initialRestoreFrames)
             var bytesRestored = 0L
             var cancelled = false
@@ -2057,8 +2115,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     } else if (outcome.success) {
                         completedIds.add(archive.id)
                         bytesRestored += archive.archiveSizeBytes.coerceAtLeast(0L)
-                        if (archive.extendedDataType == ExtendedDataType.FILES && totalCount == 1) {
-                            fileRestoreMessage = outcome.message
+                        if (archive.extendedDataType == ExtendedDataType.FILES && outcome.message.isNotBlank()) {
+                            fileRestoreMessages.add(outcome.message)
                         }
                     } else {
                         failedIds[archive.id] = outcome.message
@@ -2070,12 +2128,17 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     completedIds.isEmpty() && failedIds.isNotEmpty() -> RestoreStage.FAILED
                     else -> RestoreStage.SUCCESS
                 }
+                val fileRestoreSuffix = if (fileRestoreMessages.isNotEmpty()) {
+                    " · ${fileRestoreMessages.joinToString("；")}"
+                } else {
+                    ""
+                }
                 val finalMessage = when {
                     cancelled -> "已取消批量还原（已完成 ${completedIds.size}/$totalCount）"
-                    fileRestoreMessage != null -> fileRestoreMessage
-                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）"
+                    totalCount == 1 && fileRestoreMessages.size == 1 -> fileRestoreMessages.first()
+                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）$fileRestoreSuffix"
                     completedIds.isEmpty() -> "批量还原失败：${failedIds.values.firstOrNull() ?: "请检查权限"}"
-                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个"
+                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个$fileRestoreSuffix"
                 }
 
                 _uiState.update { state ->
@@ -2100,10 +2163,12 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
             } finally {
                 liveRestoreFrames.clear()
-                withContext(Dispatchers.IO) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     cancelFlag.delete()
                 }
-                currentRestoreCancelFlagFile = null
+                if (currentRestoreCancelFlagFile == cancelFlag) {
+                    currentRestoreCancelFlagFile = null
+                }
             }
         }
     }
@@ -2204,7 +2269,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @param passphrase 可选解密口令（严禁输出到日志）。
      */
     fun restoreArchive(archive: ArchiveRecord, passphrase: String? = null) {
-        if (_uiState.value.restoreState.stage == RestoreStage.RESTORING) return
+        if (_uiState.value.restoreState.isRunning || _uiState.value.restoreState.stage == RestoreStage.RESTORING) return
 
         val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
@@ -2239,26 +2304,27 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             emptyMap()
         }
 
-        viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    restoreState = RestoreUiState(
-                        stage = RestoreStage.RESTORING,
-                        isRunning = true,
-                        targetArchiveId = archive.id,
-                        currentArchive = archive,
-                        currentIndex = 1,
-                        totalCount = 1,
-                        progressFraction = 0.02f,
-                        message = "正在准备还原 ${archive.appName} (${archive.userLabel})...",
-                        bytesRestored = 0L,
-                        totalBytes = archive.archiveSizeBytes,
-                        isEngineFinished = false,
-                        extendedVisualFrames = initialFrames
-                    )
+        // 同步置位还原运行态，与 startBatchRestore 共享互斥守卫，防止双击并发启动还原任务。
+        _uiState.update {
+            it.copy(
+                restoreState = RestoreUiState(
+                    stage = RestoreStage.RESTORING,
+                    isRunning = true,
+                    targetArchiveId = archive.id,
+                    currentArchive = archive,
+                    currentIndex = 1,
+                    totalCount = 1,
+                    progressFraction = 0.02f,
+                    message = "正在准备还原 ${archive.appName} (${archive.userLabel})...",
+                    bytesRestored = 0L,
+                    totalBytes = archive.archiveSizeBytes,
+                    isEngineFinished = false,
+                    extendedVisualFrames = initialFrames
                 )
-            }
+            )
+        }
 
+        viewModelScope.launch {
             val mediaExtType = extType?.takeIf {
                 archive.isExtendedData && (
                     it == ExtendedDataType.PHOTOS ||
@@ -2444,7 +2510,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun resetBackupDirectoryToDefault() {
         viewModelScope.launch {
-            val previousTreeUri = _uiState.value.settings.backupDirTreeUri
+            val previousSettings = _uiState.value.settings
+            val previousTreeUri = previousSettings.backupDirTreeUri
+            val previousDirPath = previousSettings.backupDirPath
             if (!previousTreeUri.isNullOrBlank()) {
                 runCatching {
                     val uri = Uri.parse(previousTreeUri)
@@ -2455,7 +2523,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
             }
             settingsRepository.resetBackupDirectoryToDefault()
-            withContext(Dispatchers.IO) {
+            val defaultDirPath = withContext(Dispatchers.IO) {
                 val safCacheRoot = File(
                     getApplication<Application>().filesDir,
                     ArchiveImportSupport.SAF_CACHE_DIR_NAME
@@ -2469,8 +2537,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 if (staleSafIds.isNotEmpty()) {
                     catalogStore.removeRecords(staleSafIds)
                 }
+                settingsRepository.defaultBackupDirPath()
             }
-            refreshArchives()
+            // 目录或 SAF 来源发生变更时由 observeSettings() 统一触发一次刷新，仅当路径未变时补刷。
+            val directoryChanged = !previousTreeUri.isNullOrBlank() || previousDirPath != defaultDirPath
+            if (!directoryChanged) {
+                refreshArchives()
+            }
             _uiState.update { it.copy(toastMessage = "已恢复默认备份目录") }
         }
     }
@@ -2523,15 +2596,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         if (_uiState.value.extendedBackupState.isRunning) return
         val backupDir = _uiState.value.settings.backupDirPath
 
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { state ->
-                state.copy(
-                    extendedBackupState = state.extendedBackupState.copy(
-                        isRunning = true,
-                        statusMessage = "正在备份选中的 ${types.size} 项扩展数据..."
-                    )
+        _uiState.update { state ->
+            state.copy(
+                extendedBackupState = state.extendedBackupState.copy(
+                    isRunning = true,
+                    statusMessage = "正在备份选中的 ${types.size} 项扩展数据..."
                 )
-            }
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             val results = extendedDataBackupService.backupSelected(types, backupDir)
             val resultMap = _uiState.value.extendedBackupState.results.toMutableMap()
             results.forEach { resultMap[it.type] = it }
@@ -2559,15 +2632,15 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         if (_uiState.value.extendedBackupState.isRunning) return
         val settings = _uiState.value.settings
 
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { state ->
-                state.copy(
-                    extendedBackupState = state.extendedBackupState.copy(
-                        isRunning = true,
-                        statusMessage = "正在恢复 ${type.label}..."
-                    )
+        _uiState.update { state ->
+            state.copy(
+                extendedBackupState = state.extendedBackupState.copy(
+                    isRunning = true,
+                    statusMessage = "正在恢复 ${type.label}..."
                 )
-            }
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             val result = extendedDataBackupService.restoreSingle(type, settings.backupDirPath, mode = settings.mode)
             val resultMap = _uiState.value.extendedBackupState.results.toMutableMap()
             resultMap[type] = result
@@ -2733,15 +2806,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(toastMessage = "请先填写远程服务器地址") }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { state ->
-                state.copy(
-                    cloudState = state.cloudState.copy(
-                        isTesting = true,
-                        lastTestMessage = "正在连接 ${cfg.protocol.label} (${cfg.host}:${cfg.port})..."
-                    )
+        if (_uiState.value.cloudState.isTesting) return
+        _uiState.update { state ->
+            state.copy(
+                cloudState = state.cloudState.copy(
+                    isTesting = true,
+                    lastTestMessage = "正在连接 ${cfg.protocol.label} (${cfg.host}:${cfg.port})..."
                 )
-            }
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             val result = nativeEngine.cloudTestConnection(
                 protocol = cfg.protocol.protocolKey,
                 host = cfg.host,
@@ -2797,29 +2871,30 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
         val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
         val totalCount = validPairs.size
-        val resumeDir = File(getApplication<Application>().cacheDir, "cratebackup_resume").apply { mkdirs() }
+        // 同步置位传输态，避免双击在 IO 协程调度前拉起重复上传任务。
+        _uiState.update { state ->
+            state.copy(
+                cloudState = state.cloudState.copy(
+                    isTransferring = true,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "正在准备上传 $totalCount 个归档至 ${cfg.protocol.label}..."
+                )
+            )
+        }
 
         cloudTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            val resumeDir = File(getApplication<Application>().cacheDir, "cratebackup_resume").apply { mkdirs() }
             val cancelFlag = File(getApplication<Application>().cacheDir, "cloud_up_${System.currentTimeMillis()}.flag")
             var succeeded = 0
             var failed = 0
+            var cancelled = false
             var lastError: String? = null
             var completedBytes = 0L
             var lastSpeed = 0L
             try {
-                _uiState.update { state ->
-                    state.copy(
-                        cloudState = state.cloudState.copy(
-                            isTransferring = true,
-                            progressFraction = 0f,
-                            bytesTransferred = 0L,
-                            totalBytes = totalBytes,
-                            speedBytesPerSec = 0L,
-                            statusMessage = "正在准备上传 $totalCount 个归档至 ${cfg.protocol.label}..."
-                        )
-                    )
-                }
-
                 for ((idx, pair) in validPairs.withIndex()) {
                     val (archive, localFile) = pair
                     val resumeFile = File(resumeDir, "up_${cfg.protocol.protocolKey}_${localFile.name}.resume.json")
@@ -2869,7 +2944,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             }
                         }
                     )
-                    if (result.ok) {
+                    if (result.cancelled) {
+                        cancelled = true
+                        break
+                    } else if (result.ok) {
                         succeeded++
                         completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
                         if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
@@ -2881,6 +2959,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
 
                 val msg = when {
+                    cancelled -> "已取消 ${cfg.protocol.label} 上传（已完成 $succeeded/$totalCount 个归档，已保留断点）"
                     failed == 0 -> "${cfg.protocol.label} 上传完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)}）"
                     succeeded == 0 && !lastError.isNullOrBlank() -> "${cfg.protocol.label} 上传失败：$lastError（已保留断点）"
                     succeeded == 0 -> "${cfg.protocol.label} 上传失败（已保留断点，下次可续传）"
@@ -2890,7 +2969,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     state.copy(
                         cloudState = state.cloudState.copy(
                             isTransferring = false,
-                            progressFraction = if (failed == 0) 1f else state.cloudState.progressFraction,
+                            progressFraction = if (failed == 0 && !cancelled) 1f else state.cloudState.progressFraction,
                             bytesTransferred = completedBytes,
                             speedBytesPerSec = lastSpeed,
                             statusMessage = msg
@@ -2922,24 +3001,32 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (_uiState.value.cloudState.isTransferring) return
 
-        val outDir = File(_uiState.value.settings.backupDirPath).apply { if (!exists()) mkdirs() }
-        val localOut = File(outDir, File(cleanName).name)
-        val resumeDir = File(getApplication<Application>().cacheDir, "cratebackup_resume").apply { mkdirs() }
-        val resumeFile = File(resumeDir, "down_${cfg.protocol.protocolKey}_${localOut.name}.resume.json")
+        val backupDirPath = _uiState.value.settings.backupDirPath
+        val safeRemoteName = sanitizeExtractedFileName(cleanName)
+        _uiState.update { state ->
+            state.copy(
+                cloudState = state.cloudState.copy(
+                    isTransferring = true,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "正在从 ${cfg.protocol.label} 下载 $cleanName..."
+                )
+            )
+        }
 
         cloudTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            val outDir = File(backupDirPath).apply { if (!exists()) mkdirs() }
+            val localOut = File(outDir, safeRemoteName)
+            val resumeDir = File(getApplication<Application>().cacheDir, "cratebackup_resume").apply { mkdirs() }
+            val resumeFile = File(resumeDir, "down_${cfg.protocol.protocolKey}_${localOut.name}.resume.json")
             val cancelFlag = File(getApplication<Application>().cacheDir, "cloud_down_${System.currentTimeMillis()}.flag")
             try {
                 _uiState.update { state ->
                     state.copy(
                         cloudState = state.cloudState.copy(
-                            isTransferring = true,
-                            hasResumeCheckpoint = resumeFile.exists(),
-                            progressFraction = 0f,
-                            bytesTransferred = 0L,
-                            totalBytes = 0L,
-                            speedBytesPerSec = 0L,
-                            statusMessage = "正在从 ${cfg.protocol.label} 下载 $cleanName..."
+                            hasResumeCheckpoint = resumeFile.exists()
                         )
                     )
                 }
@@ -2978,25 +3065,25 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }
                 )
-                if (result.ok) resumeFile.delete()
-                val importedArchive = if (result.ok) importReceivedArchive(localOut) else null
+                if (result.ok && !result.cancelled) resumeFile.delete()
+                val importedArchive = if (result.ok && !result.cancelled) importReceivedArchive(localOut) else null
                 val importedSuffix = when {
                     importedArchive != null -> "，已加入恢复仓库"
-                    result.ok && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
-                    result.ok -> "（文件已下载，但尚未登记到恢复仓库）"
+                    result.ok && !result.cancelled && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
+                    result.ok && !result.cancelled -> "（文件已下载，但尚未登记到恢复仓库）"
                     else -> ""
                 }
-                val msg = if (result.ok) {
-                    "${cfg.protocol.label} 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
-                } else {
-                    result.error ?: "远程下载失败（已保留断点）"
+                val msg = when {
+                    result.cancelled -> "已取消 ${cfg.protocol.label} 下载（已保留断点）"
+                    result.ok -> "${cfg.protocol.label} 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
+                    else -> result.error ?: "远程下载失败（已保留断点）"
                 }
                 _uiState.update { state ->
                     state.copy(
                         cloudState = state.cloudState.copy(
                             isTransferring = false,
                             hasResumeCheckpoint = resumeFile.exists(),
-                            progressFraction = if (result.ok) 1f else state.cloudState.progressFraction,
+                            progressFraction = if (result.ok && !result.cancelled) 1f else state.cloudState.progressFraction,
                             bytesTransferred = result.bytesTransferred,
                             speedBytesPerSec = result.avgSpeedBytesPerSec,
                             statusMessage = msg
@@ -3071,14 +3158,22 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     ) {
         val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-        val resolvedOutput = if (!outputPath.isNullOrBlank()) {
-            outputPath
-        } else {
-            val extractDir = File(_uiState.value.settings.backupDirPath, "Extracted").apply { mkdirs() }
-            File(extractDir, File(entryPath).name).absolutePath
-        }
+        val backupDirPath = _uiState.value.settings.backupDirPath
 
         viewModelScope.launch(Dispatchers.IO) {
+            // 在 IO 线程净化文件名并创建父目录，防止主线程 I/O 与 `.` / `..` / `\` / `/` 路径穿越。
+            val safeEntryName = sanitizeExtractedFileName(entryPath)
+            val resolvedFile = if (!outputPath.isNullOrBlank()) {
+                val requested = File(outputPath)
+                val parentDir = requested.parentFile ?: File(backupDirPath, "Extracted")
+                if (!parentDir.exists()) parentDir.mkdirs()
+                File(parentDir, sanitizeExtractedFileName(requested.name))
+            } else {
+                val extractDir = File(backupDirPath, "Extracted").apply { if (!exists()) mkdirs() }
+                File(extractDir, safeEntryName)
+            }
+            val resolvedOutput = resolvedFile.absolutePath
+
             _uiState.update { state ->
                 state.copy(
                     archiveBrowserState = state.archiveBrowserState.copy(
@@ -3094,7 +3189,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 passphrase = effectivePassphrase
             )
             val msg = if (result.ok) {
-                "已提取 ${File(entryPath).name}（${formatByteSize(result.bytesExtracted)}）"
+                "已提取 $safeEntryName（${formatByteSize(result.bytesExtracted)}）"
             } else {
                 result.error ?: "提取文件失败"
             }
@@ -3151,15 +3246,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(toastMessage = "请先填写 FTP 服务器地址") }
             return
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { state ->
-                state.copy(
-                    ftpState = state.ftpState.copy(
-                        isTesting = true,
-                        lastTestMessage = "正在握手连接 ${cfg.host}:${cfg.port}..."
-                    )
+        if (_uiState.value.ftpState.isTesting) return
+        _uiState.update { state ->
+            state.copy(
+                ftpState = state.ftpState.copy(
+                    isTesting = true,
+                    lastTestMessage = "正在握手连接 ${cfg.host}:${cfg.port}..."
                 )
-            }
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             val result = nativeEngine.ftpTestConnection(
                 host = cfg.host,
                 port = cfg.port,
@@ -3222,28 +3318,29 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
         val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
         val totalCount = validPairs.size
+        // 同步置位传输态，避免双击在 IO 协程启动前创建重复 FTP 上传任务。
+        _uiState.update { state ->
+            state.copy(
+                ftpState = state.ftpState.copy(
+                    isTransferring = true,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "正在准备上传 $totalCount 个归档..."
+                )
+            )
+        }
 
         ftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
             val cancelFlag = File(getApplication<Application>().cacheDir, "ftp_up_batch_${System.currentTimeMillis()}.flag")
             var succeeded = 0
             var failed = 0
+            var cancelled = false
             var completedBytes = 0L
             var lastSpeed = 0L
             val startMs = System.currentTimeMillis()
             try {
-                _uiState.update { state ->
-                    state.copy(
-                        ftpState = state.ftpState.copy(
-                            isTransferring = true,
-                            progressFraction = 0f,
-                            bytesTransferred = 0L,
-                            totalBytes = totalBytes,
-                            speedBytesPerSec = 0L,
-                            statusMessage = "正在准备上传 $totalCount 个归档..."
-                        )
-                    )
-                }
-
                 for ((idx, pair) in validPairs.withIndex()) {
                     val (archive, localFile) = pair
                     _uiState.update { state ->
@@ -3289,7 +3386,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             }
                         }
                     )
-                    if (result.ok) {
+                    if (result.cancelled) {
+                        cancelled = true
+                        break
+                    } else if (result.ok) {
                         succeeded++
                         completedBytes += result.bytesTransferred.coerceAtLeast(localFile.length())
                         if (result.avgSpeedBytesPerSec > 0L) lastSpeed = result.avgSpeedBytesPerSec
@@ -3301,6 +3401,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 val elapsedSec = ((System.currentTimeMillis() - startMs).coerceAtLeast(1L)) / 1000.0
                 val avgSpeed = if (completedBytes > 0L) (completedBytes / elapsedSec).toLong() else lastSpeed
                 val msg = when {
+                    cancelled -> "已取消 FTP 上传（已完成 $succeeded/$totalCount 个归档）"
                     failed == 0 -> "FTP 批量上传完成：全部 $succeeded 个归档（${formatByteSize(completedBytes)} · ${formatByteSize(avgSpeed)}/s）"
                     succeeded == 0 -> "FTP 上传失败（共 $failed 个归档未成功）"
                     else -> "FTP 上传完成：成功 $succeeded 个，失败 $failed 个（${formatByteSize(completedBytes)}）"
@@ -3309,7 +3410,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     state.copy(
                         ftpState = state.ftpState.copy(
                             isTransferring = false,
-                            progressFraction = if (failed == 0) 1f else state.ftpState.progressFraction,
+                            progressFraction = if (failed == 0 && !cancelled) 1f else state.ftpState.progressFraction,
                             bytesTransferred = completedBytes,
                             totalBytes = totalBytes,
                             speedBytesPerSec = avgSpeed,
@@ -3342,24 +3443,26 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (_uiState.value.ftpState.isTransferring) return
 
-        val outDir = File(_uiState.value.settings.backupDirPath).apply { if (!exists()) mkdirs() }
-        val localOut = File(outDir, File(cleanName).name)
+        val backupDirPath = _uiState.value.settings.backupDirPath
+        val safeRemoteName = sanitizeExtractedFileName(cleanName)
+        _uiState.update { state ->
+            state.copy(
+                ftpState = state.ftpState.copy(
+                    isTransferring = true,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = 0L,
+                    speedBytesPerSec = 0L,
+                    statusMessage = "正在从 FTP 下载 $cleanName..."
+                )
+            )
+        }
 
         ftpTransferJob = viewModelScope.launch(Dispatchers.IO) {
+            val outDir = File(backupDirPath).apply { if (!exists()) mkdirs() }
+            val localOut = File(outDir, safeRemoteName)
             val cancelFlag = File(getApplication<Application>().cacheDir, "ftp_down_${System.currentTimeMillis()}.flag")
             try {
-                _uiState.update { state ->
-                    state.copy(
-                        ftpState = state.ftpState.copy(
-                            isTransferring = true,
-                            progressFraction = 0f,
-                            bytesTransferred = 0L,
-                            totalBytes = 0L,
-                            speedBytesPerSec = 0L,
-                            statusMessage = "正在从 FTP 下载 $cleanName..."
-                        )
-                    )
-                }
                 val result = nativeEngine.ftpDownload(
                     host = cfg.host,
                     port = cfg.port,
@@ -3392,23 +3495,23 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }
                 )
-                val importedArchive = if (result.ok) importReceivedArchive(localOut) else null
+                val importedArchive = if (result.ok && !result.cancelled) importReceivedArchive(localOut) else null
                 val importedSuffix = when {
                     importedArchive != null -> "，已加入恢复仓库"
-                    result.ok && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
-                    result.ok -> "（文件已下载，但尚未登记到恢复仓库）"
+                    result.ok && !result.cancelled && !localOut.extension.equals("cbak", ignoreCase = true) -> "（文件不是 .cbak 归档，未加入恢复仓库）"
+                    result.ok && !result.cancelled -> "（文件已下载，但尚未登记到恢复仓库）"
                     else -> ""
                 }
-                val msg = if (result.ok) {
-                    "FTP 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
-                } else {
-                    result.error ?: "FTP 下载失败"
+                val msg = when {
+                    result.cancelled -> "已取消 FTP 下载"
+                    result.ok -> "FTP 下载完成：${localOut.name}（${formatByteSize(result.bytesTransferred)}）$importedSuffix"
+                    else -> result.error ?: "FTP 下载失败"
                 }
                 _uiState.update { state ->
                     state.copy(
                         ftpState = state.ftpState.copy(
                             isTransferring = false,
-                            progressFraction = if (result.ok) 1f else state.ftpState.progressFraction,
+                            progressFraction = if (result.ok && !result.cancelled) 1f else state.ftpState.progressFraction,
                             bytesTransferred = result.bytesTransferred,
                             speedBytesPerSec = result.avgSpeedBytesPerSec,
                             statusMessage = msg
@@ -3688,6 +3791,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             )
         }
         lanDiscoveryManager.startNsdDiscovery { peers ->
+            // 停止扫描后仍可能收到晚到的 NSD 回调，此处拦截避免覆盖界面状态或触发多余探测。
+            if (!_uiState.value.lanState.isScanning) return@startNsdDiscovery
             val pinned = _uiState.value.lanState.pinnedPeer
             val combined = if (pinned != null) mergePinnedIntoList(peers, pinned) else peers
             _uiState.update { state ->
@@ -3976,16 +4081,21 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     )
                 }
             } finally {
-                importChannel.close()
-                importJob.join()
-                lanDiscoveryManager.unregisterNsdService()
-                lanDiscoveryManager.updateSelfEndpoint(localIp, 0)
-                lanDiscoveryManager.releaseWifiPerfLock()
-                lanBeaconJob?.cancel()
-                lanBeaconJob = null
-                cancelFlag.delete()
-                if (currentLanCancelFlagFile == cancelFlag) {
-                    currentLanCancelFlagFile = null
+                // 使用 NonCancellable 包裹异步入库等待与 Wi-Fi 锁释放，避免 stopLanReceiver() 取消协程时泄漏锁和临时标记。
+                withContext(NonCancellable) {
+                    importChannel.close()
+                    importJob.join()
+                    lanDiscoveryManager.unregisterNsdService()
+                    lanDiscoveryManager.updateSelfEndpoint(localIp, 0)
+                    lanDiscoveryManager.releaseWifiPerfLock()
+                    lanBeaconJob?.cancel()
+                    lanBeaconJob = null
+                    withContext(Dispatchers.IO) {
+                        cancelFlag.delete()
+                    }
+                    if (currentLanCancelFlagFile == cancelFlag) {
+                        currentLanCancelFlagFile = null
+                    }
                 }
             }
         }
@@ -4107,6 +4217,24 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
         val totalBytes = validPairs.sumOf { it.second.length().coerceAtLeast(0L) }
         val totalCount = validPairs.size
+        // 同步置位发送态，防止双击并发创建两条局域网发送通道。
+        _uiState.update { state ->
+            state.copy(
+                lanState = state.lanState.copy(
+                    isSending = true,
+                    isConnecting = true,
+                    isReconnecting = false,
+                    reconnectAttempt = 0,
+                    maxReconnectAttempts = MAX_RECONNECT_ATTEMPTS,
+                    progressFraction = 0f,
+                    bytesTransferred = 0L,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = 0L,
+                    displaySpeedBytesPerSec = 0L,
+                    statusMessage = "正在与 $cleanHost:$port 建立直连通道（共 $totalCount 个归档）..."
+                )
+            )
+        }
 
         lanSendJob = viewModelScope.launch(Dispatchers.IO) {
             lanDiscoveryManager.acquireWifiPerfLock()
@@ -4122,24 +4250,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val startMs = System.currentTimeMillis()
             sendSpeedSmoother.reset()
             try {
-                _uiState.update { state ->
-                    state.copy(
-                        lanState = state.lanState.copy(
-                            isSending = true,
-                            isConnecting = true,
-                            isReconnecting = false,
-                            reconnectAttempt = 0,
-                            maxReconnectAttempts = MAX_RECONNECT_ATTEMPTS,
-                            progressFraction = 0f,
-                            bytesTransferred = 0L,
-                            totalBytes = totalBytes,
-                            speedBytesPerSec = 0L,
-                            displaySpeedBytesPerSec = 0L,
-                            statusMessage = "正在与 $cleanHost:$port 建立直连通道（共 $totalCount 个归档）..."
-                        )
-                    )
-                }
-
                 for ((idx, pair) in validPairs.withIndex()) {
                     if (!isActive || cancelFlag.exists()) {
                         cancelled = true
@@ -4321,22 +4431,22 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun runBenchmarkSuite(suite: String, workload: String, scale: String) {
         if (_uiState.value.benchmarkState.isRunning) return
+        _uiState.update { state ->
+            state.copy(
+                benchmarkState = BenchmarkUiState(
+                    isRunning = true,
+                    selectedSuite = suite,
+                    selectedWorkload = workload,
+                    selectedScale = scale,
+                    progressFraction = 0.05f,
+                    statusMessage = "正在运行 Rust 压测 ($suite · $workload · $scale)..."
+                )
+            )
+        }
         benchmarkJob = viewModelScope.launch(Dispatchers.IO) {
             val workDir = File(getApplication<Application>().cacheDir, "cratebackup_bench_ui").apply { mkdirs() }
             val cancelFlag = File(workDir, "bench_ui_cancel_${System.currentTimeMillis()}.flag")
             try {
-                _uiState.update { state ->
-                    state.copy(
-                        benchmarkState = BenchmarkUiState(
-                            isRunning = true,
-                            selectedSuite = suite,
-                            selectedWorkload = workload,
-                            selectedScale = scale,
-                            progressFraction = 0.05f,
-                            statusMessage = "正在运行 Rust 压测 ($suite · $workload · $scale)..."
-                        )
-                    )
-                }
                 val report = nativeEngine.runBenchmarkSuite(
                     workDir = workDir.absolutePath,
                     suite = suite,
@@ -4401,23 +4511,31 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 在 ViewModel 销毁时确保触发未完成备份任务的取消标记并释放协程资源。
      */
     override fun onCleared() {
-        currentCancelFlagFile?.let { flag ->
-            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
-        }
-        currentRestoreCancelFlagFile?.let { flag ->
-            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
-        }
-        currentLanCancelFlagFile?.let { flag ->
-            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
-        }
-        currentLanSendCancelFlagFile?.let { flag ->
-            runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+        val flagsToWrite = listOfNotNull(
+            currentCancelFlagFile,
+            currentRestoreCancelFlagFile,
+            currentLanCancelFlagFile,
+            currentLanSendCancelFlagFile
+        )
+        if (flagsToWrite.isNotEmpty()) {
+            // 将取消标记写入移至守护线程，避免在 ViewModel 销毁的主线程执行同步文件 I/O。
+            Thread({
+                flagsToWrite.forEach { flag ->
+                    runCatching { flag.writeText("cancel", Charsets.UTF_8) }
+                }
+            }, "CrateBackup-CancelFlags").apply {
+                isDaemon = true
+                start()
+            }
         }
         shizukuShellHelper.unregisterStateListeners()
         lanDiscoveryManager.release()
         wifiDirectManager.stopAndRelease()
         backupJob?.cancel()
         batchRestoreJob?.cancel()
+        verificationJob?.cancel()
+        appsScanJob?.cancel()
+        archivesRefreshJob?.cancel()
         dataSizeJob?.cancel()
         lanScanJob?.cancel()
         lanReceiveJob?.cancel()
@@ -4695,6 +4813,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
          * @param batchCompressedBytes 累计生成的归档文件总字节数。
          * @param avgSpeedBytesPerSec 本批次平均吞吐速率（字节/秒）。
          * @param fallbackState 取消或失败时用于保留最后分片进度的前置状态。
+         * @param itemUnit 终态摘要中的计数单位（纯应用批次传 `"应用"`，含扩展数据时传 `"项"`）。
          * @return 规范化的终态 [ActiveBackupState]。
          */
         fun buildBatchTerminalState(
@@ -4706,7 +4825,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             batchTotalBytes: Long,
             batchCompressedBytes: Long,
             avgSpeedBytesPerSec: Long,
-            fallbackState: ActiveBackupState = ActiveBackupState()
+            fallbackState: ActiveBackupState = ActiveBackupState(),
+            itemUnit: String = "应用"
         ): ActiveBackupState {
             val finalStage = when {
                 cancelled -> BackupStage.CANCELLED
@@ -4722,7 +4842,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 BackupStage.CANCELLED -> "已取消打包（已完成 ${completedPackages.size}/$totalApps）"
                 BackupStage.FAILED -> "打包失败（${failedPackages.values.firstOrNull() ?: "请检查存储与权限"}）"
                 else -> if (failedPackages.isEmpty()) {
-                    "全部 ${completedPackages.size} 个应用已封箱归档$sizeSummary"
+                    "全部 ${completedPackages.size} 个${itemUnit}已封箱归档$sizeSummary"
                 } else {
                     "完成 ${completedPackages.size} 个，失败 ${failedPackages.size} 个$sizeSummary"
                 }
@@ -4746,6 +4866,25 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 failedPackages = failedPackages,
                 batchProgressFraction = if (cancelled) fallbackState.batchProgressFraction else 1f
             )
+        }
+
+        /**
+         * 净化归档提取或远程下载的单一文件名，防御 `.`、`..`、`/` 与 `\` 造成的路径穿越。
+         *
+         * @param rawPath 原始相对路径或文件名。
+         * @return 安全的不含路径分隔符的单个文件名。
+         */
+        internal fun sanitizeExtractedFileName(rawPath: String): String {
+            val baseName = rawPath
+                .substringAfterLast('/')
+                .substringAfterLast('\\')
+                .replace('\u0000', '_')
+                .trim()
+            return if (baseName.isEmpty() || baseName == "." || baseName == "..") {
+                "extracted_file"
+            } else {
+                baseName
+            }
         }
 
         /**

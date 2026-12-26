@@ -6,16 +6,18 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
+import androidx.documentfile.provider.DocumentFile
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -108,8 +110,12 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.ui.util.AppLogReader
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 工坊设置界面（5 大分组卡片重构版，完整适配卡通纸箱工坊与 Material Design 3 浅/深色四态主题）。
@@ -179,6 +185,7 @@ fun SettingsScreen(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val reducedMotion = rememberReducedMotionEnabled()
 
     var passphraseDraft by remember(settings.defaultPassphrase) {
         mutableStateOf(settings.defaultPassphrase)
@@ -218,14 +225,35 @@ fun SettingsScreen(
     val dirPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
+        if (uri == null) return@rememberLauncherForActivityResult
+        // 将持久化授权与 DocumentFile.canWrite() IPC 校验移到 IO 线程，失败时提示原因并拒绝保存失效 URI。
+        logRefreshScope.launch {
+            val validationError = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    )
+                    val tree = DocumentFile.fromTreeUri(context, uri)
+                    check(tree != null && tree.canWrite()) {
+                        "所选目录不可写或未授予读写权限"
+                    }
+                }.exceptionOrNull()
             }
-            onUpdateBackupDirectory(settings.backupDirPath, uri.toString())
+            if (validationError == null) {
+                onUpdateBackupDirectory(settings.backupDirPath, uri.toString())
+            } else {
+                val reason = when (validationError) {
+                    is SecurityException -> "未获得持久化读写权限，请重新授权"
+                    is IllegalStateException -> validationError.message ?: "所选目录不可写"
+                    else -> "请重新选择并授予读写权限"
+                }
+                Toast.makeText(
+                    context,
+                    "无法访问所选目录：$reason",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -287,15 +315,21 @@ fun SettingsScreen(
                             )
                         }
 
-                        Text(
-                            text = if (settings.themeStyle == AppThemeStyle.MATERIAL_YOU) {
-                                "当前为 Material Design 3：Android 12+ 自动启用莫奈动态取色并跟随系统浅/深色。"
-                            } else {
-                                "当前为卡通纸箱工坊：温暖牛皮纸与深胡桃木纸箱双态自适应配色。"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
+                        AnimatedContent(
+                            targetState = settings.themeStyle,
+                            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                            label = "settingsThemeDesc"
+                        ) { activeTheme ->
+                            Text(
+                                text = if (activeTheme == AppThemeStyle.MATERIAL_YOU) {
+                                    "当前为 Material Design 3：Android 12+ 自动启用莫奈动态取色并跟随系统浅/深色。"
+                                } else {
+                                    "当前为卡通纸箱工坊：温暖牛皮纸与深胡桃木纸箱双态自适应配色。"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
 
                         SettingsGroupDivider()
 
@@ -386,15 +420,21 @@ fun SettingsScreen(
                             )
                         }
 
-                        Text(
-                            text = when (settings.mode) {
-                                BackupMode.ROOT -> "Root 完整模式：备份应用本体、私有数据与登录状态及多用户分身。"
-                                BackupMode.SHIZUKU -> "Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
-                                BackupMode.NON_ROOT -> "无 Root 轻享模式：备份应用安装包与可读外部文件。"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
+                        AnimatedContent(
+                            targetState = settings.mode,
+                            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                            label = "settingsModeDesc"
+                        ) { activeMode ->
+                            Text(
+                                text = when (activeMode) {
+                                    BackupMode.ROOT -> "Root 完整模式：备份应用本体、私有数据与登录状态及多用户分身。"
+                                    BackupMode.SHIZUKU -> "Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
+                                    BackupMode.NON_ROOT -> "无 Root 轻享模式：备份应用安装包与可读外部文件。"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
 
                         SettingsGroupDivider()
 
@@ -436,7 +476,11 @@ fun SettingsScreen(
                             )
                         }
 
-                        if (shizukuAvailable && !shizukuGranted) {
+                        AnimatedVisibility(
+                            visible = shizukuAvailable && !shizukuGranted,
+                            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                            exit = MotionTokens.expandCollapseExit(reducedMotion)
+                        ) {
                             CartoonButton(
                                 text = "立即请求 Shizuku 授权",
                                 leadingIcon = Icons.Rounded.Bolt,
@@ -633,44 +677,50 @@ fun SettingsScreen(
                                     onUpdateEncryption(enabled, passphraseDraft)
                                 }
                             )
-                            if (settings.encryptionEnabled) {
-                                OutlinedTextField(
-                                    value = passphraseDraft,
-                                    onValueChange = { passphraseDraft = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    singleLine = true,
-                                    label = { Text("默认加密口令（留空则打包时弹窗询问）") },
-                                    visualTransformation = if (passphraseVisible) {
-                                        VisualTransformation.None
-                                    } else {
-                                        PasswordVisualTransformation()
-                                    },
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                    trailingIcon = {
-                                        IconButton(onClick = { passphraseVisible = !passphraseVisible }) {
-                                            Icon(
-                                                imageVector = if (passphraseVisible) {
-                                                    Icons.Rounded.VisibilityOff
-                                                } else {
-                                                    Icons.Rounded.Visibility
-                                                },
-                                                contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
-                                            )
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = OutlinedTextFieldDefaults.colors(
-                                        focusedBorderColor = scheme.primary,
-                                        unfocusedBorderColor = scheme.outlineVariant
+                            AnimatedVisibility(
+                                visible = settings.encryptionEnabled,
+                                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                                exit = MotionTokens.expandCollapseExit(reducedMotion)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedTextField(
+                                        value = passphraseDraft,
+                                        onValueChange = { passphraseDraft = it },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true,
+                                        label = { Text("默认加密口令（留空则打包时弹窗询问）") },
+                                        visualTransformation = if (passphraseVisible) {
+                                            VisualTransformation.None
+                                        } else {
+                                            PasswordVisualTransformation()
+                                        },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        trailingIcon = {
+                                            IconButton(onClick = { passphraseVisible = !passphraseVisible }) {
+                                                Icon(
+                                                    imageVector = if (passphraseVisible) {
+                                                        Icons.Rounded.VisibilityOff
+                                                    } else {
+                                                        Icons.Rounded.Visibility
+                                                    },
+                                                    contentDescription = if (passphraseVisible) "隐藏口令" else "显示口令"
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = scheme.primary,
+                                            unfocusedBorderColor = scheme.outlineVariant
+                                        )
                                     )
-                                )
-                                CartoonButton(
-                                    text = "保存默认口令",
-                                    leadingIcon = Icons.Rounded.Save,
-                                    containerColor = CrateColors.KraftPaperSurface,
-                                    shadowOffset = 2.dp,
-                                    onClick = { onUpdateEncryption(true, passphraseDraft) }
-                                )
+                                    CartoonButton(
+                                        text = "保存默认口令",
+                                        leadingIcon = Icons.Rounded.Save,
+                                        containerColor = CrateColors.KraftPaperSurface,
+                                        shadowOffset = 2.dp,
+                                        onClick = { onUpdateEncryption(true, passphraseDraft) }
+                                    )
+                                }
                             }
                         }
 
@@ -689,92 +739,102 @@ fun SettingsScreen(
                                 checked = sched.enabled,
                                 onCheckedChange = { onUpdateScheduleConfig(sched.copy(enabled = it)) }
                             )
-                            if (sched.enabled) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        text = "执行时间：",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = scheme.onSurfaceVariant
-                                    )
-                                    CartoonChip(
-                                        text = sched.formattedTime(),
-                                        icon = Icons.Rounded.Schedule,
-                                        containerColor = CrateColors.TapeAmber,
-                                        onClick = { showScheduleTimeDialog = true }
-                                    )
-                                    Text(
-                                        text = "点击修改",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = scheme.onSurfaceVariant
-                                    )
-                                }
-                                // 当用户手动开启「仅夜间」但当前设定时刻不在 00:00..05:59 时给出醒目提示，避免被后台静默跳过。
-                                if (sched.nightOnly && !ScheduledBackupWorker.isNightHour(sched.scheduledHour)) {
-                                    Text(
-                                        text = "提示：当前设定时间不在夜间 00:00–06:00 窗口内，任务将被跳过；可点击上方时间调整或关闭「仅夜间」。",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = scheme.error
-                                    )
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    CartoonChip(
-                                        text = "仅充电",
-                                        containerColor = if (sched.requireCharging) {
-                                            CrateColors.TapeAmber
-                                        } else {
-                                            CrateColors.KraftPaperSurface
-                                        },
-                                        onClick = {
-                                            onUpdateScheduleConfig(sched.copy(requireCharging = !sched.requireCharging))
-                                        }
-                                    )
-                                    CartoonChip(
-                                        text = "仅 Wi-Fi",
-                                        containerColor = if (sched.requireWifi) {
-                                            CrateColors.TapeAmber
-                                        } else {
-                                            CrateColors.KraftPaperSurface
-                                        },
-                                        onClick = {
-                                            onUpdateScheduleConfig(sched.copy(requireWifi = !sched.requireWifi))
-                                        }
-                                    )
-                                    CartoonChip(
-                                        text = "仅夜间",
-                                        containerColor = if (sched.nightOnly) {
-                                            CrateColors.TapeAmber
-                                        } else {
-                                            CrateColors.KraftPaperSurface
-                                        },
-                                        onClick = {
-                                            onUpdateScheduleConfig(sched.copy(nightOnly = !sched.nightOnly))
-                                        }
-                                    )
-                                }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(
-                                        text = "保留最近份数：",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = scheme.onSurfaceVariant
-                                    )
-                                    listOf(3, 5, 10).forEach { keep ->
+                            AnimatedVisibility(
+                                visible = sched.enabled,
+                                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                                exit = MotionTokens.expandCollapseExit(reducedMotion)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "执行时间：",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = scheme.onSurfaceVariant
+                                        )
                                         CartoonChip(
-                                            text = "${keep}份",
-                                            containerColor = if (sched.maxRetainedSnapshots == keep) {
+                                            text = sched.formattedTime(),
+                                            icon = Icons.Rounded.Schedule,
+                                            containerColor = CrateColors.TapeAmber,
+                                            onClick = { showScheduleTimeDialog = true }
+                                        )
+                                        Text(
+                                            text = "点击修改",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.onSurfaceVariant
+                                        )
+                                    }
+                                    // 当用户手动开启「仅夜间」但当前设定时刻不在 00:00..05:59 时给出醒目提示，避免被后台静默跳过。
+                                    AnimatedVisibility(
+                                        visible = sched.nightOnly && !ScheduledBackupWorker.isNightHour(sched.scheduledHour),
+                                        enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                                        exit = MotionTokens.expandCollapseExit(reducedMotion)
+                                    ) {
+                                        Text(
+                                            text = "提示：当前设定时间不在夜间 00:00–06:00 窗口内，任务将被跳过；可点击上方时间调整或关闭「仅夜间」。",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.error
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        CartoonChip(
+                                            text = "仅充电",
+                                            containerColor = if (sched.requireCharging) {
                                                 CrateColors.TapeAmber
                                             } else {
                                                 CrateColors.KraftPaperSurface
                                             },
                                             onClick = {
-                                                onUpdateScheduleConfig(sched.copy(maxRetainedSnapshots = keep))
+                                                onUpdateScheduleConfig(sched.copy(requireCharging = !sched.requireCharging))
                                             }
                                         )
+                                        CartoonChip(
+                                            text = "仅 Wi-Fi",
+                                            containerColor = if (sched.requireWifi) {
+                                                CrateColors.TapeAmber
+                                            } else {
+                                                CrateColors.KraftPaperSurface
+                                            },
+                                            onClick = {
+                                                onUpdateScheduleConfig(sched.copy(requireWifi = !sched.requireWifi))
+                                            }
+                                        )
+                                        CartoonChip(
+                                            text = "仅夜间",
+                                            containerColor = if (sched.nightOnly) {
+                                                CrateColors.TapeAmber
+                                            } else {
+                                                CrateColors.KraftPaperSurface
+                                            },
+                                            onClick = {
+                                                onUpdateScheduleConfig(sched.copy(nightOnly = !sched.nightOnly))
+                                            }
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "保留最近份数：",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = scheme.onSurfaceVariant
+                                        )
+                                        listOf(3, 5, 10).forEach { keep ->
+                                            CartoonChip(
+                                                text = "${keep}份",
+                                                containerColor = if (sched.maxRetainedSnapshots == keep) {
+                                                    CrateColors.TapeAmber
+                                                } else {
+                                                    CrateColors.KraftPaperSurface
+                                                },
+                                                onClick = {
+                                                    onUpdateScheduleConfig(sched.copy(maxRetainedSnapshots = keep))
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -891,7 +951,13 @@ fun SettingsScreen(
                 CartoonCard(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .animateContentSize(animationSpec = tween(durationMillis = 220)),
+                        .animateContentSize(
+                            animationSpec = if (reducedMotion) {
+                                snap()
+                            } else {
+                                tween(durationMillis = MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing)
+                            }
+                        ),
                     containerColor = CrateColors.CreamCard,
                     onClick = { showLogsDialog = true },
                     contentPadding = PaddingValues(14.dp)
@@ -928,7 +994,7 @@ fun SettingsScreen(
                                 )
                                 AnimatedContent(
                                     targetState = isLoadingLogs to recentLogLines.size,
-                                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
                                     label = "settingsLogSubtitle"
                                 ) { (loading, count) ->
                                     Text(
@@ -1006,16 +1072,22 @@ fun SettingsScreen(
     }
 
     if (showLogsDialog) {
-        val refreshSpinTransition = rememberInfiniteTransition(label = "logRefreshSpin")
-        val refreshRotation by refreshSpinTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 900, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "logRefreshAngle"
-        )
+        // 仅在加载日志且未开启减弱动效时创建无限旋转动画，避免静止态空转消耗帧预算。
+        val refreshRotation = if (isLoadingLogs && !reducedMotion) {
+            val refreshSpinTransition = rememberInfiniteTransition(label = "logRefreshSpin")
+            val animatedAngle by refreshSpinTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 360f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 900, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "logRefreshAngle"
+            )
+            animatedAngle
+        } else {
+            0f
+        }
         val dialogStateKey = when {
             isLoadingLogs && displayedLogLines.isEmpty() -> "loading"
             displayedLogLines.isEmpty() -> "empty"
@@ -1052,7 +1124,7 @@ fun SettingsScreen(
                             contentDescription = "刷新日志",
                             tint = scheme.onSurface,
                             modifier = Modifier.graphicsLayer {
-                                rotationZ = if (isLoadingLogs) refreshRotation else 0f
+                                rotationZ = refreshRotation
                             }
                         )
                     }
@@ -1071,7 +1143,7 @@ fun SettingsScreen(
                     )
                     AnimatedContent(
                         targetState = dialogStateKey,
-                        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) },
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
                         label = "logsDialogContentState"
                     ) { stateKey ->
                         when (stateKey) {
@@ -1306,14 +1378,40 @@ private fun ThemePreviewCapsule(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val reducedMotion = rememberReducedMotionEnabled()
     val shape = RoundedCornerShape(14.dp)
-    val bg = if (selected) semantics.accentContainer.copy(alpha = if (isMd3) 0.72f else 0.9f) else scheme.surfaceContainer
-    val fg = if (selected) semantics.onAccentContainer else scheme.onSurface
-    val border = if (selected) {
-        BorderStroke(2.dp, scheme.primary)
+    val targetBg = if (selected) {
+        semantics.accentContainer.copy(alpha = if (isMd3) 0.72f else 0.9f)
     } else {
-        BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.65f))
+        scheme.surfaceContainer
     }
+    val targetFg = if (selected) semantics.onAccentContainer else scheme.onSurface
+    val targetSubtitleColor = if (selected) targetFg.copy(alpha = 0.82f) else scheme.onSurfaceVariant
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "themeCapsuleBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = targetFg,
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "themeCapsuleFg"
+    )
+    val subtitleColor by animateColorAsState(
+        targetValue = targetSubtitleColor,
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "themeCapsuleSubtitle"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) scheme.primary else scheme.outlineVariant.copy(alpha = 0.65f),
+        animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+        label = "themeCapsuleBorderColor"
+    )
+    val borderWidth by animateDpAsState(
+        targetValue = if (selected) 2.dp else 1.dp,
+        animationSpec = MotionTokens.dpSpec(MotionTokens.DURATION_FAST, reducedMotion),
+        label = "themeCapsuleBorderWidth"
+    )
 
     Surface(
         modifier = modifier
@@ -1321,7 +1419,7 @@ private fun ThemePreviewCapsule(
             .clickable(onClick = onClick),
         shape = shape,
         color = bg,
-        border = border
+        border = BorderStroke(borderWidth, borderColor)
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp),
@@ -1348,7 +1446,11 @@ private fun ThemePreviewCapsule(
                             .border(1.dp, swatchOutline, CircleShape)
                     )
                 }
-                if (selected) {
+                AnimatedVisibility(
+                    visible = selected,
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     Box(
                         modifier = Modifier
                             .size(18.dp)
@@ -1377,7 +1479,7 @@ private fun ThemePreviewCapsule(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (selected) fg.copy(alpha = 0.82f) else scheme.onSurfaceVariant,
+                color = subtitleColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )

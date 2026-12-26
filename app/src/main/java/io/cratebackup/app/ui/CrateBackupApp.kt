@@ -2,16 +2,26 @@ package io.cratebackup.app.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -79,7 +90,10 @@ import io.cratebackup.app.ui.theme.CrateBackupTheme
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
+import io.cratebackup.app.viewmodel.VerificationUiState
 
 /**
  * 顶层底部导航栏标签枚举。
@@ -142,9 +156,9 @@ private enum class SubFlowRoute(val depth: Int) {
  * CrateBackup 顶层应用根组件。
  *
  * 订阅 [CrateBackupViewModel.uiState]，外层挂载响应式的 [CrateBackupTheme]：
- * - 当 `!settings.oobeCompleted` 时进入两步式首次引导页 [OobeScreen]。
- * - 主框架与子流程之间采用方向性水平滑动 + 淡入淡出 [AnimatedContent]；
- * - 顶层三标签切换采用柔和缩放 + 淡入淡出 [AnimatedContent]。
+ * - 当 `!settings.oobeCompleted` 时进入两步式首次引导页 [OobeScreen]，完成时平滑过渡至主框架；
+ * - 主框架与子流程之间采用 [MotionTokens.directionalHorizontalSlideSpec] 方向性水平滑动；
+ * - 顶层三标签切换采用 [MotionTokens.directionalTabSwitchSpec] 轻量方向性微移。
  *
  * @param viewModel 应用主状态管理 ViewModel。
  */
@@ -179,40 +193,9 @@ fun CrateBackupApp(
     }
 
     CrateBackupTheme(themeStyle = uiState.settings.themeStyle) {
-        if (!uiState.settings.oobeCompleted) {
-            Box(modifier = Modifier.fillMaxSize()) {
-                OobeScreen(
-                    uiState = uiState,
-                    onUpdateThemeStyle = viewModel::updateThemeStyle,
-                    onCheckRoot = viewModel::checkRootStatus,
-                    onCheckShizuku = viewModel::checkShizukuStatus,
-                    onRequestShizukuPermission = viewModel::requestShizukuPermission,
-                    onVerifyModePermission = viewModel::verifyOobeModePermission,
-                    onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
-                    onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
-                        viewModel.completeOobe(
-                            mode = mode,
-                            customDirPath = customDirPath,
-                            treeUri = treeUri,
-                            themeStyle = themeStyle,
-                            keepAliveEnabled = keepAlive,
-                            enableAutoSchedule = autoSchedule,
-                            onPermissionDenied = onPermissionDenied
-                        )
-                    }
-                )
-                AdaptiveSnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(16.dp)
-                )
-            }
-            return@CrateBackupTheme
-        }
+        val reducedMotion = rememberReducedMotionEnabled()
 
-        BackHandler(enabled = subFlow != SubFlowRoute.NONE) {
+        BackHandler(enabled = uiState.settings.oobeCompleted && subFlow != SubFlowRoute.NONE) {
             subFlow = when (subFlow) {
                 SubFlowRoute.ARCHIVE_BROWSER -> SubFlowRoute.RESTORE_SELECTION
                 SubFlowRoute.RESTORE_SELECTION -> SubFlowRoute.RESTORE_SCOPE
@@ -226,58 +209,112 @@ fun CrateBackupApp(
             }
         }
 
+        val snackbarBottomPadding by animateDpAsState(
+            targetValue = if (uiState.settings.oobeCompleted) 72.dp else 16.dp,
+            animationSpec = MotionTokens.dpSpec(
+                durationMillis = MotionTokens.DURATION_STANDARD,
+                reducedMotion = reducedMotion
+            ),
+            label = "snackbarBottomPadding"
+        )
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
         ) {
+            // 引导完成时让 OOBE 微幅左移淡出、主框架从 0.96 缩放淡入，消除冷启首进硬切。
             AnimatedContent(
-                targetState = subFlow,
+                targetState = uiState.settings.oobeCompleted,
                 transitionSpec = {
-                    val forward = targetState.depth >= initialState.depth
-                    if (forward) {
-                        (slideInHorizontally(tween(240)) { it / 4 } + fadeIn(tween(220))) togetherWith
-                            (slideOutHorizontally(tween(200)) { -it / 6 } + fadeOut(tween(160)))
+                    if (reducedMotion) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else if (targetState) {
+                        (fadeIn(tween(MotionTokens.DURATION_EMPHASIZED, easing = MotionTokens.EmphasizedEasing)) +
+                            scaleIn(
+                                tween(MotionTokens.DURATION_EMPHASIZED, easing = MotionTokens.EmphasizedEasing),
+                                initialScale = 0.96f
+                            )) togetherWith (fadeOut(
+                            tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing)
+                        ) + slideOutHorizontally(
+                            tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing)
+                        ) { -it / 10 })
                     } else {
-                        (slideInHorizontally(tween(240)) { -it / 4 } + fadeIn(tween(220))) togetherWith
-                            (slideOutHorizontally(tween(200)) { it / 4 } + fadeOut(tween(160)))
+                        MotionTokens.overlayFadeScaleEnter(reducedMotion = false) togetherWith
+                            MotionTokens.overlayFadeScaleExit(reducedMotion = false)
                     }
                 },
-                label = "subFlowTransition"
-            ) { activeRoute ->
-                when (activeRoute) {
-                    SubFlowRoute.NONE -> {
-                        Scaffold(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(MaterialTheme.colorScheme.background),
-                            containerColor = MaterialTheme.colorScheme.background,
-                            bottomBar = {
-                                AdaptiveBottomNavBar(
-                                    currentTab = currentTab,
-                                    onSelectTab = { tab ->
-                                        currentTab = tab
-                                        if (tab == WorkshopTab.VAULT) {
-                                            viewModel.refreshArchives()
-                                        }
-                                    }
+                label = "oobeRootTransition"
+            ) { oobeDone ->
+                if (!oobeDone) {
+                    OobeScreen(
+                        uiState = uiState,
+                        onUpdateThemeStyle = viewModel::updateThemeStyle,
+                        onCheckRoot = viewModel::checkRootStatus,
+                        onCheckShizuku = viewModel::checkShizukuStatus,
+                        onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                        onVerifyModePermission = viewModel::verifyOobeModePermission,
+                        onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
+                        onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
+                            viewModel.completeOobe(
+                                mode = mode,
+                                customDirPath = customDirPath,
+                                treeUri = treeUri,
+                                themeStyle = themeStyle,
+                                keepAliveEnabled = keepAlive,
+                                enableAutoSchedule = autoSchedule,
+                                onPermissionDenied = onPermissionDenied
+                            )
+                        }
+                    )
+                } else {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AnimatedContent(
+                            targetState = subFlow,
+                            transitionSpec = {
+                                MotionTokens.directionalHorizontalSlideSpec(
+                                    forward = targetState.depth >= initialState.depth,
+                                    reducedMotion = reducedMotion
                                 )
-                            }
-                        ) { innerPadding ->
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .statusBarsPadding()
-                                    .padding(bottom = innerPadding.calculateBottomPadding())
-                            ) {
-                                AnimatedContent(
-                                    targetState = currentTab,
-                                    transitionSpec = {
-                                        (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.97f)) togetherWith
-                                            fadeOut(tween(160))
-                                    },
-                                    label = "topTabTransition"
-                                ) { tab ->
+                            },
+                            label = "subFlowTransition"
+                        ) { activeRoute ->
+                            when (activeRoute) {
+                                SubFlowRoute.NONE -> {
+                                    Scaffold(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(MaterialTheme.colorScheme.background),
+                                        containerColor = MaterialTheme.colorScheme.background,
+                                        bottomBar = {
+                                            AdaptiveBottomNavBar(
+                                                currentTab = currentTab,
+                                                reducedMotion = reducedMotion,
+                                                onSelectTab = { tab ->
+                                                    currentTab = tab
+                                                    if (tab == WorkshopTab.VAULT) {
+                                                        viewModel.refreshArchives()
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    ) { innerPadding ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .statusBarsPadding()
+                                                .padding(bottom = innerPadding.calculateBottomPadding())
+                                        ) {
+                                            AnimatedContent(
+                                                targetState = currentTab,
+                                                transitionSpec = {
+                                                    MotionTokens.directionalTabSwitchSpec(
+                                                        forward = targetState.ordinal >= initialState.ordinal,
+                                                        reducedMotion = reducedMotion
+                                                    )
+                                                },
+                                                label = "topTabTransition"
+                                            ) { tab ->
                                     when (tab) {
                                         WorkshopTab.HOME -> {
                                             HomeDashboardScreen(
@@ -530,88 +567,235 @@ fun CrateBackupApp(
                 }
             }
 
-            val verification = uiState.verification
-            if (verification.isRunning && !verification.dialogVisible && subFlow != SubFlowRoute.VERIFY_STAGE) {
-                CartoonCard(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 78.dp),
-                    containerColor = CrateColors.CreamCard,
-                    onClick = { subFlow = SubFlowRoute.VERIFY_STAGE }
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "正在后台校验 · ${(verification.progressFraction.coerceIn(0f, 1f) * 100).toInt()}%",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        LinearProgressIndicator(
-                            progress = { verification.progressFraction.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = "${verification.completedCount} / ${verification.totalCount} 个归档 · 点击查看进度",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        VerificationOverlayHost(
+                            verification = uiState.verification,
+                            showFloatingBanner = uiState.verification.isRunning &&
+                                !uiState.verification.dialogVisible &&
+                                subFlow != SubFlowRoute.VERIFY_STAGE,
+                            reducedMotion = reducedMotion,
+                            onOpenVerifyStage = { subFlow = SubFlowRoute.VERIFY_STAGE },
+                            onHideDialog = viewModel::hideVerificationDialog,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 78.dp)
                         )
                     }
                 }
             }
-            if (verification.dialogVisible) {
-                AlertDialog(
-                    onDismissRequest = viewModel::hideVerificationDialog,
-                    title = {
-                        Text(if (verification.isRunning) "完整性校验" else "完整性校验完成")
-                    },
-                    text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Text(
-                                text = "${verification.completedCount} / ${verification.totalCount} 个归档 · ${(verification.progressFraction.coerceIn(0f, 1f) * 100).toInt()}%",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            LinearProgressIndicator(
-                                progress = { verification.progressFraction.coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            if (verification.currentAppName.isNotBlank()) {
-                                Text(
-                                    text = verification.currentAppName,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                            }
-                            Text(
-                                text = verification.statusMessage,
-                                style = MaterialTheme.typography.bodyMedium
-                            )
-                            Text(
-                                text = "通过 ${verification.validCount} · 异常 ${verification.invalidCount}",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (verification.invalidCount > 0) {
-                                    MaterialTheme.colorScheme.error
-                                } else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    },
-                    confirmButton = {
-                        CartoonButton(
-                            text = if (verification.isRunning) "后台检验" else "完成",
-                            containerColor = CrateColors.TapeAmber,
-                            onClick = viewModel::hideVerificationDialog
-                        )
-                    }
-                )
-            }
 
-            // 全局统一 Snackbar 悬浮层。
+            // 全局统一 Snackbar 悬浮层（OOBE 完成后平滑抬高以避让底部导航栏）。
             AdaptiveSnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 72.dp)
+                    .padding(horizontal = 16.dp, vertical = snackbarBottomPadding)
             )
         }
+    }
+}
+
+/**
+ * 后台完整性校验浮条与进度弹窗宿主，隔离高频进度动画以减少根容器无效重组。
+ *
+ * @param verification 当前校验任务状态快照。
+ * @param showFloatingBanner 是否展示底部后台校验悬浮条。
+ * @param reducedMotion 是否开启减弱动效。
+ * @param onOpenVerifyStage 点击悬浮条跳转校验舞台页回调。
+ * @param onHideDialog 关闭或转入后台检验回调。
+ * @param modifier 悬浮条对齐与外边距修饰符。
+ */
+@Composable
+private fun VerificationOverlayHost(
+    verification: VerificationUiState,
+    showFloatingBanner: Boolean,
+    reducedMotion: Boolean,
+    onOpenVerifyStage: () -> Unit,
+    onHideDialog: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val progressFraction = verification.progressFraction.coerceIn(0f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = progressFraction,
+        animationSpec = MotionTokens.floatSpec(
+            durationMillis = MotionTokens.DURATION_STANDARD,
+            reducedMotion = reducedMotion
+        ),
+        label = "verificationProgress"
+    )
+    val percent = (progressFraction * 100).toInt()
+    val countLabel = "${verification.completedCount} / ${verification.totalCount}"
+
+    AnimatedVisibility(
+        visible = showFloatingBanner,
+        enter = if (reducedMotion) {
+            EnterTransition.None
+        } else {
+            slideInVertically(tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.EmphasizedEasing)) { it / 2 } +
+                fadeIn(tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing))
+        },
+        exit = if (reducedMotion) {
+            ExitTransition.None
+        } else {
+            slideOutVertically(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing)) { it / 2 } +
+                fadeOut(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing))
+        },
+        modifier = modifier
+    ) {
+        CartoonCard(
+            containerColor = CrateColors.CreamCard,
+            onClick = onOpenVerifyStage
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "正在后台校验 · ",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    AnimatedContent(
+                        targetState = percent,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "verifyBannerPercent"
+                    ) { value ->
+                        Text(
+                            text = "$value%",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = countLabel,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(reducedMotion = reducedMotion)
+                        },
+                        label = "verifyBannerCount"
+                    ) { label ->
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "个归档 · 点击查看进度",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+
+    if (verification.dialogVisible) {
+        val statusColor by animateColorAsState(
+            targetValue = if (verification.invalidCount > 0) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.primary
+            },
+            animationSpec = MotionTokens.colorSpec(
+                durationMillis = MotionTokens.DURATION_STANDARD,
+                reducedMotion = reducedMotion
+            ),
+            label = "verifyDialogResultColor"
+        )
+        AlertDialog(
+            onDismissRequest = onHideDialog,
+            title = {
+                AnimatedContent(
+                    targetState = verification.isRunning,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                    label = "verifyDialogTitle"
+                ) { running ->
+                    Text(if (running) "完整性校验" else "完整性校验完成")
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    AnimatedContent(
+                        targetState = "$countLabel 个归档 · $percent%",
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(reducedMotion = reducedMotion)
+                        },
+                        label = "verifyDialogMetric"
+                    ) { summary ->
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { animatedProgress },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    AnimatedVisibility(
+                        visible = verification.currentAppName.isNotBlank(),
+                        enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                        exit = MotionTokens.expandCollapseExit(reducedMotion)
+                    ) {
+                        Text(
+                            text = verification.currentAppName,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    AnimatedContent(
+                        targetState = verification.statusMessage,
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                        label = "verifyDialogStatus"
+                    ) { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    AnimatedContent(
+                        targetState = "通过 ${verification.validCount} · 异常 ${verification.invalidCount}",
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(reducedMotion = reducedMotion)
+                        },
+                        label = "verifyDialogResultCount"
+                    ) { resultText ->
+                        Text(
+                            text = resultText,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = statusColor
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                AnimatedContent(
+                    targetState = verification.isRunning,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                    label = "verifyDialogConfirmLabel"
+                ) { running ->
+                    CartoonButton(
+                        text = if (running) "后台检验" else "完成",
+                        containerColor = CrateColors.TapeAmber,
+                        onClick = onHideDialog
+                    )
+                }
+            }
+        )
     }
 }
 
@@ -636,10 +820,17 @@ private fun AdaptiveSnackbarHost(
 
 /**
  * 双主题自适应底部导航栏。
+ *
+ * 卡通模式下为选中态切换与点击提供连续色彩、线宽过渡及弹簧按压缩放；MD3 模式复用系统 [NavigationBar]。
+ *
+ * @param currentTab 当前激活的顶层标签。
+ * @param reducedMotion 是否开启减弱动效。
+ * @param onSelectTab 选中标签回调。
  */
 @Composable
 private fun AdaptiveBottomNavBar(
     currentTab: WorkshopTab,
+    reducedMotion: Boolean,
     onSelectTab: (WorkshopTab) -> Unit
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
@@ -660,6 +851,14 @@ private fun AdaptiveBottomNavBar(
 
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_STANDARD,
+        reducedMotion = reducedMotion
+    )
+    val dpSpec = MotionTokens.dpSpec(
+        durationMillis = MotionTokens.DURATION_FAST,
+        reducedMotion = reducedMotion
+    )
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -676,18 +875,52 @@ private fun AdaptiveBottomNavBar(
             WorkshopTab.entries.forEach { tab ->
                 val selected = tab == currentTab
                 val pillShape = RoundedCornerShape(14.dp)
-                val fg = if (selected) semantics.onAccentContainer else scheme.onSurface
+                val interactionSource = remember { MutableInteractionSource() }
+                val isPressed by interactionSource.collectIsPressedAsState()
+                val pressScale by animateFloatAsState(
+                    targetValue = if (isPressed) 0.94f else 1f,
+                    animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressSpring,
+                    label = "navTabScale_${tab.name}"
+                )
+                val pillBg by animateColorAsState(
+                    targetValue = if (selected) semantics.accentContainer else scheme.background,
+                    animationSpec = colorSpec,
+                    label = "navTabBg_${tab.name}"
+                )
+                val pillBorderColor by animateColorAsState(
+                    targetValue = if (selected) semantics.borderColor else scheme.outlineVariant,
+                    animationSpec = colorSpec,
+                    label = "navTabBorderColor_${tab.name}"
+                )
+                val pillBorderWidth by animateDpAsState(
+                    targetValue = if (selected) 2.dp else 1.5.dp,
+                    animationSpec = dpSpec,
+                    label = "navTabBorderWidth_${tab.name}"
+                )
+                val fg by animateColorAsState(
+                    targetValue = if (selected) semantics.onAccentContainer else scheme.onSurface,
+                    animationSpec = colorSpec,
+                    label = "navTabFg_${tab.name}"
+                )
                 Column(
                     modifier = Modifier
                         .weight(1f)
+                        .graphicsLayer {
+                            scaleX = pressScale
+                            scaleY = pressScale
+                        }
                         .clip(pillShape)
-                        .background(if (selected) semantics.accentContainer else scheme.background)
+                        .background(pillBg)
                         .border(
-                            width = if (selected) 2.dp else 1.5.dp,
-                            color = if (selected) semantics.borderColor else scheme.outlineVariant,
+                            width = pillBorderWidth,
+                            color = pillBorderColor,
                             shape = pillShape
                         )
-                        .clickable { onSelectTab(tab) }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            onClick = { onSelectTab(tab) }
+                        )
                         .padding(vertical = 7.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center

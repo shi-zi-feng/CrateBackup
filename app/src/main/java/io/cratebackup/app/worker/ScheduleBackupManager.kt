@@ -105,7 +105,7 @@ class ScheduleBackupManager(private val context: Context) {
         const val UNIQUE_ONE_TIME_WORK_NAME = "cratebackup_quick_incremental_now"
 
         /**
-         * Worker 输入参数键名：为 `true` 时跳过开关与夜间时段（00:00..06:00）限制立即执行。
+         * Worker 输入参数键名：为 `true` 时跳过开关与夜间时段（`00:00..05:59`）限制立即执行。
          */
         const val INPUT_FORCE_RUN = "input_force_run"
 

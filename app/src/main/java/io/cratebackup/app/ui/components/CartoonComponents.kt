@@ -6,11 +6,23 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.util.LruCache
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -73,6 +85,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -85,6 +98,8 @@ import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -231,11 +246,12 @@ fun CartoonCard(
 
     // 仅可点击卡片才订阅按压状态与位移动画，静态卡片走零动画轻量路径以提升长页面滑动帧率。
     val interactionModifier = if (onClick != null) {
+        val reducedMotion = rememberReducedMotionEnabled()
         val interactionSource = remember { MutableInteractionSource() }
         val isPressed by interactionSource.collectIsPressedAsState()
         val animatedOffset by animateDpAsState(
             targetValue = if (isPressed) shadowOffset * 0.65f else 0.dp,
-            animationSpec = spring(dampingRatio = 0.65f, stiffness = 700f),
+            animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.65f, stiffness = 700f),
             label = "cartoonCardOffset"
         )
         Modifier
@@ -311,6 +327,11 @@ fun CartoonButton(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_STANDARD,
+        reducedMotion = reducedMotion
+    )
 
     val isTonal = containerColor == CrateColors.KraftPaperSurface ||
         containerColor == CrateColors.KraftPaperLight ||
@@ -337,22 +358,25 @@ fun CartoonButton(
                 )
             }
         } else {
+            val md3Container by animateColorAsState(
+                targetValue = if (isDanger) scheme.error else scheme.primary,
+                animationSpec = colorSpec,
+                label = "md3ButtonBg"
+            )
+            val md3Content by animateColorAsState(
+                targetValue = if (isDanger) scheme.onError else scheme.onPrimary,
+                animationSpec = colorSpec,
+                label = "md3ButtonFg"
+            )
             Button(
                 onClick = onClick,
                 enabled = enabled,
                 modifier = modifier,
                 shape = shape,
-                colors = if (isDanger) {
-                    ButtonDefaults.buttonColors(
-                        containerColor = scheme.error,
-                        contentColor = scheme.onError
-                    )
-                } else {
-                    ButtonDefaults.buttonColors(
-                        containerColor = scheme.primary,
-                        contentColor = scheme.onPrimary
-                    )
-                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = md3Container,
+                    contentColor = md3Content
+                ),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 if (leadingIcon != null) {
@@ -372,17 +396,17 @@ fun CartoonButton(
     val isPressed by interactionSource.collectIsPressedAsState()
     val pressShift by animateDpAsState(
         targetValue = if (isPressed && enabled) shadowOffset else 0.dp,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 900f),
+        animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressDpSpring,
         label = "cartoonButtonShift"
     )
     val pressScale by animateFloatAsState(
         targetValue = if (isPressed && enabled) 0.97f else 1f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 900f),
+        animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressSpring,
         label = "cartoonButtonScale"
     )
     val cornerRadius = 16.dp
     val shape = RoundedCornerShape(cornerRadius)
-    val resolvedBg = when {
+    val targetBg = when {
         !enabled -> scheme.surfaceContainerHigh
         isDanger -> scheme.error
         isTonal -> scheme.surfaceContainer
@@ -390,16 +414,39 @@ fun CartoonButton(
         containerColor == CrateColors.AcrylicMint -> CrateColors.AcrylicMint
         else -> resolveAdaptiveSurfaceColor(containerColor)
     }
-    val resolvedContent = when {
+    val targetContent = when {
         !enabled -> semantics.mutedText
         isDanger -> scheme.onError
         isTonal -> scheme.onSurface
         containerColor == CrateColors.TapeAmber -> semantics.onAccentContainer
+        containerColor == CrateColors.StampGreenLight -> semantics.onSuccessContainer
         containerColor == CrateColors.AcrylicMint -> CrateColors.InkOutline
         contentColor != Color.Unspecified -> contentColor
         else -> scheme.onSurface
     }
-    val borderStrokeColor = if (enabled) semantics.borderColor else semantics.mutedText
+    val targetBorderColor = if (enabled) semantics.borderColor else semantics.mutedText
+    val targetShadowColor = if (enabled) semantics.shadowColor else semantics.mutedText
+
+    val resolvedBg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = colorSpec,
+        label = "cartoonButtonBg"
+    )
+    val resolvedContent by animateColorAsState(
+        targetValue = targetContent,
+        animationSpec = colorSpec,
+        label = "cartoonButtonFg"
+    )
+    val borderStrokeColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = colorSpec,
+        label = "cartoonButtonBorder"
+    )
+    val resolvedShadowColor by animateColorAsState(
+        targetValue = targetShadowColor,
+        animationSpec = colorSpec,
+        label = "cartoonButtonShadow"
+    )
 
     Box(
         modifier = modifier
@@ -412,7 +459,7 @@ fun CartoonButton(
                 val offsetPx = shadowOffset.toPx()
                 val radiusPx = cornerRadius.toPx()
                 drawRoundRect(
-                    color = if (enabled) semantics.shadowColor else semantics.mutedText,
+                    color = resolvedShadowColor,
                     topLeft = Offset(offsetPx, offsetPx),
                     size = size,
                     cornerRadius = CornerRadius(radiusPx, radiusPx)
@@ -478,34 +525,77 @@ fun CartoonChip(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val shape = if (isMd3) ChipShapeMd3 else ChipShapeCartoon
+    val reducedMotion = rememberReducedMotionEnabled()
 
-    val (bg, fg) = when (containerColor) {
+    val (targetBg, targetFg) = when (containerColor) {
         CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
         CrateColors.StampGreenLight, CrateColors.AcrylicMint -> semantics.successContainer to semantics.onSuccessContainer
         CrateColors.DangerRedLight -> scheme.errorContainer to scheme.onErrorContainer
         CrateColors.KraftPaperSurface, CrateColors.KraftPaperDeep -> scheme.surfaceContainerHigh to scheme.onSurface
         else -> {
             val resolvedBg = resolveAdaptiveSurfaceColor(containerColor)
-            val resolvedFg = if (contentColor != Color.Unspecified && contentColor != CrateColors.InkOutline && contentColor != CrateColors.InkSecondary) {
-                contentColor
-            } else {
-                scheme.onSurface
+            // 自定义高亮度不透明底色在深色模式下若仍回退到近白 onSurface 会导致文字失读，按相对亮度兜底深墨色。
+            val isBrightOpaqueCustomBg = resolvedBg == containerColor &&
+                resolvedBg.alpha >= 0.9f &&
+                resolvedBg.luminance() > 0.5f
+            val resolvedFg = when {
+                isBrightOpaqueCustomBg -> {
+                    if (contentColor != Color.Unspecified && contentColor.luminance() < 0.4f) {
+                        contentColor
+                    } else {
+                        CrateColors.InkOutline
+                    }
+                }
+                contentColor != Color.Unspecified &&
+                    contentColor != CrateColors.InkOutline &&
+                    contentColor != CrateColors.InkSecondary -> contentColor
+                else -> scheme.onSurface
             }
             resolvedBg to resolvedFg
         }
     }
 
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_STANDARD,
+        reducedMotion = reducedMotion
+    )
+    val bg by animateColorAsState(targetValue = targetBg, animationSpec = colorSpec, label = "chipBg")
+    val fg by animateColorAsState(targetValue = targetFg, animationSpec = colorSpec, label = "chipFg")
+    val borderColor by animateColorAsState(
+        targetValue = semantics.borderColor,
+        animationSpec = colorSpec,
+        label = "chipBorder"
+    )
+
+    // 仅可交互标签订阅按压态与缩放弹簧，静态状态徽章保持零按压开销以保护长列表滚动帧率。
+    val interactionModifier = if (onClick != null) {
+        val interactionSource = remember { MutableInteractionSource() }
+        val isPressed by interactionSource.collectIsPressedAsState()
+        val pressScale by animateFloatAsState(
+            targetValue = if (isPressed) 0.96f else 1f,
+            animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressSpring,
+            label = "chipPressScale"
+        )
+        modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .clip(shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+    } else {
+        modifier
+    }
+
     Surface(
-        modifier = if (onClick != null) {
-            modifier
-                .clip(shape)
-                .clickable(onClick = onClick)
-        } else {
-            modifier
-        },
+        modifier = interactionModifier,
         shape = shape,
         color = bg,
-        border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
+        border = if (isMd3) null else BorderStroke(1.5.dp, borderColor)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -552,21 +642,49 @@ fun CartoonIconChip(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val shape = if (isMd3) ChipShapeMd3 else ChipShapeCartoon
+    val reducedMotion = rememberReducedMotionEnabled()
 
-    val (bg, fg) = when (containerColor) {
+    val (targetBg, targetFg) = when (containerColor) {
         CrateColors.TapeAmber -> semantics.accentContainer to semantics.onAccentContainer
         CrateColors.StampGreenLight, CrateColors.AcrylicMint -> semantics.successContainer to semantics.onSuccessContainer
         CrateColors.DangerRedLight -> scheme.errorContainer to scheme.onErrorContainer
         else -> scheme.surfaceContainerHigh to scheme.onSurface
     }
 
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_STANDARD,
+        reducedMotion = reducedMotion
+    )
+    val bg by animateColorAsState(targetValue = targetBg, animationSpec = colorSpec, label = "iconChipBg")
+    val fg by animateColorAsState(targetValue = targetFg, animationSpec = colorSpec, label = "iconChipFg")
+    val borderColor by animateColorAsState(
+        targetValue = semantics.borderColor,
+        animationSpec = colorSpec,
+        label = "iconChipBorder"
+    )
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.96f else 1f,
+        animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressSpring,
+        label = "iconChipPressScale"
+    )
+
     Surface(
         modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(shape)
-            .clickable(onClick = onClick),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            ),
         shape = shape,
         color = bg,
-        border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
+        border = if (isMd3) null else BorderStroke(1.5.dp, borderColor)
     ) {
         Box(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -781,8 +899,11 @@ fun AppIconImage(
     val context = LocalContext.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    val cachedBitmap = remember(packageName) { AppIconMemoryCache.get(packageName) }
+    val hitMemoryCache = cachedBitmap != null
     var iconBitmap by remember(packageName) {
-        mutableStateOf(AppIconMemoryCache.get(packageName))
+        mutableStateOf(cachedBitmap)
     }
 
     LaunchedEffect(packageName) {
@@ -791,36 +912,63 @@ fun AppIconImage(
         }
     }
 
+    val loaded = iconBitmap
+    val placeholderBg = if (isMd3) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        fallbackColor.copy(alpha = 0.55f)
+    }
+
     Box(
         modifier = modifier
             .size(size)
             .clip(AppIconShape)
-            .background(
-                if (iconBitmap == null) {
-                    if (isMd3) MaterialTheme.colorScheme.surfaceContainerHigh else fallbackColor.copy(alpha = 0.55f)
-                } else {
-                    Color.Transparent
-                }
-            )
             .then(
                 if (isMd3) Modifier else Modifier.border(1.5.dp, semantics.borderColor, AppIconShape)
             ),
         contentAlignment = Alignment.Center
     ) {
-        val loaded = iconBitmap
-        if (loaded != null) {
+        // 命中 LRU 缓存时直接绘制位图并跳过淡入动画，确保千级列表快速滑动零额外开销。
+        if (hitMemoryCache && loaded != null) {
             Image(
                 bitmap = loaded,
                 contentDescription = contentDescription,
                 modifier = Modifier.size(size)
             )
         } else {
-            Icon(
-                imageVector = Icons.Rounded.Android,
-                contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.size(size * 0.58f)
+            val iconAlpha by animateFloatAsState(
+                targetValue = if (loaded != null) 1f else 0f,
+                animationSpec = MotionTokens.floatSpec(
+                    durationMillis = MotionTokens.DURATION_FAST,
+                    reducedMotion = reducedMotion
+                ),
+                label = "appIconFadeIn"
             )
+            if (iconAlpha < 1f) {
+                Box(
+                    modifier = Modifier
+                        .size(size)
+                        .graphicsLayer { alpha = 1f - iconAlpha }
+                        .background(placeholderBg),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Android,
+                        contentDescription = if (loaded == null) contentDescription else null,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(size * 0.58f)
+                    )
+                }
+            }
+            if (loaded != null) {
+                Image(
+                    bitmap = loaded,
+                    contentDescription = contentDescription,
+                    modifier = Modifier
+                        .size(size)
+                        .graphicsLayer { alpha = iconAlpha }
+                )
+            }
         }
     }
 }
@@ -844,6 +992,7 @@ fun PassphraseDialog(
 ) {
     var passphrase by remember { mutableStateOf("") }
     var visible by remember { mutableStateOf(false) }
+    val reducedMotion = rememberReducedMotionEnabled()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -884,14 +1033,48 @@ fun PassphraseDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
                         IconButton(onClick = { visible = !visible }) {
-                            Icon(
-                                imageVector = if (visible) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
+                            AnimatedContent(
+                                targetState = visible,
+                                transitionSpec = {
+                                    if (reducedMotion) {
+                                        EnterTransition.None togetherWith ExitTransition.None
+                                    } else {
+                                        (scaleIn(
+                                            animationSpec = tween(
+                                                durationMillis = MotionTokens.DURATION_FAST,
+                                                easing = MotionTokens.EmphasizedEasing
+                                            ),
+                                            initialScale = 0.78f
+                                        ) + fadeIn(
+                                            tween(
+                                                durationMillis = MotionTokens.DURATION_FAST,
+                                                easing = MotionTokens.SmoothMd3Easing
+                                            )
+                                        )) togetherWith (scaleOut(
+                                            animationSpec = tween(
+                                                durationMillis = MotionTokens.DURATION_FAST,
+                                                easing = MotionTokens.SmoothMd3Easing
+                                            ),
+                                            targetScale = 0.78f
+                                        ) + fadeOut(
+                                            tween(
+                                                durationMillis = MotionTokens.DURATION_FAST,
+                                                easing = MotionTokens.SmoothMd3Easing
+                                            )
+                                        ))
+                                    }
                                 },
-                                contentDescription = if (visible) "隐藏口令" else "显示口令"
-                            )
+                                label = "passphraseVisibilityIcon"
+                            ) { isVisible ->
+                                Icon(
+                                    imageVector = if (isVisible) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = if (isVisible) "隐藏口令" else "显示口令"
+                                )
+                            }
                         }
                     },
                     shape = RoundedCornerShape(14.dp),

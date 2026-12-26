@@ -2,11 +2,13 @@ package io.cratebackup.app.data
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.MediaFolderBucket
 import io.cratebackup.app.domain.MediaKind
 import io.cratebackup.app.extended.ExtendedFileOperations
 import org.json.JSONArray
+import org.json.JSONException
 
 /**
  * 存储用户通过 SAF 选择的笔记/录音来源文件夹配置，以及相册照片/视频的文件夹勾选过滤配置。
@@ -57,26 +59,47 @@ object ExtendedDataSourceStore {
     /**
      * 读取用户为指定相册媒体分类（照片或视频）主动取消勾选的文件夹相对路径集合。
      *
+     * 当持久化 JSON 已损坏时，会先将原始损坏字符串保留至备份键再抛出 [IllegalStateException]，
+     * 严禁静默返回空集导致此前被排除的隐私文件夹重新纳入备份。
+     *
      * @param context 应用上下文。
      * @param kind 相册媒体分类（[MediaKind.PHOTOS] 或 [MediaKind.VIDEOS]）。
-     * @return 规范化后的已排除文件夹相对路径集合（默认空集表示全选）。
+     * @return 规范化后的已排除文件夹相对路径集合（键不存在时返回空集表示全选）。
+     * @throws IllegalStateException 存储的排除集 JSON 已损坏时抛出。
      */
     fun excludedMediaFolders(context: Context, kind: MediaKind): Set<String> {
-        val raw = preferences(context).getString(excludedFoldersKey(kind), null) ?: return emptySet()
-        return parseExcludedFoldersJson(raw)
+        val prefs = preferences(context)
+        val key = excludedFoldersKey(kind)
+        val raw = prefs.getString(key, null) ?: return emptySet()
+        return try {
+            parseExcludedFoldersJson(raw)
+        } catch (error: IllegalStateException) {
+            // 保留原始损坏键值与备份副本，避免后续读取或切换勾选静默覆盖用户的隐私排除配置。
+            prefs.edit()
+                .putString("${key}_corrupt_backup", raw)
+                .apply()
+            runCatching {
+                Log.w(LOG_TAG, "相册排除文件夹配置损坏: kind=${kind.archiveSubDir}")
+            }
+            throw error
+        }
     }
 
     /**
      * 持久化指定相册媒体分类被用户取消勾选的文件夹相对路径集合。
+     *
+     * 用户显式保存新集合时会一并清理此前因 JSON 损坏生成的备份键。
      *
      * @param context 应用上下文。
      * @param kind 相册媒体分类。
      * @param excludedFolders 待排除的文件夹相对路径集合。
      */
     fun setExcludedMediaFolders(context: Context, kind: MediaKind, excludedFolders: Set<String>) {
+        val key = excludedFoldersKey(kind)
         val serialized = serializeExcludedFoldersJson(excludedFolders)
         preferences(context).edit()
-            .putString(excludedFoldersKey(kind), serialized)
+            .putString(key, serialized)
+            .remove("${key}_corrupt_backup")
             .apply()
     }
 
@@ -139,22 +162,36 @@ object ExtendedDataSourceStore {
     }
 
     /**
-     * 从 JSON 数组文本反序列化已排除文件夹集合，遇到损坏数据时安全降级为空集。
+     * 从 JSON 数组文本反序列化已排除文件夹集合。
+     *
+     * 遇到空白、非法 JSON 或非字符串数组项时直接抛出 [IllegalStateException]，
+     * 绝不静默返回空集而把用户排除过的隐私文件夹重新纳入备份。
      *
      * @param rawJson JSON 数组字符串。
      * @return 规范化后的已排除文件夹相对路径集合。
+     * @throws IllegalStateException JSON 格式损坏或包含非法元素类型时抛出。
      */
     internal fun parseExcludedFoldersJson(rawJson: String): Set<String> {
-        return runCatching {
+        if (rawJson.isBlank()) {
+            throw IllegalStateException("已排除文件夹配置内容为空白，无法安全解析")
+        }
+        return try {
             val arr = JSONArray(rawJson)
             val result = LinkedHashSet<String>(arr.length())
             for (i in 0 until arr.length()) {
-                val item = arr.optString(i, "")
-                result.add(ExtendedFileOperations.normalizeRelativeFolderPath(item))
+                val rawItem = arr.opt(i)
+                if (rawItem !is String) {
+                    throw IllegalStateException("已排除文件夹配置包含非字符串项，索引=$i")
+                }
+                result.add(ExtendedFileOperations.normalizeRelativeFolderPath(rawItem))
             }
             result
-        }.getOrDefault(emptySet())
+        } catch (error: JSONException) {
+            throw IllegalStateException("已排除文件夹配置 JSON 已损坏，拒绝静默回退为全选", error)
+        }
     }
+
+    private const val LOG_TAG = "CrateBackup.ExtSource"
 
     /**
      * 获取私有 SharedPreferences 实例。

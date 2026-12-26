@@ -24,6 +24,10 @@ use crate::archive::{
 };
 use crate::crypto::{derive_key, ArchiveHeader, EncryptingWriter};
 use crate::error::{CoreError, CoreResult};
+use crate::fs_safe::{
+    create_file_no_symlink, ensure_dir_no_symlink, read_bounded_io, read_file_bounded,
+    remove_file_no_symlink, MAX_DELTA_BYTES, MAX_MANIFEST_BYTES,
+};
 use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
 /// 增量归档内部增量元数据文件的固定路径。
@@ -276,18 +280,18 @@ pub fn create_incremental_backup_with_options(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
-    // 1. 加载基线索引（兼容传入索引文件路径或直接传入 UTF-8 JSON 字符串）
+    // 1. 加载基线索引（优先识别真实存在的文件路径，仅在路径不存在且形如 JSON 对象时直接解析文本）
     let base_index: Option<BackupIndex> = match base_index_path
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw_or_path) if raw_or_path.starts_with('{') => {
-            Some(serde_json::from_str(raw_or_path)?)
-        }
         Some(path_str) if Path::new(path_str).exists() => {
-            let raw = fs::read(path_str)?;
+            let raw = read_file_bounded(Path::new(path_str), MAX_DELTA_BYTES, "base_index")?;
             let text = String::from_utf8(raw)?;
             Some(serde_json::from_str(&text)?)
+        }
+        Some(raw_json) if raw_json.starts_with('{') && raw_json.ends_with('}') => {
+            Some(serde_json::from_str(raw_json)?)
         }
         _ => None,
     };
@@ -506,36 +510,11 @@ pub fn create_incremental_backup_with_options(
         compare_tracker.emit_now();
     }
 
-    // 3. 计算相对基线已删除的路径列表
-    let mut deleted_paths: Vec<String> = base_map
-        .keys()
-        .filter(|p| !current_paths.contains(*p))
-        .cloned()
-        .collect();
-    deleted_paths.sort();
-
-    let updated_index = BackupIndex {
-        schema_version: 1,
-        archive_id,
-        parent_archive_id: base_index.as_ref().map(|b| b.archive_id.clone()),
-        entries: updated_entries,
-    };
-    let delta = IncrementalDelta {
-        base_archive_id: base_index.as_ref().map(|b| b.archive_id.clone()),
-        deleted_paths,
-        updated_index: updated_index.clone(),
-    };
-    let delta_json = serde_json::to_string(&delta)?;
-    let delta_bytes = delta_json.as_bytes();
-
-    let files_count = changed_entries.iter().filter(|e| !e.is_dir).count() as u64;
+    // 3. 打包变更文件后根据实际写入结果生成删除清单与最新索引（瞬时消失文件不得误记为已备份）
     let pack_bytes: u64 = changed_entries
         .iter()
         .map(|e| e.size)
-        .fold(
-            (manifest_bytes.len() + delta_bytes.len()) as u64,
-            |acc, s| acc.saturating_add(s),
-        );
+        .fold(manifest_bytes.len() as u64, |acc, s| acc.saturating_add(s));
 
     let mut tracker = ProgressTracker::new_ranged(
         pack_bytes,
@@ -550,7 +529,11 @@ pub fn create_incremental_backup_with_options(
     let write_res = write_incremental_to_temp(
         &tmp_path,
         manifest_bytes,
-        delta_bytes,
+        &archive_id,
+        base_index.as_ref().map(|b| b.archive_id.as_str()),
+        &base_map,
+        updated_entries,
+        current_paths,
         &changed_entries,
         zstd_level,
         active_passphrase,
@@ -558,7 +541,7 @@ pub fn create_incremental_backup_with_options(
     );
 
     match write_res {
-        Ok((blake3_hex, archive_size)) => {
+        Ok((blake3_hex, archive_size, updated_index, files_count)) => {
             if let Err(err) = tracker.check_cancelled() {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(err);
@@ -725,16 +708,24 @@ fn write_first_incremental_single_pass(
     Ok((blake3_hex, archive_size, files_count, updated_index))
 }
 
-/// 将清单、`incremental_delta.json` 与所有变更文件写入临时 CBK1 归档。
+/// 将清单、所有实际写入成功的变更文件与最终 `incremental_delta.json` 写入临时 CBK1 归档。
+///
+/// 先写入变更文件、再生成 `incremental_delta.json` 并返回修正后的 `updated_index` 与写入文件数，
+/// 确保打包期间瞬时消失（`NotFound`）或无权限的文件不会残留在归档内或外部索引中。
+#[allow(clippy::too_many_arguments)]
 fn write_incremental_to_temp(
     tmp_path: &Path,
     manifest_bytes: &[u8],
-    delta_bytes: &[u8],
+    archive_id: &str,
+    base_archive_id: Option<&str>,
+    base_map: &BTreeMap<String, FileIndexEntry>,
+    mut updated_entries: Vec<FileIndexEntry>,
+    mut current_paths: HashSet<String>,
     changed_entries: &[PlannedEntry],
     zstd_level: i32,
     passphrase: Option<&str>,
     tracker: &mut ProgressTracker<'_>,
-) -> CoreResult<(String, u64)> {
+) -> CoreResult<(String, u64, BackupIndex, u64)> {
     let file = File::create(tmp_path)?;
     let buf_writer = BufWriter::with_capacity(OUTPUT_BUF_SIZE, file);
     let mut hashing_writer = HashingWriter::new(buf_writer);
@@ -784,17 +775,10 @@ fn write_incremental_to_temp(
     tar_builder.append_data(&mut manifest_header, MANIFEST_ENTRY_PATH, manifest_bytes)?;
     tracker.advance(manifest_bytes.len() as u64)?;
 
-    // 写入 incremental_delta.json
-    tracker.check_cancelled()?;
-    let mut delta_header = tar::Header::new_gnu();
-    delta_header.set_size(delta_bytes.len() as u64);
-    delta_header.set_mode(0o644);
-    delta_header.set_cksum();
-    tar_builder.append_data(&mut delta_header, INCREMENTAL_DELTA_ENTRY_PATH, delta_bytes)?;
-    tracker.advance(delta_bytes.len() as u64)?;
-
-    // 写入变更文件与目录条目
+    // 写入变更文件与目录条目，记录未能实际落包的文件以便剔除出索引
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+    let mut skipped_during_pack: HashSet<String> = HashSet::new();
+    let mut files_written: u64 = 0;
     for entry in changed_entries {
         tracker.check_cancelled()?;
         if entry.is_dir {
@@ -804,17 +788,54 @@ fn write_incremental_to_temp(
             dir_header.set_mode(0o755);
             dir_header.set_cksum();
             tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
+        } else if append_file_with_progress(
+            &mut tar_builder,
+            &entry.source_path,
+            &entry.archive_path,
+            entry.size,
+            &mut copy_buf,
+            tracker,
+        )? {
+            files_written = files_written.saturating_add(1);
         } else {
-            append_file_with_progress(
-                &mut tar_builder,
-                &entry.source_path,
-                &entry.archive_path,
-                entry.size,
-                &mut copy_buf,
-                tracker,
-            )?;
+            skipped_during_pack.insert(entry.archive_path.clone());
         }
     }
+
+    if !skipped_during_pack.is_empty() {
+        updated_entries.retain(|item| !skipped_during_pack.contains(&item.path));
+        current_paths.retain(|path| !skipped_during_pack.contains(path));
+    }
+
+    let mut deleted_paths: Vec<String> = base_map
+        .keys()
+        .filter(|p| !current_paths.contains(*p))
+        .cloned()
+        .collect();
+    deleted_paths.sort();
+
+    let updated_index = BackupIndex {
+        schema_version: 1,
+        archive_id: archive_id.to_string(),
+        parent_archive_id: base_archive_id.map(str::to_string),
+        entries: updated_entries,
+    };
+    let delta = IncrementalDelta {
+        base_archive_id: base_archive_id.map(str::to_string),
+        deleted_paths,
+        updated_index: updated_index.clone(),
+    };
+    let delta_json = serde_json::to_string(&delta)?;
+    let delta_bytes = delta_json.as_bytes();
+
+    // 在 tar 末尾追加 incremental_delta.json，确保与实际落包集合一致
+    tracker.check_cancelled()?;
+    let mut delta_header = tar::Header::new_gnu();
+    delta_header.set_size(delta_bytes.len() as u64);
+    delta_header.set_mode(0o644);
+    delta_header.set_cksum();
+    tar_builder.append_data(&mut delta_header, INCREMENTAL_DELTA_ENTRY_PATH, delta_bytes)?;
+    tracker.advance(delta_bytes.len() as u64)?;
 
     let zstd_encoder = tar_builder.into_inner()?;
     let payload_writer = zstd_encoder.finish()?;
@@ -826,7 +847,7 @@ fn write_incremental_to_temp(
         .map_err(|e| CoreError::Io(e.to_string()))?;
     raw_file.sync_all()?;
 
-    Ok((blake3_hex, archive_size))
+    Ok((blake3_hex, archive_size, updated_index, files_written))
 }
 
 /// 按顺序回放增量归档链（`[base.cbak, inc1.cbak, ...]`）以还原目标目录至最终状态。
@@ -900,18 +921,20 @@ pub fn restore_incremental_chain(
                     .replace('\\', "/");
 
                 if raw_path == MANIFEST_ENTRY_PATH {
-                    let mut bytes = Vec::new();
-                    entry
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| map_decode_io_error(e, encrypted))?;
+                    // 使用 read_bounded_io 保留底层 PermissionDenied/InvalidData 类型。
+                    let bytes =
+                        read_bounded_io(&mut entry, MAX_MANIFEST_BYTES, MANIFEST_ENTRY_PATH)
+                            .map_err(|e| map_decode_io_error(e, encrypted))?;
                     latest_manifest = Some(String::from_utf8(bytes)?);
                     continue;
                 }
                 if raw_path == INCREMENTAL_DELTA_ENTRY_PATH {
-                    let mut bytes = Vec::new();
-                    entry
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| map_decode_io_error(e, encrypted))?;
+                    let bytes = read_bounded_io(
+                        &mut entry,
+                        MAX_DELTA_BYTES,
+                        INCREMENTAL_DELTA_ENTRY_PATH,
+                    )
+                    .map_err(|e| map_decode_io_error(e, encrypted))?;
                     let text = String::from_utf8(bytes)?;
                     delta_for_layer = Some(serde_json::from_str(&text)?);
                     continue;
@@ -921,16 +944,12 @@ pub fn restore_incremental_chain(
                 if safe_rel.as_os_str().is_empty() {
                     continue;
                 }
-                let dest_path = target_root.join(&safe_rel);
                 let entry_type = entry.header().entry_type();
                 if entry_type.is_dir() {
-                    fs::create_dir_all(&dest_path)?;
+                    ensure_dir_no_symlink(target_root, &safe_rel)?;
                 } else if entry_type.is_file() {
-                    if let Some(parent) = dest_path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let mut out_file =
-                        BufWriter::with_capacity(COPY_BUF_SIZE, File::create(&dest_path)?);
+                    let file = create_file_no_symlink(target_root, &safe_rel)?;
+                    let mut out_file = BufWriter::with_capacity(COPY_BUF_SIZE, file);
                     loop {
                         let n = entry
                             .read(&mut copy_buf)
@@ -960,16 +979,14 @@ pub fn restore_incremental_chain(
             }
         }
 
-        // 应用本层删除清单，严格校验相对路径防止目录穿越删除
+        // 应用本层删除清单，严格校验相对路径并拒绝跟随符号链接删除目标目录外文件
         if let Some(delta) = delta_for_layer {
             for deleted_rel in &delta.deleted_paths {
                 let safe_rel = sanitize_relative_path(deleted_rel)?;
                 if safe_rel.as_os_str().is_empty() {
                     continue;
                 }
-                let victim = target_root.join(&safe_rel);
-                if victim.is_file() {
-                    fs::remove_file(&victim)?;
+                if remove_file_no_symlink(target_root, &safe_rel)? {
                     deleted_applied = deleted_applied.saturating_add(1);
                 }
             }

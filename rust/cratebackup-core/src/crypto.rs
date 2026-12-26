@@ -213,7 +213,7 @@ fn build_frame_aad(flags: u8, chunk_index: u64, is_final: u8) -> [u8; 14] {
 
 /// 分帧流式 ChaCha20-Poly1305 加密写入器。
 ///
-/// 内部缓冲明文至 64 KiB 后自动封装为一个独立认证分帧写入底层流；调用 `finish()` 时
+/// 内部缓冲明文至 256 KiB 后自动封装为一个独立认证分帧写入底层流；调用 `finish()` 时
 /// 强制写出带有 `is_final = 1` 标记的终结帧，以供解密端检测截断篡改。
 pub struct EncryptingWriter<W: Write> {
     /// 底层输出流。
@@ -290,7 +290,7 @@ impl<W: Write> EncryptingWriter<W> {
 }
 
 impl<W: Write> Write for EncryptingWriter<W> {
-    /// 写入明文字节，满 64 KiB 时自动加密并落盘为一个非终结分帧。
+    /// 写入明文字节，满 256 KiB 时自动加密并落盘为一个非终结分帧。
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
         if self.finished {
             return Err(io::Error::new(
@@ -363,11 +363,16 @@ impl<R: Read> DecryptingReader<R> {
         }
 
         let mut header_buf = [0u8; 5];
-        self.inner.read_exact(&mut header_buf).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected EOF before final encrypted frame",
-            )
+        self.inner.read_exact(&mut header_buf).map_err(|err| {
+            // 保留底层用户取消信号，避免上层把取消错误误报为认证失败。
+            if is_io_cancelled_error(&err) {
+                err
+            } else {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected EOF before final encrypted frame",
+                )
+            }
         })?;
 
         let ct_len = u32::from_le_bytes([
@@ -392,11 +397,15 @@ impl<R: Read> DecryptingReader<R> {
         }
 
         let mut ciphertext = vec![0u8; ct_len];
-        self.inner.read_exact(&mut ciphertext).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated encrypted frame payload",
-            )
+        self.inner.read_exact(&mut ciphertext).map_err(|err| {
+            if is_io_cancelled_error(&err) {
+                err
+            } else {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated encrypted frame payload",
+                )
+            }
         })?;
 
         let nonce_bytes = derive_chunk_nonce(&self.base_nonce, self.chunk_index);
@@ -466,5 +475,71 @@ impl<R: Read> Read for DecryptingReader<R> {
                 return Ok(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::io_cancelled_error;
+
+    /// 模拟在读取指定字节数后返回取消错误的输入流。
+    struct CancelAfterReader {
+        /// 取消前允许透传的预设字节。
+        prefix: Vec<u8>,
+        /// 当前读取游标。
+        pos: usize,
+    }
+
+    impl Read for CancelAfterReader {
+        /// 在预设前缀耗尽后返回 `io_cancelled_error()`。
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.prefix.len() {
+                return Err(io_cancelled_error());
+            }
+            let take = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    /// 验证加密流读取帧头与帧体阶段遇到取消错误时原样透传取消语义，不被映射为认证失败。
+    #[test]
+    fn decrypting_reader_propagates_cancel_in_header_and_payload() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; NONCE_LEN];
+
+        // 帧头读取即取消
+        let mut dec_hdr = DecryptingReader::new(
+            CancelAfterReader {
+                prefix: Vec::new(),
+                pos: 0,
+            },
+            &key,
+            FLAG_ENCRYPTED,
+            nonce,
+        );
+        let err_hdr = dec_hdr.read(&mut [0u8; 16]).expect_err("expected cancel");
+        assert!(is_io_cancelled_error(&err_hdr));
+        assert!(CoreError::from(err_hdr).is_cancelled());
+
+        // 帧头完整（密文长度 32，is_final = 1），帧体读取中途取消
+        let mut partial_frame = Vec::new();
+        partial_frame.extend_from_slice(&32u32.to_le_bytes());
+        partial_frame.push(1);
+        partial_frame.extend_from_slice(&[0u8; 8]);
+        let mut dec_body = DecryptingReader::new(
+            CancelAfterReader {
+                prefix: partial_frame,
+                pos: 0,
+            },
+            &key,
+            FLAG_ENCRYPTED,
+            nonce,
+        );
+        let err_body = dec_body.read(&mut [0u8; 16]).expect_err("expected cancel");
+        assert!(is_io_cancelled_error(&err_body));
+        assert!(CoreError::from(err_body).is_cancelled());
     }
 }

@@ -7,4 +7,11 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+
+    <!-- 桌面小组件浅色主题配色（卡通纸箱工坊） -->
+    <color name="widget_bg">#FFFBF5EA</color>
+    <color name="widget_title">#FF2C1F18</color>
+    <color name="widget_subtitle">#FF6B5647</color>
+    <color name="widget_btn_bg">#FFC98E52</color>
+    <color name="widget_btn_text">#FFFFFDF8</color>
 </resources>

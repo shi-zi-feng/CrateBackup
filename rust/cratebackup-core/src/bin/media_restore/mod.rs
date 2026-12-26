@@ -16,10 +16,21 @@ pub(super) fn run_root_files(raw: &str) -> std::process::ExitCode {
             "当前平台不支持 Android 共享存储目录".into(),
         ))
     };
-    let status = result.unwrap_or_else(|error| serde_json::json!({
-        "ok": false,
-        "cancelled": error.is_cancelled()
-    }));
+    let status = result.unwrap_or_else(|error| {
+        let cancelled = error.is_cancelled();
+        if cancelled {
+            serde_json::json!({
+                "ok": false,
+                "cancelled": true
+            })
+        } else {
+            serde_json::json!({
+                "ok": false,
+                "cancelled": false,
+                "error": sanitize_privileged_error(&error, "共享目录")
+            })
+        }
+    });
     if emit(super::RESULT_PREFIX, &status.to_string()).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
@@ -98,11 +109,19 @@ fn emit(prefix: &str, json: &str) -> io::Result<()> {
 
 /// 将底层错误收敛为不含媒体文件路径的中文诊断摘要。
 fn sanitize_restore_error(error: &cratebackup_core::error::CoreError) -> String {
+    sanitize_privileged_error(error, "相册恢复")
+}
+
+/// 将特权存储操作错误收敛为不含用户路径的中文脱敏提示。
+fn sanitize_privileged_error(
+    error: &cratebackup_core::error::CoreError,
+    action_label: &str,
+) -> String {
     match error {
         cratebackup_core::error::CoreError::InvalidArgument(msg) => msg.clone(),
         cratebackup_core::error::CoreError::Io(_) => "共享存储读写失败".to_string(),
-        cratebackup_core::error::CoreError::Cancelled => "相册恢复已取消".to_string(),
-        _ => "相册恢复引擎执行失败".to_string(),
+        cratebackup_core::error::CoreError::Cancelled => format!("{action_label}已取消"),
+        _ => format!("{action_label}引擎执行失败"),
     }
 }
 

@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -622,6 +623,7 @@ class BackupPipelineRepository(
         var staging: PreparedAppStaging? = preStaged
         var reservedOutputFile: File? = null
         var pendingIndexFile: File? = null
+        var usedRootDirectCli = false
         var committed = false
 
         fun emit(
@@ -780,6 +782,7 @@ class BackupPipelineRepository(
             if (settings.cdcDedupeEnabled && !encrypted) {
                 val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcResult = if (rootCliExec != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = rootCliExec,
                         stagingRoot = prepared.stagingRoot,
@@ -843,6 +846,7 @@ class BackupPipelineRepository(
                     .also { pendingIndexFile = it }
 
                 val incResult = if (rootCliExec != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = rootCliExec,
                         stagingRoot = prepared.stagingRoot,
@@ -902,6 +906,7 @@ class BackupPipelineRepository(
                 skippedFilesCount = incResult.skippedFiles
             } else {
                 val nativeResult = if (rootCliExec != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = rootCliExec,
                         stagingRoot = prepared.stagingRoot,
@@ -1046,18 +1051,18 @@ class BackupPipelineRepository(
             )
         } catch (cancelled: CancellationException) {
             if (cancelFlagFile.exists()) SingleBackupOutcome(cancelled = true) else throw cancelled
-        } catch (t: Throwable) {
-            SingleBackupOutcome(error = t.message ?: "备份过程中出现未知错误")
+        } catch (error: Exception) {
+            SingleBackupOutcome(error = error.message ?: "备份过程中出现未知错误")
         } finally {
-            // 未成功提交到仓库索引时（包含用户取消或 Root CLI 被强杀），清理半成品 .tmp、目标归档与增量索引。
+            // 未成功提交到仓库索引时（包含用户取消或 Root CLI 失败/未完成 chown），兜底清理半成品。
             if (!committed) {
                 reservedOutputFile?.let { out ->
-                    runCatching { File("${out.absolutePath}.tmp").delete() }
-                    runCatching { out.delete() }
+                    deleteUncommittedFile(File("${out.absolutePath}.tmp"), allowRootFallback = usedRootDirectCli)
+                    deleteUncommittedFile(out, allowRootFallback = usedRootDirectCli)
                 }
                 pendingIndexFile?.let { idx ->
-                    runCatching { File("${idx.absolutePath}.tmp").delete() }
-                    runCatching { idx.delete() }
+                    deleteUncommittedFile(File("${idx.absolutePath}.tmp"), allowRootFallback = usedRootDirectCli)
+                    deleteUncommittedFile(idx, allowRootFallback = usedRootDirectCli)
                 }
             }
             releaseOutputFileReservation(reservedOutputFile)
@@ -1110,6 +1115,7 @@ class BackupPipelineRepository(
         val stagingRoot = createUniqueStagingDir("stage_ext_${type.name.lowercase()}")
         var reservedOutputFile: File? = null
         var pendingIndexFile: File? = null
+        var usedRootDirectCli = false
         var committed = false
 
         val resolvedPixelGrid = iconPixelGrid.takeIf { it.size == 16 }
@@ -1337,6 +1343,7 @@ class BackupPipelineRepository(
             if (settings.cdcDedupeEnabled && !encrypted) {
                 val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcRes = if (activeRootCli != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = activeRootCli,
                         stagingRoot = stagingRoot,
@@ -1395,6 +1402,7 @@ class BackupPipelineRepository(
                 val indexOutputFile = File(outputDir, "${outputFile.nameWithoutExtension}.index.json")
                     .also { pendingIndexFile = it }
                 val incRes = if (activeRootCli != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = activeRootCli,
                         stagingRoot = stagingRoot,
@@ -1449,6 +1457,7 @@ class BackupPipelineRepository(
                 skippedFilesCount = incRes.skippedFiles
             } else {
                 val nativeRes = if (activeRootCli != null) {
+                    usedRootDirectCli = true
                     val rawJson = runDirectRootCliBackup(
                         cliExecutable = activeRootCli,
                         stagingRoot = stagingRoot,
@@ -1582,18 +1591,18 @@ class BackupPipelineRepository(
             )
         } catch (cancelled: CancellationException) {
             if (cancelFlagFile.exists()) SingleBackupOutcome(cancelled = true) else throw cancelled
-        } catch (t: Throwable) {
-            SingleBackupOutcome(error = t.message ?: "${type.label}打包失败")
+        } catch (error: Exception) {
+            SingleBackupOutcome(error = error.message ?: "${type.label}打包失败")
         } finally {
-            // 未提交前取消或失败时，清理残余 .tmp、未完成归档与索引文件。
+            // 未提交前取消或失败时，兜底清理残余 .tmp、未完成归档与索引文件（含 root 属主文件）。
             if (!committed) {
                 reservedOutputFile?.let { out ->
-                    runCatching { File("${out.absolutePath}.tmp").delete() }
-                    runCatching { out.delete() }
+                    deleteUncommittedFile(File("${out.absolutePath}.tmp"), allowRootFallback = usedRootDirectCli)
+                    deleteUncommittedFile(out, allowRootFallback = usedRootDirectCli)
                 }
                 pendingIndexFile?.let { idx ->
-                    runCatching { File("${idx.absolutePath}.tmp").delete() }
-                    runCatching { idx.delete() }
+                    deleteUncommittedFile(File("${idx.absolutePath}.tmp"), allowRootFallback = usedRootDirectCli)
+                    deleteUncommittedFile(idx, allowRootFallback = usedRootDirectCli)
                 }
             }
             releaseOutputFileReservation(reservedOutputFile)
@@ -1681,9 +1690,10 @@ class BackupPipelineRepository(
         onProgress: (Float, String) -> Unit
     ): RestoreOutcome = withContext(Dispatchers.IO) {
         workCacheDir.mkdirs()
+        val restoreStamp = "${System.currentTimeMillis()}_${uniqueSequence.incrementAndGet()}"
         val candidateRestoreDir = File(
             workCacheDir,
-            "restore_u${archive.userId}_${archive.packageName}_${System.currentTimeMillis()}"
+            "restore_u${archive.userId}_${archive.packageName}_$restoreStamp"
         )
         // 若旧版本残留导致 workCacheDir 不可写，自动回落到父缓存目录下的应用自有子目录，防止 os error 13
         val restoreDir = if (candidateRestoreDir.mkdirs() || (candidateRestoreDir.exists() && candidateRestoreDir.canWrite())) {
@@ -1691,12 +1701,12 @@ class BackupPipelineRepository(
         } else {
             File(
                 workCacheDir.parentFile ?: workCacheDir,
-                "cratebackup_restore_u${archive.userId}_${archive.packageName}_${System.currentTimeMillis()}"
+                "cratebackup_restore_u${archive.userId}_${archive.packageName}_$restoreStamp"
             ).apply { mkdirs() }
         }
         val ownsCancelFlag = externalCancelFlag == null
         val cancelFlag = externalCancelFlag
-            ?: File(restoreDir.parentFile ?: workCacheDir, "restore_cancel_${System.currentTimeMillis()}.flag")
+            ?: File(restoreDir.parentFile ?: workCacheDir, "restore_cancel_$restoreStamp.flag")
         var keepDirForSystemInstaller = false
 
         try {
@@ -1738,12 +1748,16 @@ class BackupPipelineRepository(
 
             val unpackManifestJson: String?
             if (archive.isCdcSnapshot) {
-                val sourceVaultDir = File(archive.archivePath).parentFile?.parentFile
-                val vaultDir = if (sourceVaultDir?.isDirectory == true) {
+                val sourceVaultDir = resolveCdcVaultDir(archive.archivePath)
+                    ?: return@withContext RestoreOutcome(
+                        success = false,
+                        message = "去重快照路径无效：未找到 $CDC_VAULT_DIR_NAME 目录"
+                    )
+                val vaultDir = if (sourceVaultDir.isDirectory) {
                     sourceVaultDir
                 } else {
                     val localVaultDir = File(restoreDir, CDC_VAULT_DIR_NAME)
-                    val copied = sourceVaultDir != null && rootShellHelper.copyRootDirectoryToApp(
+                    val copied = rootShellHelper.copyRootDirectoryToApp(
                         sourceDir = sourceVaultDir.absolutePath,
                         destinationDir = localVaultDir,
                         cancelCheck = { cancelFlag.exists() }
@@ -1823,7 +1837,7 @@ class BackupPipelineRepository(
                         onExtendedMediaExtracted(restoreDir)
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Throwable) {
+                    } catch (_: Exception) {
                         // 缩略图采样属于纯视觉增强，异常时安全降级，绝不阻断真实数据恢复。
                     }
                 }
@@ -1987,10 +2001,12 @@ class BackupPipelineRepository(
                     message = "已为 ${archive.appName} 拉起系统安装器"
                 )
             }
-        } catch (t: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
             RestoreOutcome(
                 success = false,
-                message = "还原异常: ${t.message ?: t.javaClass.simpleName}"
+                message = "还原异常: ${error.message ?: error.javaClass.simpleName}"
             )
         } finally {
             if (ownsCancelFlag) {
@@ -2019,6 +2035,23 @@ class BackupPipelineRepository(
             }
             catalogStore.removeRecord(archive.id)
         }
+
+    /**
+     * 清理未成功提交的临时/归档/索引文件；当应用 UID 无法删除且文件由 Root CLI 产生时，通过 Root 兜底删除。
+     *
+     * 使用 [NonCancellable] 确保协程已处于取消态时仍可完成特权清理，避免遗留 root 属主垃圾文件。
+     *
+     * @param file 待清理的文件对象。
+     * @param allowRootFallback 是否允许在本地删除失败且路径受 Root 管理时调用 [RootShellHelper.deleteRootPath]。
+     */
+    private suspend fun deleteUncommittedFile(file: File, allowRootFallback: Boolean) {
+        val deletedLocally = runCatching { !file.exists() || file.delete() }.getOrDefault(false)
+        if (!deletedLocally && allowRootFallback && RootStoragePathResolver.isRootManagedPath(file.absolutePath)) {
+            withContext(NonCancellable) {
+                runCatching { rootShellHelper.deleteRootPath(file.absolutePath) }
+            }
+        }
+    }
 
     /**
      * 将 Root 零暂存打包参数写入私有临时 UTF-8 JSON 任务文件（避免口令暴露在命令行），
@@ -2124,6 +2157,17 @@ class BackupPipelineRepository(
          * 省空间块级去重仓（FastCDC）子目录名称。
          */
         const val CDC_VAULT_DIR_NAME = "cdc_vault"
+
+        /**
+         * 从 CDC 快照路径向上解析并校验去重仓目录，仅当祖父目录名严格等于 [CDC_VAULT_DIR_NAME] 时返回。
+         *
+         * @param archivePath CDC 快照文件绝对路径。
+         * @return 校验通过的去重仓目录；路径结构不符时返回 `null`。
+         */
+        internal fun resolveCdcVaultDir(archivePath: String): File? {
+            val candidate = File(archivePath).parentFile?.parentFile ?: return null
+            return candidate.takeIf { it.name == CDC_VAULT_DIR_NAME }
+        }
 
         /**
          * 从目标增量归档向上回溯 `parentArchiveId`，构造从基线包到目标包的有序增量还原链 `[base, inc1, ..., target]`。

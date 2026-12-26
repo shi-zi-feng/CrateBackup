@@ -62,7 +62,7 @@ const PARALLEL_STRIPE_COUNT: usize = 8;
 const MEDIUM_PARALLEL_STRIPE_COUNT: usize = 4;
 
 /// TCP 内核收发缓冲区目标大小（4 MiB，适配 Wi-Fi 6 高带宽延迟积）。
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const LAN_SOCKET_BUF_BYTES: i32 = 4 * 1024 * 1024;
 
 /// 同局域网免配对码直连协商令牌（仅当接收端显式允许免密直连时生效）。
@@ -319,6 +319,8 @@ fn compute_pairing_auth(pairing_code: &str, nonce: &[u8; CHALLENGE_NONCE_LEN]) -
 }
 
 /// 校验发送端认证标签是否匹配接收端允许的任一配对凭证（支持 `\n` 分隔的 6 位配对码与免密直连令牌）。
+///
+/// 自动忽略空候选行，避免空字符串或尾随换行意外放行空凭证认证。
 fn verify_pairing_auth_spec(
     peer_auth: &[u8; HASH_LEN],
     nonce: &[u8; CHALLENGE_NONCE_LEN],
@@ -326,6 +328,9 @@ fn verify_pairing_auth_spec(
 ) -> bool {
     let mut matched = false;
     for candidate in pairing_code_spec.split('\n') {
+        if candidate.is_empty() {
+            continue;
+        }
         let expected = compute_pairing_auth(candidate, nonce);
         if constant_time_eq_32(peer_auth, &expected) {
             matched = true;
@@ -345,8 +350,8 @@ fn choose_stripe_count(file_size: u64) -> usize {
     }
 }
 
-/// 在 Unix / Android 平台上调大 TCP 收发缓冲区并关闭 Nagle，降低 Wi-Fi 6 高吞吐下的窗口停顿。
-#[cfg(unix)]
+/// 在 Linux / Android 平台上调大 TCP 收发缓冲区并关闭 Nagle，降低 Wi-Fi 6 高吞吐下的窗口停顿。
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn tune_tcp_stream(stream: &TcpStream) {
     use std::os::unix::io::AsRawFd;
     // Linux / Android 全架构统一常量：SOL_SOCKET=1，SO_SNDBUF=7，SO_RCVBUF=8。
@@ -383,8 +388,8 @@ fn tune_tcp_stream(stream: &TcpStream) {
     }
 }
 
-/// 非 Unix 平台仅设置 `TCP_NODELAY`。
-#[cfg(not(unix))]
+/// 非 Linux / Android 平台仅设置 `TCP_NODELAY`，避免误用 Linux 专属套接字选项常量。
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn tune_tcp_stream(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
 }
@@ -983,14 +988,21 @@ pub(crate) fn lan_receive_on_listener(
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(100));
 
-    // 1. 等待控制连接接入（自动忽略 0 字节端口探测空连接，防止探测请求打断接收或弹出异常提示）
+    // 1. 等待控制连接接入（忽略 0 字节探测连接与单次错误认证探测，防止单次伪造请求打断监听）
+    let mut saw_auth_failure = false;
     let mut ctrl = loop {
         cancel_checker.check()?;
         let candidate = match listener.accept() {
             Ok((s, _)) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if Instant::now() >= deadline {
-                    return Err(CoreError::Io("LAN receive timed out waiting for peer".into()));
+                    return if saw_auth_failure {
+                        Err(CoreError::AuthFailed(
+                            "LAN pairing code verification failed".to_string(),
+                        ))
+                    } else {
+                        Err(CoreError::Io("LAN receive timed out waiting for peer".into()))
+                    };
                 }
                 thread::sleep(Duration::from_millis(15));
                 continue;
@@ -1021,9 +1033,9 @@ pub(crate) fn lan_receive_on_listener(
                 if !verify_pairing_auth_spec(&peer_auth, &nonce, pairing_code) {
                     let _ = c.write_all(b"ERR_AUTH\n");
                     let _ = c.flush();
-                    return Err(CoreError::AuthFailed(
-                        "LAN pairing code verification failed".to_string(),
-                    ));
+                    saw_auth_failure = true;
+                    // 拒绝单次错误凭证但保持监听，避免局域网内恶意探测直接终止接收会话。
+                    continue;
                 }
                 break c;
             }
@@ -1077,17 +1089,12 @@ pub(crate) fn lan_receive_on_listener(
 
     if can_resume {
         if let Some(cp) = load_resume_checkpoint(&resume_path) {
+            let valid_indices = dedupe_stripe_indices(&cp.completed_stripes, stripe_count);
             #[cfg(unix)]
             {
                 use rayon::prelude::*;
                 let tmp_read = Arc::new(File::open(&tmp_path)?);
-                let valid_indices: Vec<usize> = cp
-                    .completed_stripes
-                    .iter()
-                    .copied()
-                    .filter(|&idx| idx < stripe_count && idx < 8)
-                    .collect();
-                // 并行校验断点续传已完成条带，避免 5GB 大文件单线程重算哈希拖慢握手超时。
+                // 并行校验去重后的断点续传已完成条带，避免 5GB 大文件单线程重算哈希拖慢握手超时。
                 let computed: Vec<(usize, [u8; HASH_LEN])> = valid_indices
                     .par_iter()
                     .filter_map(|&idx| {
@@ -1106,15 +1113,13 @@ pub(crate) fn lan_receive_on_listener(
             }
             #[cfg(not(unix))]
             {
-                for &idx in &cp.completed_stripes {
-                    if idx < stripe_count && idx < 8 {
-                        let r = expected_ranges[idx];
-                        if let Ok(digest) = hash_local_stripe_portable(&tmp_path, r, MAX_LAN_BUF_SIZE) {
-                            initial_digests[idx] = Some(digest);
-                            skip_mask |= 1u8 << idx;
-                            initial_verified_count += 1;
-                            initial_received_bytes = initial_received_bytes.saturating_add(r.length);
-                        }
+                for idx in valid_indices {
+                    let r = expected_ranges[idx];
+                    if let Ok(digest) = hash_local_stripe_portable(&tmp_path, r, MAX_LAN_BUF_SIZE) {
+                        initial_digests[idx] = Some(digest);
+                        skip_mask |= 1u8 << idx;
+                        initial_verified_count += 1;
+                        initial_received_bytes = initial_received_bytes.saturating_add(r.length);
                     }
                 }
             }
@@ -1156,6 +1161,9 @@ pub(crate) fn lan_receive_on_listener(
         .clamp(MIN_LAN_BUF_SIZE as u64, MAX_LAN_BUF_SIZE as u64) as usize;
     let remaining_stripes = stripe_count.saturating_sub(initial_verified_count);
     let max_accepts = remaining_stripes * (MAX_STRIPE_RETRIES + 1);
+    let max_inflight_workers = (stripe_count * 2 + 8).max(16);
+    let authed_attempts = Arc::new(AtomicUsize::new(0));
+    let inflight_workers = Arc::new(AtomicUsize::new(0));
     let mut last_progress_bytes: u64 = initial_received_bytes;
     let mut last_progress_at = Instant::now();
     let mut last_speed_bytes: u64 = initial_received_bytes;
@@ -1163,7 +1171,6 @@ pub(crate) fn lan_receive_on_listener(
     let mut ema_recv_speed: f64 = 0.0;
 
     thread::scope(|scope| {
-        let mut accepted_total = 0usize;
         let mut last_emit = Instant::now();
         let mut last_chunk: i32 = -1;
 
@@ -1195,41 +1202,65 @@ pub(crate) fn lan_receive_on_listener(
                 break;
             }
 
-            // 批量接收当前内核队列中所有就绪的并行条带连接，减少轮询延迟。
+            // 仅统计通过 session_id 鉴权的连接消耗重试预算；并发上限防止未鉴权连接洪水耗尽线程。
             let mut accepted_any = false;
-            while accepted_total < max_accepts {
+            while authed_attempts.load(Ordering::Acquire) < max_accepts
+                && inflight_workers.load(Ordering::Acquire) < max_inflight_workers
+            {
                 match listener.accept() {
                     Ok((data_stream, _)) => {
                         accepted_any = true;
-                        accepted_total += 1;
+                        inflight_workers.fetch_add(1, Ordering::AcqRel);
                         let ranges_ref = &expected_ranges;
                         let recv_atomic = Arc::clone(&received_atomic);
                         let cancel_ref = Arc::clone(&cancel_atomic);
                         let verified_ref = Arc::clone(&verified_stripes);
                         let digests_ref = Arc::clone(&digests_slot);
                         let err_ref = Arc::clone(&first_error);
+                        let authed_ref = Arc::clone(&authed_attempts);
+                        let inflight_ref = Arc::clone(&inflight_workers);
                         #[cfg(unix)]
                         let dst_file_ref = Arc::clone(&shared_dst_file);
                         #[cfg(not(unix))]
                         let tmp_path_copy = tmp_path.clone();
 
-                        let is_final_attempt = accepted_total >= max_accepts;
                         scope.spawn(move || {
-                            #[cfg(unix)]
-                            let res = receive_single_stripe_unix(
-                                data_stream,
+                            struct InflightGuard(Arc<AtomicUsize>);
+                            impl Drop for InflightGuard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::Release);
+                                }
+                            }
+                            let _inflight_guard = InflightGuard(inflight_ref);
+
+                            let mut stream = data_stream;
+                            let range = match read_and_validate_data_header(
+                                &mut stream,
                                 session_id,
                                 ranges_ref,
+                            ) {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    // 未通过会话令牌鉴权的连接直接丢弃，不消耗重试配额也不中断会话。
+                                    return;
+                                }
+                            };
+                            let attempt_num = authed_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                            let is_final_attempt = attempt_num >= max_accepts;
+
+                            #[cfg(unix)]
+                            let res = receive_single_stripe_body_unix(
+                                stream,
+                                range,
                                 &dst_file_ref,
                                 buf_size,
                                 &recv_atomic,
                                 &cancel_ref,
                             );
                             #[cfg(not(unix))]
-                            let res = receive_single_stripe_portable(
-                                data_stream,
-                                session_id,
-                                ranges_ref,
+                            let res = receive_single_stripe_body_portable(
+                                stream,
+                                range,
                                 &tmp_path_copy,
                                 buf_size,
                                 &recv_atomic,
@@ -1417,18 +1448,16 @@ pub(crate) fn lan_receive_on_listener(
     })
 }
 
-/// 接收并校验单个并行条带（Unix 无锁 `write_at` 实现）。
+/// 接收并校验已通过会话鉴权的单个并行条带载荷（Unix 无锁 `write_at` 实现）。
 #[cfg(unix)]
-fn receive_single_stripe_unix(
+fn receive_single_stripe_body_unix(
     mut stream: TcpStream,
-    expected_session: [u8; SESSION_ID_LEN],
-    expected_ranges: &[StripeRange],
+    range: StripeRange,
     dst_file: &File,
     buf_size: usize,
     received_atomic: &AtomicU64,
     cancelled: &AtomicBool,
 ) -> CoreResult<(usize, [u8; HASH_LEN])> {
-    let range = read_and_validate_data_header(&mut stream, expected_session, expected_ranges)?;
     let mut buf = vec![0u8; buf_size];
     let mut hasher = blake3::Hasher::new();
     let mut remaining = range.length;
@@ -1467,18 +1496,16 @@ fn receive_single_stripe_unix(
     Ok((range.index, local_digest))
 }
 
-/// 接收并校验单个并行条带（Windows/通用独立句柄 `seek` 实现）。
+/// 接收并校验已通过会话鉴权的单个并行条带载荷（Windows/通用独立句柄 `seek` 实现）。
 #[cfg(not(unix))]
-fn receive_single_stripe_portable(
+fn receive_single_stripe_body_portable(
     mut stream: TcpStream,
-    expected_session: [u8; SESSION_ID_LEN],
-    expected_ranges: &[StripeRange],
+    range: StripeRange,
     tmp_path: &Path,
     buf_size: usize,
     received_atomic: &AtomicU64,
     cancelled: &AtomicBool,
 ) -> CoreResult<(usize, [u8; HASH_LEN])> {
-    let range = read_and_validate_data_header(&mut stream, expected_session, expected_ranges)?;
     let mut dst_file = OpenOptions::new().write(true).open(tmp_path)?;
     let mut buf = vec![0u8; buf_size];
     let mut hasher = blake3::Hasher::new();
@@ -1516,6 +1543,22 @@ fn receive_single_stripe_portable(
     stream.write_all(b"SOK\n")?;
     stream.flush()?;
     Ok((range.index, local_digest))
+}
+
+/// 对检查点中的已完成条带索引去重并过滤越界项，防止重复计入 `initial_verified_count`。
+fn dedupe_stripe_indices(raw_indices: &[usize], stripe_count: usize) -> Vec<usize> {
+    let mut seen_mask: u8 = 0;
+    let mut unique = Vec::new();
+    for &idx in raw_indices {
+        if idx < stripe_count && idx < 8 {
+            let bit = 1u8 << idx;
+            if (seen_mask & bit) == 0 {
+                seen_mask |= bit;
+                unique.push(idx);
+            }
+        }
+    }
+    unique
 }
 
 /// 读取并校验 `CBL2` 数据连接帧头（魔数、会话令牌、条带索引与区间范围）。
@@ -1723,6 +1766,20 @@ mod tests {
         // 关闭免密直连后仅接受精确 6 位配对码。
         assert!(verify_pairing_auth_spec(&pin_tag, &nonce, "831097"));
         assert!(!verify_pairing_auth_spec(&direct_tag, &nonce, "831097"));
+
+        // 空规范或尾随换行不得接受空凭证。
+        let empty_tag = compute_pairing_auth("", &nonce);
+        assert!(!verify_pairing_auth_spec(&empty_tag, &nonce, ""));
+        assert!(!verify_pairing_auth_spec(&empty_tag, &nonce, "831097\n"));
+        assert!(!verify_pairing_auth_spec(&empty_tag, &nonce, "\n\n"));
+    }
+
+    /// 验证检查点条带去重能过滤重复与越界索引，防止虚增已完成条带计数。
+    #[test]
+    fn dedupe_stripe_indices_removes_duplicates_and_out_of_range() {
+        assert_eq!(dedupe_stripe_indices(&[0, 1, 1, 2, 0, 99, 8], 4), vec![0, 1, 2]);
+        assert_eq!(dedupe_stripe_indices(&[3, 3, 3], 4), vec![3]);
+        assert!(dedupe_stripe_indices(&[4, 5], 4).is_empty());
     }
 
     /// 验证自适应条带数量按文件大小分级（小文件 1、中等 4、大文件 8）。

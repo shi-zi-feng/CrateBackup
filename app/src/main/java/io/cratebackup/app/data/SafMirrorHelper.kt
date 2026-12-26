@@ -64,11 +64,20 @@ class SafMirrorHelper(private val context: Context) {
                 activeContext.ensureActive()
                 try {
                     val name = document.name ?: return@mapNotNull null
+                    val docSize = document.length()
+                    val docModified = document.lastModified()
+                    // 将文档 URI、长度与修改时间组合为源指纹，避免同名同长度的更新被旧缓存误命中。
+                    val sourceFingerprint = if (docModified > 0L) {
+                        "${document.uri}|$docSize|$docModified".sha256Hex()
+                    } else {
+                        null
+                    }
                     SafArchiveImportSupport.copyArchive(
                         name = name,
-                        expectedSizeBytes = document.length(),
+                        expectedSizeBytes = docSize,
                         destinationDirectory = sourceCacheDir,
-                        shouldCancel = { !activeContext.isActive }
+                        shouldCancel = { !activeContext.isActive },
+                        sourceFingerprint = sourceFingerprint
                     ) {
                         context.contentResolver.openInputStream(document.uri)
                     }
@@ -86,33 +95,39 @@ class SafMirrorHelper(private val context: Context) {
     }
 
     /**
-     * 将本地归档文件复制到指定的 SAF 目录树 URI 中。
+     * 将本地归档文件安全镜像复制到指定的 SAF 目录树 URI 中。
      *
-     * 写入失败或实际写入字节数与源文件不一致时会主动删除残留的半成品文档，
-     * 防止损坏镜像在后续扫描时被误导入为「校验异常」归档。
+     * 采用“先写临时文档并校验字节数 -> 将旧镜像重命名为备份 -> 重命名临时文档为目标名 -> 删除旧备份”的两阶段替换流程，
+     * 确保中途写入失败、空间不足、OOM 或协程取消时均保留原有完好镜像且清理半成品文档。
      *
      * @param localArchiveFile 已生成的本地归档文件。
      * @param treeUriString 用户授权的 SAF 目录树 URI 字符串。
-     * @return 复制成功且长度完整返回 `true`，若 URI 无效、权限过期或写入失败返回 `false`。
+     * @return 复制且替换成功返回 `true`；URI 无效、权限过期或写入/重命名失败返回 `false`。
      */
     suspend fun mirrorArchiveToTree(
         localArchiveFile: File,
         treeUriString: String?
     ): Boolean = withContext(Dispatchers.IO) {
-        if (treeUriString.isNullOrBlank() || !localArchiveFile.exists()) return@withContext false
-        var destDoc: DocumentFile? = null
+        if (treeUriString.isNullOrBlank() || !localArchiveFile.isFile) return@withContext false
+        val activeContext = coroutineContext
+        var tempDoc: DocumentFile? = null
+        var existingDoc: DocumentFile? = null
+        var existingRenamedToBackup = false
         var succeeded = false
+        val targetName = localArchiveFile.name
         try {
+            activeContext.ensureActive()
             val treeUri = Uri.parse(treeUriString)
             val treeDir = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext false
             if (!treeDir.canWrite()) return@withContext false
 
             val expectedSize = localArchiveFile.length()
-            val targetName = localArchiveFile.name
-            treeDir.findFile(targetName)?.delete()
-            val created = treeDir.createFile("application/octet-stream", targetName)
+            existingDoc = treeDir.findFile(targetName)
+            val stamp = System.nanoTime()
+            val tempName = "${targetName}.${stamp}.tmp"
+            val created = treeDir.createFile("application/octet-stream", tempName)
                 ?: return@withContext false
-            destDoc = created
+            tempDoc = created
 
             var totalWritten = 0L
             val output = context.contentResolver.openOutputStream(created.uri, "w")
@@ -121,6 +136,7 @@ class SafMirrorHelper(private val context: Context) {
                 FileInputStream(localArchiveFile).use { input ->
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                     while (true) {
+                        activeContext.ensureActive()
                         val read = input.read(buffer)
                         if (read < 0) break
                         stream.write(buffer, 0, read)
@@ -132,14 +148,39 @@ class SafMirrorHelper(private val context: Context) {
             if (expectedSize >= 0L && totalWritten != expectedSize) {
                 return@withContext false
             }
+            val reportedSize = created.length()
+            if (expectedSize > 0L && reportedSize > 0L && reportedSize != expectedSize) {
+                return@withContext false
+            }
+
+            // 先把旧镜像改名留作回滚备份，再把已校验的临时文档改名为正式目标名，避免提前删除导致数据丢失。
+            val oldDoc = existingDoc
+            if (oldDoc != null) {
+                val backupName = "${targetName}.${stamp}.bak"
+                if (!oldDoc.renameTo(backupName)) {
+                    return@withContext false
+                }
+                existingRenamedToBackup = true
+            }
+            if (!created.renameTo(targetName)) {
+                return@withContext false
+            }
             succeeded = true
+            if (existingRenamedToBackup) {
+                runCatching { oldDoc?.delete() }
+            }
             true
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             false
         } finally {
-            // 仅在创建了目标文档但未完整写入成功时删除半成品，避免 SAF 目录残留截断损坏的归档。
             if (!succeeded) {
-                runCatching { destDoc?.delete() }
+                // 若新临时文档未成功切换为正式目标名，先回滚旧镜像名称再清理临时半成品。
+                if (existingRenamedToBackup) {
+                    runCatching { existingDoc?.renameTo(targetName) }
+                }
+                runCatching { tempDoc?.delete() }
             }
         }
     }
@@ -180,9 +221,14 @@ internal object SafArchiveImportSupport {
     /**
      * 将 SAF 输入流复制为应用可直接访问的本地 .cbak 文件。
      *
+     * 当调用方提供 [sourceFingerprint] 时，缓存复用必须同时校验文件长度与配套 UTF-8 指纹元数据，
+     * 防止远端文件被同长度的新内容覆盖后仍误用旧缓存；未提供指纹时保持向后兼容的长度匹配策略。
+     *
      * @param name SAF 文档显示名。
      * @param expectedSizeBytes SAF 提供的文件长度；未知时为非正数。
      * @param destinationDirectory 当前授权目录对应的私有缓存目录。
+     * @param shouldCancel 可选取消判断回调。
+     * @param sourceFingerprint 可选的 SAF 源文档指纹（如 URI + 大小 + 修改时间摘要）。
      * @param openInput 打开 SAF 输入流的惰性回调。
      * @return 成功缓存的归档文件；名称、长度或 I/O 无效时返回 null。
      */
@@ -191,6 +237,7 @@ internal object SafArchiveImportSupport {
         expectedSizeBytes: Long,
         destinationDirectory: File,
         shouldCancel: () -> Boolean = { false },
+        sourceFingerprint: String? = null,
         openInput: () -> InputStream?
     ): File? {
         if (
@@ -206,7 +253,8 @@ internal object SafArchiveImportSupport {
         }
 
         val destination = File(destinationDirectory, name)
-        if (destination.isFile && expectedSizeBytes > 0 && destination.length() == expectedSizeBytes) {
+        val metaFile = File(destinationDirectory, ".$name.meta")
+        if (canReuseCachedArchive(destination, metaFile, expectedSizeBytes, sourceFingerprint)) {
             return destination
         }
 
@@ -228,20 +276,9 @@ internal object SafArchiveImportSupport {
             if (expectedSizeBytes > 0 && temporary.length() != expectedSizeBytes) {
                 return null
             }
-            try {
-                Files.move(
-                    temporary.toPath(),
-                    destination.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                // 部分文件系统不支持原子重命名标记，降级为普通覆盖移动。
-                Files.move(
-                    temporary.toPath(),
-                    destination.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+            moveAtomically(temporary, destination)
+            if (!sourceFingerprint.isNullOrBlank()) {
+                writeCacheMeta(metaFile, expectedSizeBytes.takeIf { it > 0 } ?: destination.length(), sourceFingerprint)
             }
             destination
         } catch (cancelled: CancellationException) {
@@ -250,6 +287,86 @@ internal object SafArchiveImportSupport {
             null
         } finally {
             temporary.delete()
+        }
+    }
+
+    /**
+     * 判断现有本地缓存文件是否满足复用条件。
+     *
+     * @param destination 本地缓存归档文件。
+     * @param metaFile 与归档配套的指纹元数据文件。
+     * @param expectedSizeBytes 预期文件大小。
+     * @param sourceFingerprint 源文档指纹；非空时必须与元数据文件一致才允许复用。
+     * @return 允许复用返回 `true`，需要重新复制返回 `false`。
+     */
+    private fun canReuseCachedArchive(
+        destination: File,
+        metaFile: File,
+        expectedSizeBytes: Long,
+        sourceFingerprint: String?
+    ): Boolean {
+        if (!destination.isFile || !destination.canRead() || expectedSizeBytes <= 0L) {
+            return false
+        }
+        if (destination.length() != expectedSizeBytes) {
+            return false
+        }
+        if (sourceFingerprint.isNullOrBlank()) {
+            return true
+        }
+        if (!metaFile.isFile) return false
+        val expectedMeta = "$expectedSizeBytes|$sourceFingerprint"
+        return runCatching { metaFile.readText(Charsets.UTF_8) == expectedMeta }.getOrDefault(false)
+    }
+
+    /**
+     * 原子写入缓存指纹元数据；失败时删除旧元数据以免后续误命中过期缓存。
+     *
+     * @param metaFile 目标元数据文件。
+     * @param sizeBytes 已校验的归档字节长度。
+     * @param sourceFingerprint 源文档指纹字符串。
+     */
+    private fun writeCacheMeta(metaFile: File, sizeBytes: Long, sourceFingerprint: String) {
+        val metaTmp = File(metaFile.parentFile, "${metaFile.name}.${System.nanoTime()}.tmp")
+        var moved = false
+        try {
+            FileOutputStream(metaTmp).use { output ->
+                output.write("$sizeBytes|$sourceFingerprint".toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            moveAtomically(metaTmp, metaFile)
+            moved = true
+        } catch (_: Exception) {
+            // 元数据写入失败时主动删除旧元数据，宁可下次重拉也不误信过期指纹。
+            runCatching { metaFile.delete() }
+        } finally {
+            if (!moved) {
+                runCatching { metaTmp.delete() }
+            }
+        }
+    }
+
+    /**
+     * 将临时文件原子覆盖移动到目标路径；文件系统不支持 `ATOMIC_MOVE` 时降级为 `REPLACE_EXISTING`。
+     *
+     * @param source 临时源文件。
+     * @param target 目标正式文件。
+     */
+    private fun moveAtomically(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            // 部分文件系统不支持原子重命名标记，降级为普通覆盖移动。
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
         }
     }
 }

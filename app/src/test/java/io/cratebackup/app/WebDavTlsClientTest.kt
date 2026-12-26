@@ -8,18 +8,25 @@ import io.cratebackup.app.nativebridge.BackupProgressCallback
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.ServerSocket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.cert.CertPathValidatorException
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import kotlin.concurrent.thread
 
 /**
  * [WebDavEndpoint]、[WebDavTlsErrorFormatter] 与 [WebDavTlsClient] 的单元测试。
@@ -92,6 +99,135 @@ class WebDavTlsClientTest {
     @Test(expected = IllegalArgumentException::class)
     fun joinRemotePathRejectsTraversal() {
         WebDavEndpoint.joinRemotePath("/CrateBackup", "../secret.cbak")
+    }
+
+    /**
+     * 验证 `WebDavEndpoint.parse` 拒绝 URL 内嵌的 `userInfo` 且错误消息不回显凭据内容。
+     * 防止回归：注释声称拒绝但实际忽略，导致凭据意外留在地址配置中。
+     */
+    @Test
+    fun parseRejectsEmbeddedUserInfoWithoutLeakingSecret() {
+        var thrown: IllegalArgumentException? = null
+        try {
+            WebDavEndpoint.parse("https://alice:superSecret@dav.example.com/dav", 443, "", useTls = true)
+        } catch (e: IllegalArgumentException) {
+            thrown = e
+        }
+        val err = requireNotNull(thrown)
+        assertFalse(err.message.orEmpty().contains("superSecret"))
+        assertFalse(err.message.orEmpty().contains("alice"))
+
+        var emptyUserThrown: IllegalArgumentException? = null
+        try {
+            WebDavEndpoint.parse("https://@dav.example.com/dav", 443, "", useTls = true)
+        } catch (e: IllegalArgumentException) {
+            emptyUserThrown = e
+        }
+        assertTrue(emptyUserThrown != null)
+    }
+
+    /**
+     * 验证 `joinRemotePath` 按路径分段校验穿越片段，允许文件名包含 `..` 子串同时拦截 `.`、`..` 与空字节。
+     * 防止回归：误拦截 `a..b.cbak` 等合法备份文件名或漏防目录穿越段。
+     */
+    @Test
+    fun joinRemotePathAllowsDoubleDotInNameAndRejectsInvalidSegments() {
+        assertEquals("/CrateBackup/a..b.cbak", WebDavEndpoint.joinRemotePath("/CrateBackup", "a..b.cbak"))
+        assertEquals("/CrateBackup/v1..2/a..b.cbak", WebDavEndpoint.joinRemotePath("/CrateBackup/v1..2", "a..b.cbak"))
+
+        val invalidPairs = listOf(
+            "/CrateBackup" to ".",
+            "/CrateBackup" to "..",
+            "/CrateBackup" to "sub/file.cbak",
+            "/CrateBackup" to "sub\\file.cbak",
+            "/CrateBackup" to "bad\u0000.cbak",
+            "/CrateBackup/../etc" to "file.cbak",
+            "/CrateBackup/./sub" to "file.cbak",
+            "/CrateBackup/bad\u0000dir" to "file.cbak"
+        )
+        for ((dir, name) in invalidPairs) {
+            var rejected = false
+            try {
+                WebDavEndpoint.joinRemotePath(dir, name)
+            } catch (_: IllegalArgumentException) {
+                rejected = true
+            }
+            assertTrue("期望拒绝 dir=$dir, name=$name", rejected)
+        }
+    }
+
+    /**
+     * 验证 `Content-Range` 解析器严格检查起始偏移、结束偏移与总长度合法性。
+     * 防止回归：错位或畸形 `Content-Range` 导致 HTTP `206` 续传拼接损坏文件。
+     */
+    @Test
+    fun parseContentRangeValidatesBounds() {
+        assertEquals(32L to 64L, WebDavTlsClient.parseContentRange("bytes 32-63/64"))
+        assertEquals(0L to 1L, WebDavTlsClient.parseContentRange("bytes 0-0/1"))
+        assertEquals(10L to null, WebDavTlsClient.parseContentRange("bytes 10-19/*"))
+
+        assertNull(WebDavTlsClient.parseContentRange(null))
+        assertNull(WebDavTlsClient.parseContentRange(""))
+        assertNull(WebDavTlsClient.parseContentRange("bytes 10-5/20"))
+        assertNull(WebDavTlsClient.parseContentRange("bytes 10-20/20"))
+        assertNull(WebDavTlsClient.parseContentRange("items 0-5/10"))
+    }
+
+    /**
+     * 验证原始 WebDAV 响应体读取辅助函数能够正确解码分块响应并强制执行上限保护。
+     * 防止回归：恶意服务端返回超大 `Content-Length` 或分块流引发 OOM。
+     */
+    @Test
+    fun rawResponseBodyHelpersEnforceSizeCaps() {
+        val chunkedPayload = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".toByteArray(Charsets.UTF_8)
+        val decoded = WebDavTlsClient.readChunkedBody(
+            BufferedInputStream(ByteArrayInputStream(chunkedPayload)),
+            maxBytes = 64
+        )
+        assertEquals("hello world", String(decoded, Charsets.UTF_8))
+
+        val oversizedChunked = "10\r\n0123456789abcdef\r\n0\r\n\r\n".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(oversizedChunked)), maxBytes = 8)
+        }
+
+        val negativeChunk = "-1\r\n\r\n".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(negativeChunk)), maxBytes = 64)
+        }
+
+        val invalidHexChunk = "zz\r\n\r\n".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(invalidHexChunk)), maxBytes = 64)
+        }
+
+        val missingTerminatorChunk = "5\r\nhello\r\n".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(missingTerminatorChunk)), maxBytes = 64)
+        }
+
+        val truncatedChunkBody = "5\r\nhe".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(truncatedChunkBody)), maxBytes = 64)
+        }
+
+        val missingChunkCrlf = "5\r\nhello".toByteArray(Charsets.UTF_8)
+        assertThrowsIo {
+            WebDavTlsClient.readChunkedBody(BufferedInputStream(ByteArrayInputStream(missingChunkCrlf)), maxBytes = 64)
+        }
+
+        assertThrowsIo {
+            WebDavTlsClient.readBoundedBody(
+                BufferedInputStream(ByteArrayInputStream(ByteArray(32))),
+                maxBytes = 16
+            )
+        }
+
+        val partial = WebDavTlsClient.readFixedBody(
+            BufferedInputStream(ByteArrayInputStream("abc".toByteArray(Charsets.UTF_8))),
+            length = 1024
+        )
+        assertEquals("abc", String(partial, Charsets.UTF_8))
     }
 
     /**
@@ -348,5 +484,291 @@ class WebDavTlsClientTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    /**
+     * 验证上传过程中途取消时，即便 `FixedLengthOutputStream.close()` 抛出异常仍保留 `cancelled = true`。
+     * 防止回归：取消上传被误报告为普通网络失败。
+     */
+    @Test
+    fun midStreamUploadCancelPreservesCancelledFlag() {
+        val largeFile = File(tempFolder.root, "large.cbak").apply {
+            writeBytes(ByteArray(2 * 1024 * 1024) { (it % 199).toByte() })
+        }
+        val resumeFile = File(tempFolder.root, "mid-up.resume.json")
+        val cancelFlag = File(tempFolder.root, "mid-up.cancel")
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply {
+            soTimeout = 3_000
+        }
+        val port = server.localPort
+        val worker = thread(isDaemon = true) {
+            runCatching {
+                server.accept().use { sock ->
+                    sock.receiveBufferSize = 4_096
+                    sock.soTimeout = 3_000
+                    val input = sock.getInputStream()
+                    // 按字节读取请求头直到 CRLFCRLF，避免 BufferedReader 预读请求体。
+                    var matched = 0
+                    while (true) {
+                        val b = input.read()
+                        if (b == -1) return@use
+                        matched = when {
+                            matched == 0 && b == '\r'.code -> 1
+                            matched == 1 && b == '\n'.code -> 2
+                            matched == 2 && b == '\r'.code -> 3
+                            matched == 3 && b == '\n'.code -> 4
+                            b == '\r'.code -> 1
+                            else -> 0
+                        }
+                        if (matched == 4) break
+                    }
+                    // 刚收完请求头即写入取消标志，并慢速抽干少量数据以确保客户端在下一分片处检测到取消。
+                    cancelFlag.writeText("1", Charsets.UTF_8)
+                    val drain = ByteArray(16 * 1024)
+                    repeat(64) {
+                        val n = input.read(drain)
+                        if (n <= 0) return@use
+                        Thread.sleep(15L)
+                    }
+                }
+            }
+        }
+        try {
+            val client = WebDavTlsClient(
+                connectTimeoutMs = 3_000,
+                readTimeoutMs = 3_000,
+                digestFileProvider = { _, _ -> "mock-blake3" }
+            )
+            val result = client.upload(
+                host = "127.0.0.1",
+                port = port,
+                username = "user",
+                password = "pass",
+                remotePath = "/",
+                useTls = false,
+                localFilePath = largeFile.absolutePath,
+                remoteFileName = "large.cbak",
+                resumeStatePath = resumeFile.absolutePath,
+                cancelFlagPath = cancelFlag.absolutePath,
+                callback = object : BackupProgressCallback {
+                    override fun onProgress(
+                        chunkIndex: Int,
+                        totalChunks: Int,
+                        bytesProcessed: Long,
+                        totalBytes: Long,
+                        speedBytesPerSec: Long
+                    ) = Unit
+                }
+            )
+            assertFalse(result.ok)
+            assertTrue(result.cancelled)
+            assertTrue(resumeFile.exists())
+        } finally {
+            server.close()
+            worker.join(2_000L)
+        }
+    }
+
+    /**
+     * 验证下载遇到错位 `Content-Range` 或截断响应体时拒绝完成并保留原有目标文件。
+     * 防止回归：残缺或错位数据覆盖已有的完整本地归档。
+     */
+    @Test
+    fun downloadRejectsMismatchedRangeAndTruncatedBodyAndPreservesExistingTarget() {
+        val fullData = ByteArray(1024) { (it % 251).toByte() }
+        val mode = AtomicInteger(0) // 0=错位206, 1=缺头206, 2=截断200(Content-Length), 3=截断200(chunked)
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).apply {
+            soTimeout = 3_000
+        }
+        val port = server.localPort
+        val worker = thread(isDaemon = true) {
+            repeat(8) {
+                runCatching {
+                    server.accept().use { sock ->
+                        sock.soTimeout = 2_000
+                        val req = buildString {
+                            val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                append(line).append('\n')
+                                if (line.isEmpty()) break
+                            }
+                        }
+                        val out = sock.getOutputStream()
+                        if (req.startsWith("HEAD ")) {
+                            val headers = "HTTP/1.1 200 OK\r\nContent-Length: ${fullData.size}\r\nConnection: close\r\n\r\n"
+                            out.write(headers.toByteArray(Charsets.UTF_8))
+                            out.flush()
+                        } else {
+                            when (mode.get()) {
+                                0 -> {
+                                    val headers = "HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Range: bytes 0-1023/${fullData.size}\r\n" +
+                                        "Content-Length: ${fullData.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(headers.toByteArray(Charsets.UTF_8))
+                                    out.write(fullData)
+                                }
+                                1 -> {
+                                    val headers = "HTTP/1.1 206 Partial Content\r\n" +
+                                        "Content-Length: 512\r\nConnection: close\r\n\r\n"
+                                    out.write(headers.toByteArray(Charsets.UTF_8))
+                                    out.write(fullData, 512, 512)
+                                }
+                                2 -> {
+                                    val headers = "HTTP/1.1 200 OK\r\n" +
+                                        "Content-Length: ${fullData.size}\r\nConnection: close\r\n\r\n"
+                                    out.write(headers.toByteArray(Charsets.UTF_8))
+                                    out.write(fullData, 0, 200)
+                                }
+                                else -> {
+                                    val headers = "HTTP/1.1 200 OK\r\n" +
+                                        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\nc8\r\n"
+                                    out.write(headers.toByteArray(Charsets.UTF_8))
+                                    out.write(fullData, 0, 200)
+                                    out.write("\r\n0\r\n\r\n".toByteArray(Charsets.UTF_8))
+                                }
+                            }
+                            out.flush()
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            val client = WebDavTlsClient(
+                connectTimeoutMs = 3_000,
+                readTimeoutMs = 3_000,
+                digestFileProvider = { _, _ -> "mock-blake3" }
+            )
+            val noop = object : BackupProgressCallback {
+                override fun onProgress(
+                    chunkIndex: Int,
+                    totalChunks: Int,
+                    bytesProcessed: Long,
+                    totalBytes: Long,
+                    speedBytesPerSec: Long
+                ) = Unit
+            }
+            val originalContent = "keep-original-archive".toByteArray(Charsets.UTF_8)
+            val outFile = File(tempFolder.root, "target.cbak").apply { writeBytes(originalContent) }
+            val tmpFile = File("${outFile.absolutePath}.tmp").apply { writeBytes(fullData.copyOfRange(0, 512)) }
+            val resumeFile = File(tempFolder.root, "bad-range.resume.json").apply {
+                writeText(
+                    """{"transferId":"webdav:down:127.0.0.1:/CrateBackup/file.cbak","fileSize":${fullData.size},"offsetBytes":512}""",
+                    Charsets.UTF_8
+                )
+            }
+            val cancelFlag = File(tempFolder.root, "none.cancel")
+
+            mode.set(0)
+            val mismatchRes = client.download(
+                "127.0.0.1", port, "u", "p", "/CrateBackup", false,
+                "file.cbak", outFile.absolutePath, resumeFile.absolutePath, cancelFlag.absolutePath, noop
+            )
+            assertFalse(mismatchRes.ok)
+            assertTrue("actual=${mismatchRes.error}", mismatchRes.error.orEmpty().contains("起始偏移不匹配"))
+            assertArrayEquals(originalContent, outFile.readBytes())
+
+            mode.set(1)
+            val missingHeaderRes = client.download(
+                "127.0.0.1", port, "u", "p", "/CrateBackup", false,
+                "file.cbak", outFile.absolutePath, resumeFile.absolutePath, cancelFlag.absolutePath, noop
+            )
+            assertFalse(missingHeaderRes.ok)
+            assertTrue("actual=${missingHeaderRes.error}", missingHeaderRes.error.orEmpty().contains("Content-Range"))
+            assertArrayEquals(originalContent, outFile.readBytes())
+
+            mode.set(2)
+            tmpFile.delete()
+            resumeFile.delete()
+            val truncatedRes = client.download(
+                "127.0.0.1", port, "u", "p", "/CrateBackup", false,
+                "file.cbak", outFile.absolutePath, resumeFile.absolutePath, cancelFlag.absolutePath, noop
+            )
+            assertFalse(truncatedRes.ok)
+            // OpenJDK 25 的 MeteredStream 在提前 EOF 时抛 Premature EOF；OpenJDK 21/Android 返回 -1 并触发长度校验。
+            val truncatedErr = truncatedRes.error.orEmpty()
+            assertTrue(
+                "actual=$truncatedErr",
+                truncatedErr.contains("200/${fullData.size}") || truncatedErr.contains("Premature EOF", ignoreCase = true)
+            )
+            assertArrayEquals(originalContent, outFile.readBytes())
+            assertTrue(resumeFile.exists())
+
+            mode.set(3)
+            tmpFile.delete()
+            resumeFile.delete()
+            val chunkedTruncatedRes = client.download(
+                "127.0.0.1", port, "u", "p", "/CrateBackup", false,
+                "file.cbak", outFile.absolutePath, resumeFile.absolutePath, cancelFlag.absolutePath, noop
+            )
+            assertFalse(chunkedTruncatedRes.ok)
+            assertTrue(
+                "actual=${chunkedTruncatedRes.error}",
+                chunkedTruncatedRes.error.orEmpty().contains("200/${fullData.size}")
+            )
+            assertArrayEquals(originalContent, outFile.readBytes())
+            assertTrue(resumeFile.exists())
+        } finally {
+            server.close()
+            worker.join(2_000L)
+        }
+    }
+
+    /**
+     * 验证 `listDirectory` 遇到超限 `Content-Length` 或分块长度时快速失败而不发生截断或 OOM。
+     * 防止回归：`Long.toInt()` 截断或无界读取导致客户端崩溃。
+     */
+    @Test
+    fun listDirectoryRejectsOversizedControlResponses() {
+        val responses = listOf(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000001\r\n"
+        )
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1")).apply {
+            soTimeout = 3_000
+        }
+        val port = server.localPort
+        val worker = thread(isDaemon = true) {
+            for (resp in responses) {
+                runCatching {
+                    server.accept().use { sock ->
+                        val reader = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                        sock.getOutputStream().flush()
+                    }
+                }
+            }
+        }
+        try {
+            val client = WebDavTlsClient(connectTimeoutMs = 3_000, readTimeoutMs = 3_000)
+            val hugeLenRes = client.listDirectory("127.0.0.1", port, "", "", "/CrateBackup", useTls = false)
+            assertFalse(hugeLenRes.ok)
+
+            val hugeChunkRes = client.listDirectory("127.0.0.1", port, "", "", "/CrateBackup", useTls = false)
+            assertFalse(hugeChunkRes.ok)
+        } finally {
+            server.close()
+            worker.join(2_000L)
+        }
+    }
+
+    /**
+     * 断言代码块抛出 [IOException]，用于精简测试边界校验代码。
+     *
+     * @param block 待执行的断言代码块。
+     */
+    private fun assertThrowsIo(block: () -> Unit) {
+        var thrown = false
+        try {
+            block()
+        } catch (_: IOException) {
+            thrown = true
+        }
+        assertTrue("期望抛出 IOException", thrown)
     }
 }

@@ -2,7 +2,7 @@ package io.cratebackup.app.data
 
 import android.content.Context
 import io.cratebackup.app.domain.LanPeer
-import kotlin.random.Random
+import java.security.SecureRandom
 
 /**
  * 局域网互传固定设备与配对码本地持久化存储。
@@ -101,12 +101,12 @@ class LanPinStore(context: Context) {
     }
 
     /**
-     * 显式重新生成并持久化本机接收端 6 位配对码。
+     * 显式重新生成并持久化本机接收端 6 位配对码（覆盖 `100000..999999` 全区间）。
      *
      * @return 新生成的 6 位配对码。
      */
     fun regenerateReceiverPairingCode(): String {
-        val next = Random.nextInt(100_000, 999_999).toString()
+        val next = generatePairingCode()
         prefs.edit().putString(KEY_RECEIVER_PAIRING_CODE, next).apply()
         return next
     }
@@ -143,16 +143,28 @@ class LanPinStore(context: Context) {
         prefs.edit().putBoolean(KEY_WIFI_DIRECT_ENABLED, enabled).apply()
     }
 
-    private companion object {
-        const val PREFS_NAME = "cratebackup_lan_pin"
-        const val KEY_PINNED_HOST = "pinned_host"
-        const val KEY_PINNED_PORT = "pinned_port"
-        const val KEY_PINNED_NAME = "pinned_name"
-        const val KEY_PINNED_SOURCE = "pinned_source"
-        const val KEY_PINNED_DIRECT = "pinned_direct"
-        const val KEY_TARGET_PAIRING_CODE = "target_pairing_code"
-        const val KEY_RECEIVER_PAIRING_CODE = "receiver_pairing_code"
-        const val KEY_ALLOW_DIRECT_LAN = "allow_direct_lan"
-        const val KEY_WIFI_DIRECT_ENABLED = "wifi_direct_enabled"
+    internal companion object {
+        private const val PREFS_NAME = "cratebackup_lan_pin"
+        private const val KEY_PINNED_HOST = "pinned_host"
+        private const val KEY_PINNED_PORT = "pinned_port"
+        private const val KEY_PINNED_NAME = "pinned_name"
+        private const val KEY_PINNED_SOURCE = "pinned_source"
+        private const val KEY_PINNED_DIRECT = "pinned_direct"
+        private const val KEY_TARGET_PAIRING_CODE = "target_pairing_code"
+        private const val KEY_RECEIVER_PAIRING_CODE = "receiver_pairing_code"
+        private const val KEY_ALLOW_DIRECT_LAN = "allow_direct_lan"
+        private const val KEY_WIFI_DIRECT_ENABLED = "wifi_direct_enabled"
+        private const val PAIRING_CODE_MIN = 100_000
+        private const val PAIRING_CODE_SPAN = 900_000
+        private val secureRandom = SecureRandom()
+
+        /**
+         * 使用密码学安全随机数生成器生成 6 位配对码（包含上下界 `100000..999999`）。
+         *
+         * @param random 可注入的 [SecureRandom] 实例，默认复用线程安全的全局实例。
+         * @return 6 位十进制数字字符串。
+         */
+        internal fun generatePairingCode(random: SecureRandom = secureRandom): String =
+            (random.nextInt(PAIRING_CODE_SPAN) + PAIRING_CODE_MIN).toString()
     }
 }

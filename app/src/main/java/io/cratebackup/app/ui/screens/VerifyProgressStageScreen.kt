@@ -1,5 +1,9 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -52,6 +56,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,6 +73,8 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 
 /**
  * 归档完整性校验（BLAKE3 X 光质检）2.5D 纸箱工厂动画舞台界面。
@@ -118,10 +125,19 @@ fun VerifyProgressStageScreen(
     var visualActiveId by remember { mutableStateOf<String?>(null) }
     var visualCompletedCount by remember { mutableIntStateOf(0) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var lastNonBlankMessage by remember { mutableStateOf(verifyState.message) }
 
     val carouselState = rememberLazyListState()
     val highlightId = visualActiveId ?: verifyState.currentArchive?.id
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+
+    // 保留退场前最后一次有效状态文案，避免收起动画期间文本先被清空。
+    LaunchedEffect(verifyState.message) {
+        if (verifyState.message.isNotBlank()) {
+            lastNonBlankMessage = verifyState.message
+        }
+    }
 
     // 自动平滑滚动至当前视觉 X 光质检中的归档卡片。
     LaunchedEffect(highlightId, batchArchives.size) {
@@ -147,7 +163,10 @@ fun VerifyProgressStageScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 IconButton(onClick = onFinishBackToVault) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -155,22 +174,46 @@ fun VerifyProgressStageScreen(
                         tint = MaterialTheme.colorScheme.onBackground
                     )
                 }
-                Text(
-                    text = when {
-                        !isEngineFinished -> "正在校验"
-                        verifyState.stage == VerifyStage.CANCELLED -> "完整性校验已取消"
-                        verifyState.corruptedIds.isNotEmpty() -> "发现损坏归档"
-                        else -> "完整性校验全部通过"
+                val titleText = when {
+                    !isEngineFinished -> "正在校验"
+                    verifyState.stage == VerifyStage.CANCELLED -> "完整性校验已取消"
+                    verifyState.corruptedIds.isNotEmpty() -> "发现损坏归档"
+                    else -> "完整性校验全部通过"
+                }
+                AnimatedContent(
+                    targetState = titleText,
+                    // 关闭尺寸裁剪以防垂直滚动切换时裁剪文字上下边缘。
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(
+                            forward = true,
+                            reducedMotion = reducedMotion
+                        ).using(SizeTransform(clip = false))
                     },
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
+                    contentAlignment = Alignment.CenterStart,
+                    label = "verifyStageTitle"
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            val inspectedText = "已质检 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}"
+            AnimatedContent(
+                targetState = inspectedText,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                contentAlignment = Alignment.CenterEnd,
+                label = "verifyInspectedChip"
+            ) { text ->
+                CartoonChip(
+                    text = text,
+                    icon = Icons.Rounded.VerifiedUser,
+                    containerColor = semantics.cyanContainer,
+                    contentColor = semantics.onCyanContainer
                 )
             }
-            CartoonChip(
-                text = "已质检 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}",
-                icon = Icons.Rounded.VerifiedUser,
-                containerColor = semantics.cyanContainer,
-                contentColor = semantics.onCyanContainer
-            )
         }
 
         // 1. 顶部待校验归档队列轮播（含蓝青色 X 光扫描条与通过/损坏徽标）。
@@ -226,16 +269,20 @@ fun VerifyProgressStageScreen(
             )
 
             // 后台已全部完成校验但质检动画仍在收尾时，提供一键跳过动画胶囊。
-            if (isEngineFinished && !isVisuallyFinished && !skipAnimation) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation,
+                enter = stageSkipChipEnter(reducedMotion = reducedMotion),
+                exit = stageSkipChipExit(reducedMotion = reducedMotion),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+            ) {
                 CartoonChip(
                     text = "后台已全部校验 · 跳过动画",
                     icon = Icons.Rounded.FastForward,
                     containerColor = CrateColors.LaserCyan,
                     contentColor = CrateColors.InkOutline,
-                    onClick = { skipAnimation = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
+                    onClick = { skipAnimation = true }
                 )
             }
         }
@@ -263,26 +310,53 @@ fun VerifyProgressStageScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    CartoonChip(
-                        text = "通过 ${verifyState.passedIds.size}",
-                        icon = Icons.Rounded.CheckCircle,
-                        containerColor = semantics.successContainer,
-                        contentColor = semantics.onSuccessContainer
+                    val passedCount = verifyState.passedIds.size
+                    val corruptedCount = verifyState.corruptedIds.size
+                    val hasCorrupted = corruptedCount > 0
+                    val corruptedTargetBg = if (hasCorrupted) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val corruptedTargetFg = if (hasCorrupted) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val corruptedBg by animateColorAsState(
+                        targetValue = corruptedTargetBg,
+                        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                        label = "verifyCorruptedChipBg"
                     )
-                    CartoonChip(
-                        text = "损坏 ${verifyState.corruptedIds.size}",
-                        icon = Icons.Rounded.Error,
-                        containerColor = if (verifyState.corruptedIds.isNotEmpty()) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
-                        contentColor = if (verifyState.corruptedIds.isNotEmpty()) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                    val corruptedFg by animateColorAsState(
+                        targetValue = corruptedTargetFg,
+                        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                        label = "verifyCorruptedChipFg"
                     )
+                    AnimatedContent(
+                        targetState = "通过 $passedCount",
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                        label = "verifyPassedChip"
+                    ) { text ->
+                        CartoonChip(
+                            text = text,
+                            icon = Icons.Rounded.CheckCircle,
+                            containerColor = semantics.successContainer,
+                            contentColor = semantics.onSuccessContainer
+                        )
+                    }
+                    AnimatedContent(
+                        targetState = "损坏 $corruptedCount",
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                        label = "verifyCorruptedChip"
+                    ) { text ->
+                        CartoonChip(
+                            text = text,
+                            icon = Icons.Rounded.Error,
+                            containerColor = corruptedBg,
+                            contentColor = corruptedFg
+                        )
+                    }
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                         VerifyStatColumn(
                             label = "已校验 / 总计",
@@ -291,51 +365,74 @@ fun VerifyProgressStageScreen(
                     }
                 }
 
-                if (verifyState.message.isNotBlank()) {
-                    Text(
-                        text = verifyState.message,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = when {
-                                verifyState.corruptedIds.isNotEmpty() -> MaterialTheme.colorScheme.error
-                                isEngineFinished && verifyState.stage == VerifyStage.COMPLETED -> semantics.onSuccessContainer
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
-                        ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                AnimatedVisibility(
+                    visible = verifyState.message.isNotBlank(),
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
+                ) {
+                    val displayMessage = verifyState.message.ifBlank { lastNonBlankMessage }
+                    val targetMessageColor = when {
+                        verifyState.corruptedIds.isNotEmpty() -> MaterialTheme.colorScheme.error
+                        isEngineFinished && verifyState.stage == VerifyStage.COMPLETED -> semantics.onSuccessContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val messageColor by animateColorAsState(
+                        targetValue = targetMessageColor,
+                        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                        label = "verifyStatusColor"
                     )
+                    AnimatedContent(
+                        targetState = displayMessage,
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                        label = "verifyStatusText"
+                    ) { text ->
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = messageColor,
+                                fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                if (!isEngineFinished) {
-                    CartoonButton(
-                        text = "取消剩余校验",
-                        leadingIcon = Icons.Rounded.Close,
-                        containerColor = CrateColors.DangerRed,
-                        contentColor = Color.White,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onCancelVerify
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                AnimatedContent(
+                    targetState = isEngineFinished,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                    label = "verifyBottomActions"
+                ) { finished ->
+                    if (!finished) {
                         CartoonButton(
-                            text = "返回首页",
-                            leadingIcon = Icons.Rounded.Home,
-                            containerColor = CrateColors.KraftPaperSurface,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishGoHome
+                            text = "取消剩余校验",
+                            leadingIcon = Icons.Rounded.Close,
+                            containerColor = CrateColors.DangerRed,
+                            contentColor = Color.White,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onCancelVerify
                         )
-                        CartoonButton(
-                            text = "返回仓库",
-                            leadingIcon = Icons.Rounded.Archive,
-                            containerColor = CrateColors.LaserCyan,
-                            contentColor = CrateColors.InkOutline,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishBackToVault
-                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CartoonButton(
+                                text = "返回首页",
+                                leadingIcon = Icons.Rounded.Home,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishGoHome
+                            )
+                            CartoonButton(
+                                text = "返回仓库",
+                                leadingIcon = Icons.Rounded.Archive,
+                                containerColor = CrateColors.LaserCyan,
+                                contentColor = CrateColors.InkOutline,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishBackToVault
+                            )
+                        }
                     }
                 }
             }
@@ -358,8 +455,11 @@ private fun VerifyQueueCard(
     isPassed: Boolean,
     isCorrupted: Boolean
 ) {
-    // 仅当前扫描项启用无限扫频动画，避免队列其余静止卡片消耗帧回调。
-    val scanProgress = if (isCurrent) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+
+    // 仅当前扫描项且未开启减弱动效时启用无限扫频，避免静止卡片或无障碍模式下消耗帧回调。
+    val scanProgress = if (isCurrent && !reducedMotion) {
         val transition = rememberInfiniteTransition(label = "verifyXrayScan")
         val value by transition.animateFloat(
             initialValue = 0f,
@@ -376,18 +476,35 @@ private fun VerifyQueueCard(
     }
 
     val semantics = LocalCrateSemanticColors.current
-    val bg = when {
-        isCurrent -> semantics.cyanContainer
-        isCorrupted -> CrateColors.DangerRedLight
-        isPassed -> CrateColors.StampGreenLight
-        else -> CrateColors.CreamCard
+    val scheme = MaterialTheme.colorScheme
+    // 先解析为四态不透明语义色再做颜色插值，避免中间帧绕过 CartoonCard 的深浅色映射引发闪白。
+    val currentCardBg = if (semantics.cyanContainer.alpha < 0.9f) {
+        scheme.primaryContainer.copy(alpha = 0.52f).compositeOver(scheme.surfaceContainerLow)
+    } else {
+        semantics.cyanContainer
     }
-    val borderColor = when {
+    val targetBg = when {
+        isCurrent -> currentCardBg
+        isCorrupted -> scheme.errorContainer
+        isPassed -> semantics.successContainer
+        else -> scheme.surfaceContainerLow
+    }
+    val targetBorderColor = when {
         isCurrent -> CrateColors.LaserCyan
         isCorrupted -> CrateColors.DangerRed
         isPassed -> CrateColors.StampGreen
         else -> semantics.borderColor
     }
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = colorSpec,
+        label = "verifyCardBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = colorSpec,
+        label = "verifyCardBorder"
+    )
 
     CartoonCard(
         modifier = Modifier
@@ -404,7 +521,7 @@ private fun VerifyQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent) {
+                    if (isCurrent && !reducedMotion) {
                         val beamY = size.height * scanProgress
                         drawRect(
                             brush = Brush.verticalGradient(
@@ -458,19 +575,46 @@ private fun VerifyQueueCard(
                 )
             }
 
-            if (isPassed || isCorrupted) {
+            // 拆分为互斥可见性动画，避免通过/损坏状态切换退场时徽章颜色闪烁。
+            AnimatedVisibility(
+                visible = isCorrupted,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
                         .size(18.dp)
                         .clip(CircleShape)
-                        .background(if (isCorrupted) CrateColors.DangerRed else CrateColors.StampGreen)
+                        .background(CrateColors.DangerRed)
                         .border(1.5.dp, semantics.borderColor, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (isCorrupted) Icons.Rounded.Close else Icons.Rounded.CheckCircle,
-                        contentDescription = if (isCorrupted) "已损坏" else "校验通过",
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "已损坏",
+                        tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = isPassed && !isCorrupted,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(CrateColors.StampGreen)
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "校验通过",
                         tint = Color.White,
                         modifier = Modifier.size(11.dp)
                     )
@@ -481,7 +625,7 @@ private fun VerifyQueueCard(
 }
 
 /**
- * 质检舞台底部单列指标展示组件。
+ * 质检舞台底部单列指标展示组件（数值变化采用垂直滚动过渡）。
  *
  * @param label 指标标题。
  * @param value 指标数值。
@@ -491,17 +635,30 @@ private fun VerifyStatColumn(
     label: String,
     value: String
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
     Column(horizontalAlignment = Alignment.End) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.ExtraBold
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = {
+                MotionTokens.metricTickerSpec(
+                    forward = true,
+                    reducedMotion = reducedMotion
+                ).using(SizeTransform(clip = false))
+            },
+            contentAlignment = Alignment.CenterEnd,
+            label = "verifyStatValue"
+        ) { text ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.ExtraBold
+                )
             )
-        )
+        }
     }
 }

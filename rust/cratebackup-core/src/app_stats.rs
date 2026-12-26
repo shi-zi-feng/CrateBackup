@@ -239,26 +239,35 @@ pub fn aggregate_app_data_stats(request_json: &str) -> CoreResult<AppStatsAggreg
     }
 
     // 4. 非 Root 且无使用情况访问权限时，使用 Rust 多线程直接遍历可读目录兜底
+    let mut seen_walk_keys = std::collections::HashSet::new();
     let pending_walk: Vec<FallbackDirInput> = req
         .fallback_dirs
         .into_iter()
-        .filter(|task| !task.app_key.is_empty() && !merged.contains_key(&task.app_key))
+        .filter(|task| {
+            !task.app_key.is_empty()
+                && !merged.contains_key(&task.app_key)
+                && seen_walk_keys.insert(task.app_key.clone())
+        })
         .collect();
     if !pending_walk.is_empty() {
         let walked = measure_fallback_dirs_parallel(&pending_walk);
         for (app_key, total_bytes) in walked {
-            merged.insert(
-                app_key.clone(),
-                AppDataStatItem {
-                    app_key,
-                    app_bytes: 0,
-                    data_bytes: total_bytes,
-                    cache_bytes: 0,
-                    net_data_bytes: total_bytes,
-                    source: "rust_fs_walk".to_string(),
-                },
-            );
-            rust_walk_hits += 1;
+            if merged
+                .insert(
+                    app_key.clone(),
+                    AppDataStatItem {
+                        app_key,
+                        app_bytes: 0,
+                        data_bytes: total_bytes,
+                        cache_bytes: 0,
+                        net_data_bytes: total_bytes,
+                        source: "rust_fs_walk".to_string(),
+                    },
+                )
+                .is_none()
+            {
+                rust_walk_hits += 1;
+            }
         }
     }
 

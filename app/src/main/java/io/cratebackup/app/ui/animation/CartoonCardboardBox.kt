@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -907,12 +908,14 @@ object CartoonCardboardBoxRenderer {
 /**
  * 独立展示用的卡通瓦楞纸箱吉祥物预览组件（用于 OOBE 首次引导页）。
  *
- * 内置轻量级 `withFrameNanos` 呼吸浮动、折耳轻扇与定时眨眼循环。
+ * 内置轻量级 `withFrameNanos` 呼吸浮动、折耳轻扇与定时眨眼循环；
+ * 在系统开启减弱动效时自动停用帧循环并展示温和静止姿态。
  *
  * @param modifier 外部修饰符。
  */
 @Composable
 fun CartoonBoxMascot(modifier: Modifier = Modifier) {
+    val reducedMotion = rememberReducedMotionEnabled()
     val scratch = remember { IsoDrawScratch() }
     val previewCube = remember {
         AcrylicVoxelCubeState().apply {
@@ -924,7 +927,8 @@ fun CartoonBoxMascot(modifier: Modifier = Modifier) {
     }
     var elapsedSec by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reducedMotion) {
+        if (reducedMotion) return@LaunchedEffect
         var lastNanos = 0L
         while (true) {
             withFrameNanos { frameNanos ->
@@ -938,18 +942,19 @@ fun CartoonBoxMascot(modifier: Modifier = Modifier) {
     }
 
     Canvas(modifier = modifier) {
-        val bob = sin(elapsedSec * 2.6f) * 6f
-        val flapWave = 0.22f + 0.16f * sin(elapsedSec * 3.1f)
+        val bob = if (reducedMotion) 0f else sin(elapsedSec * 2.6f) * 6f
+        val flapWave = if (reducedMotion) 0.24f else 0.22f + 0.16f * sin(elapsedSec * 3.1f)
         val blinkCycle = elapsedSec % 3.6f
-        val blink = if (blinkCycle > 3.45f) 1f else 0f
+        val blink = if (!reducedMotion && blinkCycle > 3.45f) 1f else 0f
+        val scaleWave = if (reducedMotion) 0f else sin(elapsedSec * 2.6f) * 0.025f
         val unit = (minOf(size.width, size.height) * 0.22f).coerceIn(18f, 52f)
 
         val pose = CardboardBoxPose(
             originX = size.width * 0.50f,
             originY = size.height * 0.54f + bob,
             boxUnit = unit,
-            scaleX = 1f + sin(elapsedSec * 2.6f) * 0.025f,
-            scaleY = 1f - sin(elapsedSec * 2.6f) * 0.025f,
+            scaleX = 1f + scaleWave,
+            scaleY = 1f - scaleWave,
             backFlapsClose = flapWave,
             frontFlapsClose = flapWave,
             mood = BoxMood.IDLE,

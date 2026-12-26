@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
@@ -22,6 +22,10 @@ use crate::archive::{
     BackupFilterOptions, COPY_BUF_SIZE,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::fs_safe::{
+    create_file_no_symlink, ensure_dir_no_symlink, read_bounded, read_file_bounded,
+    MAX_CDC_SNAPSHOT_BYTES,
+};
 use crate::incremental::compute_avg_speed;
 use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
@@ -49,6 +53,13 @@ static NEXT_CHUNK_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 /// 仅对最终的存在性检查与重命名加锁串行；数据块压缩与落盘保持并发。
 /// 相比硬链接，同目录原子重命名在 Android 外部存储（FUSE/FAT）上同样可用。
 static CHUNK_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+/// 快照创建持有读锁、垃圾回收持有写锁，防止 GC 与进行中的快照并发竞态删除活跃数据块。
+/// 加锁顺序固定为 `VAULT_GC_LOCK -> CHUNK_PUBLISH_LOCK`，避免死锁。
+static VAULT_GC_LOCK: RwLock<()> = RwLock::new(());
+
+/// 单个压缩分块文件的最大允许物理字节数（4 MiB 原始上限加头部余量）。
+const MAX_CDC_COMPRESSED_CHUNK_BYTES: u64 = (CDC_MAX_SIZE as u64) + 64 * 1024;
 
 /// 在编译期构造确定性 256 项 Gear 哈希表。
 const fn generate_gear_table() -> [u64; 256] {
@@ -271,9 +282,13 @@ fn find_fastcdc_cut(data: &[u8]) -> usize {
 }
 
 /// 计算指定分块哈希在仓库中的物理路径：`<vaultDir>/chunks/<hash[0..2]>/<hash>.zst`。
+///
+/// 仅接受 64 位小写十六进制 BLAKE3 摘要，避免大小写分片不一致或异常路径注入。
 pub(crate) fn chunk_file_path(vault_dir: &Path, chunk_hash: &str) -> CoreResult<PathBuf> {
-    if chunk_hash.len() < 4
-        || !chunk_hash.bytes().all(|b| b.is_ascii_hexdigit())
+    if chunk_hash.len() != 64
+        || !chunk_hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(CoreError::InvalidArchive(format!(
             "invalid CDC chunk hash: {}",
@@ -357,6 +372,11 @@ pub fn cdc_create_snapshot_with_options(
     let vault_root = Path::new(vault_dir);
     fs::create_dir_all(vault_root.join("chunks"))?;
     fs::create_dir_all(vault_root.join("snapshots"))?;
+
+    // 在整次快照创建与落盘期间持有读锁，阻止 GC 在引用索引提交前删除新发布或已复用的块。
+    let _gc_read_guard = VAULT_GC_LOCK
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let planned =
         plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
@@ -569,8 +589,7 @@ fn commit_chunk_temp(temp_path: &Path, final_path: &Path) -> std::io::Result<boo
     }
     match fs::rename(temp_path, final_path) {
         Ok(()) => Ok(true),
-        // Windows rejects renaming over an existing destination. A writer in another process may
-        // have completed after our check; its complete chunk can be reused just like a local one.
+        // Windows 拒绝直接重命名覆盖已存在目标；若其他进程已完成同一内容块的落盘，则直接复用。
         Err(_) if final_path.try_exists()? => Ok(false),
         Err(error) => Err(error),
     }
@@ -594,7 +613,11 @@ pub fn cdc_restore_snapshot(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
-    let raw = fs::read(snapshot_path)?;
+    let raw = read_file_bounded(
+        Path::new(snapshot_path),
+        MAX_CDC_SNAPSHOT_BYTES,
+        "CDC snapshot",
+    )?;
     let text = String::from_utf8(raw)?;
     let snapshot: CdcSnapshot = serde_json::from_str(&text)?;
 
@@ -612,16 +635,13 @@ pub fn cdc_restore_snapshot(
         if safe_rel.as_os_str().is_empty() {
             continue;
         }
-        let dest_path = target_root.join(&safe_rel);
         if record.is_dir {
-            fs::create_dir_all(&dest_path)?;
+            ensure_dir_no_symlink(target_root, &safe_rel)?;
             continue;
         }
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
 
-        let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, File::create(&dest_path)?);
+        let file = create_file_no_symlink(target_root, &safe_rel)?;
+        let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
         for hash in &record.chunk_hashes {
             tracker.check_cancelled()?;
             let chunk_bytes = read_and_verify_chunk(vault_root, hash)?;
@@ -647,12 +667,13 @@ pub fn cdc_restore_snapshot(
     })
 }
 
-/// 读取并解压单个去重块文件，同时重新计算 BLAKE3 校验其未被静默损坏。
+/// 读取并解压单个去重块文件，严格限制解压体积并重新计算 BLAKE3 校验其未被损坏。
 pub(crate) fn read_and_verify_chunk(vault_root: &Path, chunk_hash: &str) -> CoreResult<Vec<u8>> {
     let cpath = chunk_file_path(vault_root, chunk_hash)?;
-    let compressed = fs::read(&cpath)?;
-    let raw = zstd::stream::decode_all(&compressed[..])
-        .map_err(|e| CoreError::InvalidArchive(format!("CDC chunk zstd decode failed: {}", e)))?;
+    let compressed = read_file_bounded(&cpath, MAX_CDC_COMPRESSED_CHUNK_BYTES, "CDC chunk")?;
+    let decoder = zstd::stream::read::Decoder::new(&compressed[..])
+        .map_err(|e| CoreError::InvalidArchive(format!("CDC chunk zstd init failed: {}", e)))?;
+    let raw = read_bounded(decoder, CDC_MAX_SIZE as u64, "CDC chunk decompressed")?;
     let actual = blake3::hash(&raw).to_hex().to_string();
     if !actual.eq_ignore_ascii_case(chunk_hash) {
         return Err(CoreError::ChecksumMismatch {
@@ -664,6 +685,9 @@ pub(crate) fn read_and_verify_chunk(vault_root: &Path, chunk_hash: &str) -> Core
 }
 
 /// 扫描并回收去重仓库中不再被 `keep_snapshot_paths` 引用的孤立分块文件。
+///
+/// 采用 fail-closed 策略：任意保留快照缺失、不可读、超限或 JSON 损坏时立即中止且不删除任何分块，
+/// 并通过 `VAULT_GC_LOCK` 写锁与 `CHUNK_PUBLISH_LOCK` 互斥串行，防止误删并发写入的活跃块。
 pub fn cdc_prune_vault(
     vault_dir: &str,
     keep_snapshot_paths: &[String],
@@ -671,14 +695,24 @@ pub fn cdc_prune_vault(
     if vault_dir.trim().is_empty() {
         return Err(CoreError::InvalidArgument("vault_dir must not be empty".into()));
     }
+    let _gc_write_guard = VAULT_GC_LOCK
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _publish_guard = CHUNK_PUBLISH_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     let vault_root = Path::new(vault_dir);
     let mut referenced: HashSet<String> = HashSet::new();
 
     for snap_path in keep_snapshot_paths {
-        if !Path::new(snap_path).exists() {
-            continue;
+        if snap_path.trim().is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "keep snapshot path must not be empty".into(),
+            ));
         }
-        let raw = fs::read(snap_path)?;
+        let path = Path::new(snap_path);
+        let raw = read_file_bounded(path, MAX_CDC_SNAPSHOT_BYTES, "CDC snapshot")?;
         let text = String::from_utf8(raw)?;
         let snap: CdcSnapshot = serde_json::from_str(&text)?;
         for file in snap.files {
@@ -696,12 +730,20 @@ pub fn cdc_prune_vault(
     if chunks_root.is_dir() {
         for shard_res in fs::read_dir(&chunks_root)? {
             let shard_path = shard_res?.path();
-            if !shard_path.is_dir() {
+            let shard_meta = match fs::symlink_metadata(&shard_path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if shard_meta.file_type().is_symlink() || !shard_meta.is_dir() {
                 continue;
             }
             for item_res in fs::read_dir(&shard_path)? {
                 let item_path = item_res?.path();
-                if !item_path.is_file() {
+                let item_meta = match fs::symlink_metadata(&item_path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if item_meta.file_type().is_symlink() || !item_meta.is_file() {
                     continue;
                 }
                 if item_path.extension().and_then(|e| e.to_str()) != Some("zst") {
@@ -715,7 +757,7 @@ pub fn cdc_prune_vault(
                 if referenced.contains(&stem) {
                     remaining_chunks = remaining_chunks.saturating_add(1);
                 } else {
-                    let sz = fs::metadata(&item_path).map(|m| m.len()).unwrap_or(0);
+                    let sz = item_meta.len();
                     if fs::remove_file(&item_path).is_ok() {
                         deleted_chunks = deleted_chunks.saturating_add(1);
                         reclaimed_bytes = reclaimed_bytes.saturating_add(sz);

@@ -1,5 +1,8 @@
 package io.cratebackup.app.ui.components
 
+import android.content.ClipData
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,9 +12,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material3.AlertDialog
@@ -20,14 +24,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -37,6 +43,10 @@ import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * 展示单次或历史备份批次中失败应用明细的通用弹窗。
@@ -57,8 +67,18 @@ fun BackupFailureDetailDialog(
     onDismiss: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
-    val clipboardManager = LocalClipboardManager.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    val clipboard = LocalClipboard.current
+    val coroutineScope = rememberCoroutineScope()
     var copied by remember(failures) { mutableStateOf(false) }
+
+    // 复制成功提示停留 2 秒后自动复原，便于用户继续再次复制。
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2000L)
+            copied = false
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -93,27 +113,43 @@ fun BackupFailureDetailDialog(
                         .heightIn(max = 380.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(
+                    itemsIndexed(
                         items = failures,
-                        key = { "${it.sessionId}|${it.appKey}|${it.createdAtEpochMs}" }
-                    ) { failure ->
-                        BackupFailureDetailRow(failure = failure)
+                        // 追加下标防止同一毫秒内重复重试相同应用时触发 LazyColumn 键冲突。
+                        key = { index, item -> "${item.sessionId}|${item.appKey}|${item.createdAtEpochMs}|$index" }
+                    ) { _, failure ->
+                        BackupFailureDetailRow(
+                            failure = failure,
+                            modifier = Modifier.animateItem(
+                                fadeInSpec = MotionTokens.floatSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+                                placementSpec = if (reducedMotion) snap() else MotionTokens.SmoothPlacementSpring,
+                                fadeOutSpec = MotionTokens.floatSpec(MotionTokens.DURATION_FAST, reducedMotion)
+                            )
+                        )
                     }
                 }
             }
         },
         dismissButton = {
             if (failures.isNotEmpty()) {
-                CartoonButton(
-                    text = if (copied) "已复制" else "复制明细",
-                    leadingIcon = Icons.Rounded.ContentCopy,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    onClick = {
-                        val report = BackupFailureDetails.formatFailureClipboardText(title, failures)
-                        clipboardManager.setText(AnnotatedString(report))
-                        copied = true
-                    }
-                )
+                AnimatedContent(
+                    targetState = copied,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                    label = "failureCopyButton"
+                ) { isCopied ->
+                    CartoonButton(
+                        text = if (isCopied) "已复制" else "复制明细",
+                        leadingIcon = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        containerColor = CrateColors.KraftPaperSurface,
+                        onClick = {
+                            val report = BackupFailureDetails.formatFailureClipboardText(title, failures)
+                            coroutineScope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(title, report)))
+                                copied = true
+                            }
+                        }
+                    )
+                }
             }
         },
         confirmButton = {
@@ -132,9 +168,13 @@ fun BackupFailureDetailDialog(
  * 严格使用 `errorContainer` / `onErrorContainer` 与主题边框语义色，避免硬编码浅色背景在深色模式下低对比。
  *
  * @param failure 单条备份失败记录。
+ * @param modifier 外部布局与列表动画修饰符。
  */
 @Composable
-private fun BackupFailureDetailRow(failure: BackupFailureRecord) {
+private fun BackupFailureDetailRow(
+    failure: BackupFailureRecord,
+    modifier: Modifier = Modifier
+) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
@@ -144,7 +184,7 @@ private fun BackupFailureDetailRow(failure: BackupFailureRecord) {
     }
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = scheme.errorContainer.copy(alpha = 0.56f),
         border = if (isMd3) null else BorderStroke(1.2.dp, semantics.borderColor)

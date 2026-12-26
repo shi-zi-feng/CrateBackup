@@ -1,8 +1,10 @@
 package io.cratebackup.app.extended
 
 import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -79,6 +81,46 @@ class UserFileManifestTest {
         val (restored, payload) = UserFileManifest.readFromBundle(bundle) {}.single()
         assertEquals(manifest, restored)
         assertEquals("旧", File(payload, "清单.txt").readText(Charsets.UTF_8))
+    }
+
+    /**
+     * 验证载荷目录中的文件符号链接或父目录符号链接在恢复前被拒绝，防止越界读取归档外文件。
+     */
+    @Test
+    fun rejectsSymlinkEntriesInsideBundleData() {
+        val outside = temporaryFolder.newFile("secret.txt").apply { writeText("机密", Charsets.UTF_8) }
+        val outsideDir = temporaryFolder.newFolder("outside_dir").also {
+            File(it, "nested.txt").writeText("机密", Charsets.UTF_8)
+        }
+        val bundleFileLink = temporaryFolder.newFolder("bundle_file_link")
+        val dataFileLink = File(bundleFileLink, "data").apply { mkdirs() }
+        val linkedFile = File(dataFileLink, "link.txt").toPath()
+        val symlinkSupported = runCatching {
+            Files.createSymbolicLink(linkedFile, outside.toPath())
+            true
+        }.getOrDefault(false)
+        assumeTrue("当前环境不支持创建符号链接", symlinkSupported)
+
+        val fileLinkManifest = UserFileManifest(origin, listOf(UserFileEntry("link.txt", "text/plain", outside.length())))
+        File(bundleFileLink, "manifest.json").writeText(fileLinkManifest.encode(), Charsets.UTF_8)
+        assertThrows(IllegalArgumentException::class.java) {
+            UserFileManifest.readFromBundle(bundleFileLink) {}
+        }
+
+        val bundleDirLink = temporaryFolder.newFolder("bundle_dir_link")
+        val dataDirLink = File(bundleDirLink, "data").apply { mkdirs() }
+        Files.createSymbolicLink(File(dataDirLink, "sub").toPath(), outsideDir.toPath())
+        val dirLinkManifest = UserFileManifest(
+            origin,
+            listOf(
+                UserFileEntry("sub", "vnd.android.document/directory", 0),
+                UserFileEntry("sub/nested.txt", "text/plain", File(outsideDir, "nested.txt").length())
+            )
+        )
+        File(bundleDirLink, "manifest.json").writeText(dirLinkManifest.encode(), Charsets.UTF_8)
+        assertThrows(IllegalArgumentException::class.java) {
+            UserFileManifest.readFromBundle(bundleDirLink) {}
+        }
     }
 
     /**

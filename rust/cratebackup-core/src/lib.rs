@@ -14,6 +14,7 @@ pub mod cdc_vault;
 pub mod cloud_protocols;
 pub mod crypto;
 pub mod error;
+pub(crate) mod fs_safe;
 pub mod ftp_client;
 pub mod incremental;
 pub mod jni_bridge;
@@ -46,9 +47,7 @@ mod tests {
     use crate::archive_browser::{archive_extract_file, archive_list_entries};
     use crate::benchmark::run_benchmark_suite;
     use crate::cdc_vault::{cdc_create_snapshot, cdc_prune_vault, cdc_restore_snapshot};
-    use crate::cloud_protocols::loopback_servers::{
-        LoopbackSftpServer, LoopbackSmbServer, LoopbackWebDavServer,
-    };
+    use crate::cloud_protocols::loopback_servers::LoopbackWebDavServer;
     use crate::cloud_protocols::{
         cloud_download, cloud_test_connection, cloud_upload, save_resume_checkpoint,
         ResumeCheckpoint,
@@ -839,13 +838,13 @@ mod tests {
             payload
         );
 
-        // 2. 错误配对码必须拒绝
+        // 2. 错误配对码必须拒绝（接收端保持监听直至超时，超时后返回 AuthFailed）
         let listener2 = TcpListener::bind("127.0.0.1:0").expect("bind lan 2");
         let port2 = listener2.local_addr().unwrap().port();
         let recv_dir_str2 = recv_dir.to_string_lossy().to_string();
         let handle2 = thread::spawn(move || {
             let mut noop = NoopProgressCallback;
-            lan_receive_on_listener(listener2, "CORRECT-CODE", &recv_dir_str2, 5_000, "", &mut noop)
+            lan_receive_on_listener(listener2, "CORRECT-CODE", &recv_dir_str2, 400, "", &mut noop)
         });
         let send_err = lan_send_file(
             "127.0.0.1",
@@ -864,6 +863,38 @@ mod tests {
         assert!(matches!(send_err, CoreError::AuthFailed(_) | CoreError::Io(_)));
         assert!(matches!(recv_err, CoreError::AuthFailed(_)));
         assert!(!recv_dir.join("should_not_save.cbak").exists());
+
+        // 3. 单次错误配对码探测不得终止接收端，后续合法发送端仍可完成传输
+        let listener3 = TcpListener::bind("127.0.0.1:0").expect("bind lan 3");
+        let port3 = listener3.local_addr().unwrap().port();
+        let recv_dir_str3 = recv_dir.to_string_lossy().to_string();
+        let handle3 = thread::spawn(move || {
+            let mut noop = NoopProgressCallback;
+            lan_receive_on_listener(listener3, "GOOD-CODE", &recv_dir_str3, 5_000, "", &mut noop)
+        });
+        let _ = lan_send_file(
+            "127.0.0.1",
+            port3,
+            "BAD-PROBE",
+            &src_file.to_string_lossy(),
+            "probe.cbak",
+            "",
+            &mut noop,
+        )
+        .expect_err("bad probe rejected");
+        let sent3 = lan_send_file(
+            "127.0.0.1",
+            port3,
+            "GOOD-CODE",
+            &src_file.to_string_lossy(),
+            "after_probe.cbak",
+            "",
+            &mut noop,
+        )
+        .expect("valid sender after bogus probe must succeed");
+        let recv3 = handle3.join().expect("join recv 3").expect("receiver stays alive");
+        assert_eq!(sent3.blake3, recv3.blake3);
+        assert_eq!(fs::read(recv_dir.join("after_probe.cbak")).unwrap(), payload);
     }
 
     /// 验证 `CBL2` 4 路并行分片协议在 >= 4 MiB 大文件（8 MiB）上的高吞吐并发传输、
@@ -1122,11 +1153,11 @@ mod tests {
         );
     }
 
-    /// 验证 WebDAV、SFTP v3、SMB2 回环服务端的连通性测试、上传/下载以及 `.resume.json` 断点续传。
+    /// 验证 WebDAV 回环服务端断点续传与下载完整性，以及明文 SFTP/SMB2 已 fail-closed 停用。
     ///
-    /// 回归风险：断点偏移计算错误导致文件错位、续传后未清理 `.resume.json` 或协议帧编码不兼容。
+    /// 回归风险：断点偏移计算错误导致文件错位、续传后未清理 `.resume.json` 或明文 SFTP/SMB2 被误放行。
     #[test]
-    fn test_cloud_protocols_webdav_sftp_smb_and_resume_checkpoint() {
+    fn test_cloud_protocols_webdav_resume_and_disabled_plaintext_protocols() {
         let temp = TempDir::new().expect("tempdir");
         let src_file = temp.path().join("cloud_payload.cbak");
         let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 13 + 7) % 251) as u8).collect();
@@ -1196,85 +1227,25 @@ mod tests {
         assert_eq!(dav_down.blake3.as_deref(), Some(expected_hash.as_str()));
         assert_eq!(fs::read(&dav_out).unwrap(), payload);
 
-        // 2. SFTP v3 连通性 + 上传 + 下载
-        let sftp = LoopbackSftpServer::start(temp.path().join("sftp_srv"));
-        assert!(cloud_test_connection("sftp", "127.0.0.1", sftp.port, "u", "p", "/CrateBackup", false)
-            .expect("sftp test")
-            .ok);
-        let sftp_up = cloud_upload(
-            "sftp",
-            "127.0.0.1",
-            sftp.port,
-            "u",
-            "p",
-            "/CrateBackup",
-            false,
-            &src_file.to_string_lossy(),
-            "sftp.cbak",
-            "",
-            "",
-            &mut noop,
-        )
-        .expect("sftp upload");
-        assert_eq!(sftp_up.blake3.as_deref(), Some(expected_hash.as_str()));
-        let sftp_out = temp.path().join("sftp_down.cbak");
-        let sftp_down = cloud_download(
-            "sftp",
-            "127.0.0.1",
-            sftp.port,
-            "u",
-            "p",
-            "/CrateBackup",
-            false,
-            "sftp.cbak",
-            &sftp_out.to_string_lossy(),
-            "",
-            "",
-            &mut noop,
-        )
-        .expect("sftp download");
-        assert_eq!(sftp_down.blake3.as_deref(), Some(expected_hash.as_str()));
-        assert_eq!(fs::read(&sftp_out).unwrap(), payload);
-
-        // 3. SMB2 连通性 + 上传 + 下载
-        let smb = LoopbackSmbServer::start(temp.path().join("smb_srv"));
-        assert!(cloud_test_connection("smb", "127.0.0.1", smb.port, "u", "p", "/CrateBackup", false)
-            .expect("smb test")
-            .ok);
-        let smb_up = cloud_upload(
-            "smb",
-            "127.0.0.1",
-            smb.port,
-            "u",
-            "p",
-            "/CrateBackup",
-            false,
-            &src_file.to_string_lossy(),
-            "smb.cbak",
-            "",
-            "",
-            &mut noop,
-        )
-        .expect("smb upload");
-        assert_eq!(smb_up.blake3.as_deref(), Some(expected_hash.as_str()));
-        let smb_out = temp.path().join("smb_down.cbak");
-        let smb_down = cloud_download(
-            "smb",
-            "127.0.0.1",
-            smb.port,
-            "u",
-            "p",
-            "/CrateBackup",
-            false,
-            "smb.cbak",
-            &smb_out.to_string_lossy(),
-            "",
-            "",
-            &mut noop,
-        )
-        .expect("smb download");
-        assert_eq!(smb_down.blake3.as_deref(), Some(expected_hash.as_str()));
-        assert_eq!(fs::read(&smb_out).unwrap(), payload);
+        // 2. 明文 SFTP 与 SMB2 在测试/上传/下载三个入口均必须 fail-closed
+        assert!(cloud_test_connection("sftp", "127.0.0.1", 22, "u", "p", "/CrateBackup", false).is_err());
+        assert!(cloud_upload(
+            "sftp", "127.0.0.1", 22, "u", "p", "/CrateBackup", false,
+            &src_file.to_string_lossy(), "sftp.cbak", "", "", &mut noop
+        ).is_err());
+        assert!(cloud_download(
+            "sftp", "127.0.0.1", 22, "u", "p", "/CrateBackup", false,
+            "sftp.cbak", &temp.path().join("sftp.cbak").to_string_lossy(), "", "", &mut noop
+        ).is_err());
+        assert!(cloud_test_connection("smb", "127.0.0.1", 445, "u", "p", "/CrateBackup", false).is_err());
+        assert!(cloud_upload(
+            "smb", "127.0.0.1", 445, "u", "p", "/CrateBackup", false,
+            &src_file.to_string_lossy(), "smb.cbak", "", "", &mut noop
+        ).is_err());
+        assert!(cloud_download(
+            "smb", "127.0.0.1", 445, "u", "p", "/CrateBackup", false,
+            "smb.cbak", &temp.path().join("smb.cbak").to_string_lossy(), "", "", &mut noop
+        ).is_err());
     }
 
     /// 验证 `CBL2` 4 路并行局域网传输支持基于 `.resume.json` 跳过已验证条带并完成最终校验。
@@ -1741,6 +1712,209 @@ mod tests {
             fs::read(video_restore.join("extended/gallery/videos/DCIM/Camera/VID_001.mp4"))
                 .unwrap(),
             b"mp4-bytes"
+        );
+    }
+
+    /// 验证 `cdc_prune_vault` 在保留快照缺失或不可读时 fail-closed，绝不误删仓库中的活跃分块。
+    #[test]
+    fn test_cdc_prune_vault_fails_closed_on_missing_keep_snapshot() {
+        let temp = TempDir::new().expect("tempdir");
+        let vault = temp.path().join("cdc_vault_guard");
+        let src_dir = temp.path().join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::write(src_dir.join("data.bin"), vec![0x42u8; 300 * 1024]).expect("write data");
+
+        let mut noop = NoopProgressCallback;
+        let snap = cdc_create_snapshot(
+            &vault.to_string_lossy(),
+            r#"{"ver":1}"#,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data".to_string()],
+            3,
+            "",
+            &mut noop,
+        )
+        .expect("create snap");
+        let snap_path = snap.snapshot_path.unwrap();
+        let missing_snap = temp.path().join("missing_snapshot.json");
+
+        assert!(cdc_prune_vault(
+            &vault.to_string_lossy(),
+            &[snap_path.clone(), missing_snap.to_string_lossy().to_string()],
+        )
+        .is_err());
+
+        // 确认失败后活跃分块完好无损，快照仍可完整恢复
+        let restored = cdc_restore_snapshot(
+            &vault.to_string_lossy(),
+            &snap_path,
+            &temp.path().join("restored").to_string_lossy(),
+            "",
+            &mut noop,
+        )
+        .expect("chunks must remain intact after failed prune");
+        assert!(restored.ok);
+    }
+
+    /// 验证 `archive_extract_file` 拒绝符号链接等非普通文件 tar 条目，避免静默产出空文件。
+    #[test]
+    fn test_archive_extract_rejects_non_file_symlink_entry() {
+        use crate::crypto::ArchiveHeader;
+        let temp = TempDir::new().expect("tempdir");
+        let archive_path = temp.path().join("symlink_entry.cbak");
+
+        let mut file = fs::File::create(&archive_path).expect("create cbak");
+        ArchiveHeader::plain().write_to(&mut file).expect("write header");
+        let enc = zstd::stream::write::Encoder::new(file, 1).expect("zstd");
+        let mut tar = tar::Builder::new(enc);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        tar.append_link(&mut header, "data/link", "/etc/passwd")
+            .expect("append symlink");
+        let enc = tar.into_inner().expect("finish tar");
+        enc.finish().expect("finish zstd");
+
+        let out_file = temp.path().join("out_link");
+        let err = archive_extract_file(
+            &archive_path.to_string_lossy(),
+            "data/link",
+            &out_file.to_string_lossy(),
+            None,
+        )
+        .expect_err("symlink entry must be rejected");
+        assert!(err.to_string().contains("not a regular file"));
+        assert!(!out_file.exists());
+    }
+
+    /// 验证 `fs_safe` 防符号链接逃逸辅助函数在创建文件与删除文件时均不会穿透至外部目录。
+    #[test]
+    fn test_fs_safe_blocks_symlink_escape() {
+        use crate::fs_safe::{create_file_no_symlink, ensure_dir_no_symlink, remove_file_no_symlink};
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("restore_root");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("secret.txt");
+        fs::write(&victim, b"keep-me").unwrap();
+
+        #[cfg(unix)]
+        let linked = {
+            std::os::unix::fs::symlink(&outside, root.join("link_dir")).unwrap();
+            std::os::unix::fs::symlink(&victim, root.join("link_file")).unwrap();
+            true
+        };
+        #[cfg(windows)]
+        let linked = {
+            std::os::windows::fs::symlink_dir(&outside, root.join("link_dir")).is_ok()
+                && std::os::windows::fs::symlink_file(&victim, root.join("link_file")).is_ok()
+        };
+
+        if linked {
+            assert!(ensure_dir_no_symlink(&root, Path::new("link_dir/sub")).is_err());
+            assert!(create_file_no_symlink(&root, Path::new("link_dir/escape.txt")).is_err());
+            assert!(create_file_no_symlink(&root, Path::new("link_file")).is_err());
+            assert!(remove_file_no_symlink(&root, Path::new("link_dir/secret.txt")).is_err());
+            assert_eq!(remove_file_no_symlink(&root, Path::new("link_file")).unwrap(), false);
+            assert_eq!(fs::read(&victim).unwrap(), b"keep-me");
+            assert!(!outside.join("escape.txt").exists());
+        }
+        // 正常相对路径仍可创建、写入与删除
+        let mut f = create_file_no_symlink(&root, Path::new("safe/ok.txt")).unwrap();
+        f.write_all(b"ok").unwrap();
+        drop(f);
+        assert_eq!(fs::read(root.join("safe/ok.txt")).unwrap(), b"ok");
+        assert!(remove_file_no_symlink(&root, Path::new("safe/ok.txt")).unwrap());
+        assert!(!root.join("safe/ok.txt").exists());
+    }
+
+    /// 验证 `append_file_with_progress` 在文件瞬时消失时返回 `Ok(false)` 而非伪装写入成功。
+    #[test]
+    fn test_append_file_with_progress_returns_false_on_missing() {
+        use crate::archive::append_file_with_progress;
+        use crate::progress::ProgressTracker;
+        let temp = TempDir::new().expect("tempdir");
+        let missing = temp.path().join("gone.tmp");
+        let mut tar = tar::Builder::new(Vec::<u8>::new());
+        let mut buf = vec![0u8; 4096];
+        let mut noop = NoopProgressCallback;
+        let mut tracker = ProgressTracker::new(0, CancelChecker::new(""), &mut noop);
+        let written = append_file_with_progress(
+            &mut tar,
+            &missing,
+            "data/gone.tmp",
+            100,
+            &mut buf,
+            &mut tracker,
+        )
+        .expect("missing ephemeral file should be skipped cleanly");
+        assert!(!written);
+    }
+
+    /// 验证加密归档在读取 `manifest.json` 阶段使用错误口令时保留 `AuthFailed` 错误语义（不被抹平为 `Io`）。
+    ///
+    /// 回归风险：有界读取包装若提前转成 `CoreError::Io`，会导致 UI 无法提示口令错误而显示通用 I/O 失败。
+    #[test]
+    fn test_encrypted_manifest_wrong_passphrase_returns_auth_failed() {
+        let temp = TempDir::new().expect("tempdir");
+        let src_dir = temp.path().join("src");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        // 构造较大 manifest（> 256 KiB）确保 AEAD 首帧解密触发于读取 manifest.json 期间而非头部
+        let padding = "x".repeat(300 * 1024);
+        let big_manifest = format!(r#"{{"package":"io.cratebackup.auth","pad":"{padding}"}}"#);
+        fs::write(src_dir.join("note.txt"), b"hello").expect("write note");
+
+        let archive_path = temp.path().join("big_manifest_enc.cbak");
+        let idx_path = temp.path().join("big_manifest.index.json");
+        let mut noop = NoopProgressCallback;
+        create_incremental_backup(
+            &big_manifest,
+            &[src_dir.to_string_lossy().to_string()],
+            &["data".to_string()],
+            None,
+            &archive_path.to_string_lossy(),
+            &idx_path.to_string_lossy(),
+            1,
+            Some("right-pass"),
+            "",
+            &mut noop,
+        )
+        .expect("create encrypted archive with large manifest");
+
+        let verify_err = verify_archive(&archive_path.to_string_lossy(), None, Some("wrong-pass"))
+            .expect_err("verify with wrong passphrase must fail");
+        assert!(
+            matches!(verify_err, CoreError::AuthFailed(_)),
+            "expected AuthFailed from verify_archive, got {verify_err:?}"
+        );
+
+        let restore_err = restore_backup(
+            &archive_path.to_string_lossy(),
+            &temp.path().join("out_full").to_string_lossy(),
+            Some("wrong-pass"),
+            "",
+            &mut noop,
+        )
+        .expect_err("restore with wrong passphrase must fail");
+        assert!(
+            matches!(restore_err, CoreError::AuthFailed(_)),
+            "expected AuthFailed from restore_backup, got {restore_err:?}"
+        );
+
+        let inc_err = restore_incremental_chain(
+            &[archive_path.to_string_lossy().to_string()],
+            &temp.path().join("out_inc").to_string_lossy(),
+            Some("wrong-pass"),
+            "",
+            &mut noop,
+        )
+        .expect_err("incremental restore with wrong passphrase must fail");
+        assert!(
+            matches!(inc_err, CoreError::AuthFailed(_)),
+            "expected AuthFailed from restore_incremental_chain, got {inc_err:?}"
         );
     }
 

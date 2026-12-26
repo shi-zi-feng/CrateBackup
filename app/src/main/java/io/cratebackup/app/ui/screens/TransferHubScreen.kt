@@ -1,12 +1,26 @@
 package io.cratebackup.app.ui.screens
 
 import android.Manifest
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -62,6 +76,7 @@ import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -76,13 +91,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -116,12 +137,171 @@ import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.QrCameraScannerDialog
 import io.cratebackup.app.ui.components.formatBytes
-import io.cratebackup.app.ui.components.formatSpeed
 import io.cratebackup.app.ui.components.formatTimestamp
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** 日志标签，用于诊断选图二维码解码失败等传输页异常。 */
+private const val TRANSFER_HUB_TAG = "CrateBackup.TransferHub"
+
+/** 相册二维码图片解码采样目标长边（像素），兼顾识别清晰度与防 OOM。 */
+private const val MAX_QR_SAMPLE_EDGE_PX = 1280
+
+/** 退出动画结束后延迟回收二维码位图的额外安全缓冲（毫秒），避免渲染线程读到已回收位图。 */
+private const val QR_RECYCLE_GRACE_MS = 100L
+
+/** 字符串集合的 `rememberSaveable` 序列化器，保证旋转或进程重建后选择状态不丢失。 */
+private val StringSetSaver: Saver<Set<String>, ArrayList<String>> = Saver(
+    save = { ArrayList(it) },
+    restore = { it.toSet() }
+)
+
+/**
+ * 云端远程协议的页面草稿快照，按协议独立保留编辑内容，避免切换标签时互相覆盖或误改已保存配置。
+ */
+private data class CloudProtocolDraft(
+    val host: String,
+    val port: String,
+    val username: String,
+    val password: String,
+    val remotePath: String,
+    val useTls: Boolean
+) {
+    /**
+     * 将当前协议草稿转换为不可变 [CloudRemoteConfig] 模型。
+     *
+     * @param protocol 当前编辑的目标协议。
+     * @return 去除首尾空白并回退默认端口与路径后的配置快照。
+     */
+    fun toConfig(protocol: CloudProtocol): CloudRemoteConfig = CloudRemoteConfig(
+        protocol = protocol,
+        host = host.trim(),
+        port = port.toIntOrNull() ?: protocol.defaultPort,
+        username = username.trim(),
+        password = password,
+        remotePath = remotePath.trim().ifBlank { "/CrateBackup" },
+        useTls = useTls
+    )
+
+    companion object {
+        /**
+         * 基于持久化 [CloudRemoteConfig] 创建页面草稿对象。
+         *
+         * @param config 已保存的云端配置。
+         * @return 对应的表单草稿快照。
+         */
+        fun fromConfig(config: CloudRemoteConfig): CloudProtocolDraft = CloudProtocolDraft(
+            host = config.host,
+            port = config.port.toString(),
+            username = config.username,
+            password = config.password,
+            remotePath = config.remotePath,
+            useTls = config.useTls
+        )
+    }
+}
+
+/**
+ * 计算图片解码所需的 2 的幂次采样率，避免大图直接解码引发主线程卡顿或 OOM。
+ *
+ * @param width 原始图片宽度（像素）。
+ * @param height 原始图片高度（像素）。
+ * @param maxEdgePx 期望的目标长边基准（像素）。
+ * @return 不小于 1 的 `inSampleSize` 采样系数。
+ */
+private fun calculateQrInSampleSize(
+    width: Int,
+    height: Int,
+    maxEdgePx: Int = MAX_QR_SAMPLE_EDGE_PX
+): Int {
+    var sampleSize = 1
+    val maxEdge = maxOf(width, height)
+    while (maxEdge / (sampleSize * 2) >= maxEdgePx) {
+        sampleSize *= 2
+    }
+    return sampleSize
+}
+
+/**
+ * 在后台线程安全读取并采样解码相册中的二维码图片，解码完成后立即回收临时位图。
+ *
+ * @param context Android 上下文，用于访问 `ContentResolver`。
+ * @param uri 用户选中的图片 URI。
+ * @return 成功返回识别到的文本（未检出二维码时为 `null`）；读取或解码异常时返回失败结果。
+ */
+private fun decodeQrTextFromUri(context: Context, uri: Uri): Result<String?> {
+    return try {
+        val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val boundsOpened = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOptions)
+            true
+        } ?: false
+        if (!boundsOpened || boundsOptions.outWidth <= 0 || boundsOptions.outHeight <= 0) {
+            Log.w(TRANSFER_HUB_TAG, "读取二维码图片尺寸失败: w=${boundsOptions.outWidth}, h=${boundsOptions.outHeight}")
+            return Result.failure(IllegalStateException("无法读取图片尺寸"))
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = calculateQrInSampleSize(boundsOptions.outWidth, boundsOptions.outHeight)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOptions)
+        } ?: run {
+            Log.w(TRANSFER_HUB_TAG, "解码二维码图片返回空位图")
+            return Result.failure(IllegalStateException("无法解码图片内容"))
+        }
+
+        val decoded = try {
+            QrCodeHelper.decodeQrFromBitmap(bitmap)
+        } finally {
+            recycleBitmapSafely(bitmap)
+        }
+        Result.success(decoded)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        // 仅记录异常类型与原因，不输出 URI 明文或配对码等敏感载荷。
+        Log.w(TRANSFER_HUB_TAG, "相册二维码识别异常: ${e.javaClass.simpleName}: ${e.message}")
+        Result.failure(e)
+    }
+}
+
+/**
+ * 安全回收非空且尚未回收的 [Bitmap]，避免重复回收异常影响主流程。
+ *
+ * @param bitmap 待回收位图，允许为空。
+ */
+private fun recycleBitmapSafely(bitmap: Bitmap?) {
+    if (bitmap != null && !bitmap.isRecycled) {
+        runCatching { bitmap.recycle() }
+    }
+}
+
+/**
+ * 延迟至离场帧绘制完成后回收二维码位图，兼顾内存释放与防止 HWUI 读取已回收内存。
+ *
+ * @param bitmap 待回收的二维码位图。
+ */
+private fun scheduleBitmapRecycle(bitmap: Bitmap) {
+    val delayMs = MotionTokens.DURATION_STANDARD.toLong() + QR_RECYCLE_GRACE_MS
+    val scheduled = runCatching {
+        Handler(Looper.getMainLooper()).postDelayed({ recycleBitmapSafely(bitmap) }, delayMs)
+    }.getOrDefault(false)
+    if (!scheduled) {
+        recycleBitmapSafely(bitmap)
+    }
+}
 
 /**
  * 传输归档两步选择器内部状态枚举。
@@ -199,33 +379,50 @@ fun TransferHubScreen(
     onDownloadFromCloud: (String) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotionEnabled()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val tabs = listOf("局域网一键换机", "云端 / NAS")
+    val lanScrollState = rememberScrollState()
+    val remoteScrollState = rememberScrollState()
 
-    // 两步式传输归档选择器状态（LAN 与 FTP 共享当前选择，清晰展示已选批次与多选应用）。
+    // 两步式传输归档选择器状态（使用 rememberSaveable 与批次标签/日期保持生命周期同步）。
     var pickerStep by rememberSaveable { mutableStateOf(TransferPickerStep.CLOSED) }
     var browsingSessionId by rememberSaveable { mutableStateOf<String?>(null) }
-    var draftSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var draftSelectedIds by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf(emptySet())
+    }
 
     var confirmedSessionLabel by rememberSaveable { mutableStateOf("") }
     var confirmedSessionDate by rememberSaveable { mutableStateOf("") }
-    var confirmedArchiveIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmedArchiveIds by rememberSaveable(stateSaver = StringSetSaver) {
+        mutableStateOf(emptySet())
+    }
 
     val confirmedArchives = remember(uiState.archives, confirmedArchiveIds) {
         uiState.archives.filter { it.id in confirmedArchiveIds }
     }
 
     // 选择器开启时拦截返回键，逐级回退（选应用 -> 选批次 -> 主传输页）。
-    if (pickerStep != TransferPickerStep.CLOSED) {
-        BackHandler {
-            pickerStep = when (pickerStep) {
-                TransferPickerStep.PICK_APPS -> TransferPickerStep.PICK_SESSION
-                TransferPickerStep.PICK_SESSION -> TransferPickerStep.CLOSED
-                TransferPickerStep.CLOSED -> TransferPickerStep.CLOSED
-            }
+    BackHandler(enabled = pickerStep != TransferPickerStep.CLOSED) {
+        pickerStep = when (pickerStep) {
+            TransferPickerStep.PICK_APPS -> TransferPickerStep.PICK_SESSION
+            TransferPickerStep.PICK_SESSION -> TransferPickerStep.CLOSED
+            TransferPickerStep.CLOSED -> TransferPickerStep.CLOSED
         }
+    }
 
-        when (pickerStep) {
+    AnimatedContent(
+        targetState = pickerStep,
+        modifier = Modifier.fillMaxSize(),
+        transitionSpec = {
+            MotionTokens.directionalHorizontalSlideSpec(
+                forward = targetState.ordinal >= initialState.ordinal,
+                reducedMotion = reducedMotion
+            )
+        },
+        label = "transferPickerStep"
+    ) { step ->
+        when (step) {
             TransferPickerStep.PICK_SESSION -> {
                 TransferSessionPickerView(
                     sessions = uiState.backupSessions,
@@ -240,9 +437,22 @@ fun TransferHubScreen(
             }
 
             TransferPickerStep.PICK_APPS -> {
-                val activeSession = uiState.backupSessions.firstOrNull { it.sessionId == browsingSessionId }
+                val activeSession = remember(uiState.backupSessions, browsingSessionId) {
+                    uiState.backupSessions.firstOrNull { it.sessionId == browsingSessionId }
+                }
+                val isSessionMissing = activeSession == null
+                // 禁止在组合阶段直接回写状态，改为副作用安全回退至批次选择页。
+                LaunchedEffect(browsingSessionId, isSessionMissing) {
+                    if (isSessionMissing && pickerStep == TransferPickerStep.PICK_APPS) {
+                        pickerStep = TransferPickerStep.PICK_SESSION
+                    }
+                }
                 if (activeSession == null) {
-                    pickerStep = TransferPickerStep.PICK_SESSION
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(scheme.background)
+                    )
                 } else {
                     TransferAppPickerView(
                         session = activeSession,
@@ -271,124 +481,137 @@ fun TransferHubScreen(
                 }
             }
 
-            TransferPickerStep.CLOSED -> Unit
-        }
-        return
-    }
+            TransferPickerStep.CLOSED -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(scheme.background)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                ) {
+                    // 顶部标题栏。
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "返回",
+                                tint = scheme.onBackground
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "局域网与云端传输",
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    color = scheme.onBackground,
+                                    fontWeight = FontWeight.Black
+                                )
+                            )
+                            Text(
+                                text = "扫码一键换机 · WebDAV / SFTP / SMB / FTP 断点续传",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(scheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-    ) {
-        // 顶部标题栏。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onNavigateBack) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "返回",
-                    tint = scheme.onBackground
-                )
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "局域网与云端传输",
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        color = scheme.onBackground,
-                        fontWeight = FontWeight.Black
-                    )
-                )
-                Text(
-                    text = "扫码一键换机 · WebDAV / SFTP / SMB / FTP 断点续传",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onSurfaceVariant
-                )
-            }
-        }
+                    // 双段式顶部分段选择器（局域网互传 / 云端 / NAS）。
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        tabs.forEachIndexed { index, label ->
+                            val active = selectedTab == index
+                            CartoonButton(
+                                text = label,
+                                containerColor = if (active) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { selectedTab = index }
+                            )
+                        }
+                    }
 
-        // 双段式顶部分段选择器（局域网互传 / FTP 备份）。
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            tabs.forEachIndexed { index, label ->
-                val active = selectedTab == index
-                CartoonButton(
-                    text = label,
-                    containerColor = if (active) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                    modifier = Modifier.weight(1f),
-                    shadowOffset = 2.dp,
-                    onClick = { selectedTab = index }
-                )
+                    // 分段内容区：独立保存两个标签的滚动位置并启用方向性滑动过渡。
+                    AnimatedContent(
+                        targetState = selectedTab,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        transitionSpec = {
+                            MotionTokens.directionalHorizontalSlideSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "transferHubTab"
+                    ) { tab ->
+                        val tabScrollState = if (tab == 0) lanScrollState else remoteScrollState
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(tabScrollState)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (tab == 0) {
+                                LanTransferTabContent(
+                                    uiState = uiState,
+                                    confirmedSessionDate = confirmedSessionDate,
+                                    confirmedSessionLabel = confirmedSessionLabel,
+                                    confirmedArchives = confirmedArchives,
+                                    onOpenPicker = { pickerStep = TransferPickerStep.PICK_SESSION },
+                                    onStartLanScan = onStartLanScan,
+                                    onStopLanScan = onStopLanScan,
+                                    onStartLanReceiver = onStartLanReceiver,
+                                    onStopLanReceiver = onStopLanReceiver,
+                                    onPinLanPeer = onPinLanPeer,
+                                    onUnpinLanPeer = onUnpinLanPeer,
+                                    onProbeLanPeer = onProbeLanPeer,
+                                    onUpdateLanTargetHost = onUpdateLanTargetHost,
+                                    onUpdateLanTargetPort = onUpdateLanTargetPort,
+                                    onUpdateLanTargetPairingCode = onUpdateLanTargetPairingCode,
+                                    onClearLanTargetPairingCode = onClearLanTargetPairingCode,
+                                    onRegenerateLanPairingCode = onRegenerateLanPairingCode,
+                                    onUpdateAllowDirectLan = onUpdateAllowDirectLan,
+                                    onUpdateWifiDirectEnabled = onUpdateWifiDirectEnabled,
+                                    onCreateWifiDirectGroup = onCreateWifiDirectGroup,
+                                    onDiscoverWifiDirectPeers = onDiscoverWifiDirectPeers,
+                                    onConnectWifiDirectPeer = onConnectWifiDirectPeer,
+                                    onSendArchivesToLanPeer = onSendArchivesToLanPeer,
+                                    onCancelLanSend = onCancelLanSend,
+                                    onLocalNetworkPermissionDenied = onLocalNetworkPermissionDenied,
+                                    onGenerateLanQr = onGenerateLanQr,
+                                    onHandleScannedQr = onHandleScannedQr
+                                )
+                            } else {
+                                RemoteCloudAndFtpTabContent(
+                                    uiState = uiState,
+                                    confirmedSessionDate = confirmedSessionDate,
+                                    confirmedSessionLabel = confirmedSessionLabel,
+                                    confirmedArchives = confirmedArchives,
+                                    onOpenPicker = { pickerStep = TransferPickerStep.PICK_SESSION },
+                                    onUpdateFtpConfig = onUpdateFtpConfig,
+                                    onTestFtpConnection = onTestFtpConnection,
+                                    onUploadArchivesToFtp = onUploadArchivesToFtp,
+                                    onDownloadFromFtp = onDownloadFromFtp,
+                                    onUpdateCloudConfig = onUpdateCloudConfig,
+                                    onTestCloudConnection = onTestCloudConnection,
+                                    onUploadArchivesToCloud = onUploadArchivesToCloud,
+                                    onDownloadFromCloud = onDownloadFromCloud
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+                    }
+                }
             }
-        }
-
-        // 分段内容区。
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (selectedTab == 0) {
-                LanTransferTabContent(
-                    uiState = uiState,
-                    confirmedSessionDate = confirmedSessionDate,
-                    confirmedSessionLabel = confirmedSessionLabel,
-                    confirmedArchives = confirmedArchives,
-                    onOpenPicker = { pickerStep = TransferPickerStep.PICK_SESSION },
-                    onStartLanScan = onStartLanScan,
-                    onStopLanScan = onStopLanScan,
-                    onStartLanReceiver = onStartLanReceiver,
-                    onStopLanReceiver = onStopLanReceiver,
-                    onPinLanPeer = onPinLanPeer,
-                    onUnpinLanPeer = onUnpinLanPeer,
-                    onProbeLanPeer = onProbeLanPeer,
-                    onUpdateLanTargetHost = onUpdateLanTargetHost,
-                    onUpdateLanTargetPort = onUpdateLanTargetPort,
-                    onUpdateLanTargetPairingCode = onUpdateLanTargetPairingCode,
-                    onClearLanTargetPairingCode = onClearLanTargetPairingCode,
-                    onRegenerateLanPairingCode = onRegenerateLanPairingCode,
-                    onUpdateAllowDirectLan = onUpdateAllowDirectLan,
-                    onUpdateWifiDirectEnabled = onUpdateWifiDirectEnabled,
-                    onCreateWifiDirectGroup = onCreateWifiDirectGroup,
-                    onDiscoverWifiDirectPeers = onDiscoverWifiDirectPeers,
-                    onConnectWifiDirectPeer = onConnectWifiDirectPeer,
-                    onSendArchivesToLanPeer = onSendArchivesToLanPeer,
-                    onCancelLanSend = onCancelLanSend,
-                    onLocalNetworkPermissionDenied = onLocalNetworkPermissionDenied,
-                    onGenerateLanQr = onGenerateLanQr,
-                    onHandleScannedQr = onHandleScannedQr
-                )
-            } else {
-                RemoteCloudAndFtpTabContent(
-                    uiState = uiState,
-                    confirmedSessionDate = confirmedSessionDate,
-                    confirmedSessionLabel = confirmedSessionLabel,
-                    confirmedArchives = confirmedArchives,
-                    onOpenPicker = { pickerStep = TransferPickerStep.PICK_SESSION },
-                    onUpdateFtpConfig = onUpdateFtpConfig,
-                    onTestFtpConnection = onTestFtpConnection,
-                    onUploadArchivesToFtp = onUploadArchivesToFtp,
-                    onDownloadFromFtp = onDownloadFromFtp,
-                    onUpdateCloudConfig = onUpdateCloudConfig,
-                    onTestCloudConnection = onTestCloudConnection,
-                    onUploadArchivesToCloud = onUploadArchivesToCloud,
-                    onDownloadFromCloud = onDownloadFromCloud
-                )
-            }
-            Spacer(modifier = Modifier.height(10.dp))
         }
     }
 }
@@ -571,6 +794,7 @@ private fun TransferAppPickerView(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
 
     val selectedCount = session.archives.count { it.id in selectedIds }
     val selectedBytes = session.archives
@@ -652,17 +876,49 @@ private fun TransferAppPickerView(
             items(items = session.archives, key = { it.id }) { archive ->
                 val checked = archive.id in selectedIds
                 val shape = RoundedCornerShape(if (isMd3) 16.dp else 14.dp)
+                val rowColorSpec = MotionTokens.colorSpec(
+                    durationMillis = MotionTokens.DURATION_FAST,
+                    reducedMotion = reducedMotion
+                )
+                val rowBg by animateColorAsState(
+                    targetValue = if (checked) {
+                        scheme.primaryContainer.copy(alpha = 0.45f)
+                    } else {
+                        scheme.surfaceContainerLow
+                    },
+                    animationSpec = rowColorSpec,
+                    label = "pickerRowBg"
+                )
+                val rowBorderColor by animateColorAsState(
+                    targetValue = if (isMd3) {
+                        if (checked) scheme.primary.copy(alpha = 0.6f) else Color.Transparent
+                    } else {
+                        semantics.borderColor
+                    },
+                    animationSpec = rowColorSpec,
+                    label = "pickerRowBorder"
+                )
+                val checkboxBg by animateColorAsState(
+                    targetValue = if (checked) semantics.accentContainer else scheme.background,
+                    animationSpec = rowColorSpec,
+                    label = "pickerCheckBg"
+                )
+                val checkboxBorder by animateColorAsState(
+                    targetValue = if (checked) scheme.primary else semantics.borderColor,
+                    animationSpec = rowColorSpec,
+                    label = "pickerCheckBorder"
+                )
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(shape)
                         .clickable { onToggleArchive(archive.id) },
                     shape = shape,
-                    color = if (checked) scheme.primaryContainer.copy(alpha = 0.45f) else scheme.surfaceContainerLow,
+                    color = rowBg,
                     border = if (isMd3) {
-                        if (checked) BorderStroke(1.2.dp, scheme.primary.copy(alpha = 0.6f)) else null
+                        if (rowBorderColor.alpha > 0f) BorderStroke(1.2.dp, rowBorderColor) else null
                     } else {
-                        BorderStroke(1.5.dp, semantics.borderColor)
+                        BorderStroke(1.5.dp, rowBorderColor)
                     }
                 ) {
                     Row(
@@ -682,7 +938,8 @@ private fun TransferAppPickerView(
                                 ExtendedDataType.RECORDINGS -> Icons.Rounded.Mic
                                 ExtendedDataType.FILES -> Icons.Rounded.Folder
                                 ExtendedDataType.PHOTOS -> Icons.Rounded.PhotoLibrary
-                                ExtendedDataType.VIDEOS -> Icons.Rounded.PhotoLibrary
+                                ExtendedDataType.VIDEOS -> Icons.Rounded.VideoLibrary
+                                @Suppress("DEPRECATION")
                                 ExtendedDataType.PHOTOS_VIDEOS -> Icons.Rounded.PhotoLibrary
                                 null -> Icons.Rounded.FolderOpen
                             }
@@ -721,8 +978,18 @@ private fun TransferAppPickerView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val subtitleText = if (archive.isExtendedData) {
+                                val typeLabel = archive.extendedDataType?.label ?: "扩展数据"
+                                if (archive.versionName.isNotBlank()) {
+                                    "$typeLabel · v${archive.versionName}"
+                                } else {
+                                    typeLabel
+                                }
+                            } else {
+                                "v${archive.versionName} · ${archive.packageName}"
+                            }
                             Text(
-                                text = "v${archive.versionName} · ${archive.packageName}",
+                                text = subtitleText,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = scheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -763,11 +1030,15 @@ private fun TransferAppPickerView(
                                 modifier = Modifier
                                     .size(24.dp)
                                     .clip(boxShape)
-                                    .background(if (checked) semantics.accentContainer else scheme.background)
-                                    .border(1.5.dp, if (checked) scheme.primary else semantics.borderColor, boxShape),
+                                    .background(checkboxBg)
+                                    .border(1.5.dp, checkboxBorder, boxShape),
                                 contentAlignment = Alignment.Center
                             ) {
-                                if (checked) {
+                                androidx.compose.animation.AnimatedVisibility(
+                                    visible = checked,
+                                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                                    exit = MotionTokens.badgePopExit(reducedMotion)
+                                ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Check,
                                         contentDescription = "已勾选",
@@ -797,20 +1068,44 @@ private fun TransferAppPickerView(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "已选 $selectedCount / ${session.archives.size} 个应用",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            color = scheme.onSurface,
-                            fontWeight = FontWeight.ExtraBold
+                    AnimatedContent(
+                        targetState = selectedCount,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "pickerSelectedCount"
+                    ) { count ->
+                        Text(
+                            text = "已选 $count / ${session.archives.size} 个应用",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                color = scheme.onSurface,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum"
+                            )
                         )
-                    )
-                    Text(
-                        text = "共 ${formatBytes(selectedBytes)}",
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            color = scheme.primary,
-                            fontWeight = FontWeight.ExtraBold
+                    }
+                    AnimatedContent(
+                        targetState = selectedBytes,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "pickerSelectedBytes"
+                    ) { bytes ->
+                        Text(
+                            text = "共 ${formatBytes(bytes)}",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = scheme.primary,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum"
+                            )
                         )
-                    )
+                    }
                 }
                 CartoonButton(
                     text = if (selectedCount > 0) "确认选择 ($selectedCount)" else "请至少勾选一个应用",
@@ -928,9 +1223,23 @@ private fun LanTransferTabContent(
     onHandleScannedQr: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val lan = uiState.lanState
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+
+    val latestStopLanScan by rememberUpdatedState(onStopLanScan)
+    val latestIsScanning by rememberUpdatedState(lan.isScanning)
+    val latestHasActiveTransfer by rememberUpdatedState(lan.isSending || lan.isReceiving)
+    DisposableEffect(Unit) {
+        onDispose {
+            // 仅在仍处于扫描态且无进行中收发任务时自动停止发现，避免切页中断传输。
+            if (latestIsScanning && !latestHasActiveTransfer) {
+                latestStopLanScan()
+            }
+        }
+    }
 
     var localNetworkGranted by remember {
         mutableStateOf(RuntimePermissionHelper.isLocalNetworkPermissionGranted(context))
@@ -1004,18 +1313,24 @@ private fun LanTransferTabContent(
         }
     }
 
-    // 从相册选择配对二维码图片并自动填充对端 IP / 端口 / 配对码。
+    // 从相册选择配对二维码图片并在后台线程采样解码，完成后回收位图并反馈异常提示。
     val qrImagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val bmp = BitmapFactory.decodeStream(stream)
-                    val decoded = bmp?.let { QrCodeHelper.decodeQrFromBitmap(it) }
+            coroutineScope.launch {
+                val appContext = context.applicationContext
+                val decodeResult = withContext(Dispatchers.IO) {
+                    decodeQrTextFromUri(appContext, uri)
+                }
+                decodeResult.onSuccess { decoded ->
                     if (!decoded.isNullOrBlank()) {
                         applyDecodedQr(decoded)
+                    } else {
+                        Toast.makeText(context, "未在图片中识别到有效的二维码", Toast.LENGTH_SHORT).show()
                     }
+                }.onFailure {
+                    Toast.makeText(context, "读取二维码图片失败，请重试", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -1077,8 +1392,44 @@ private fun LanTransferTabContent(
         )
     }
 
-    val qrBitmap = remember(lan.isReceiving, lan.localIp, lan.listenPort, lan.pairingCode) {
-        if (lan.isReceiving) onGenerateLanQr() else null
+    // 在后台线程异步生成本机配对二维码，退场或更换时延后回收旧位图以防绘制竞态与内存泄漏。
+    var qrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    val latestGenerateLanQr by rememberUpdatedState(onGenerateLanQr)
+    LaunchedEffect(lan.isReceiving, lan.localIp, lan.listenPort, lan.pairingCode) {
+        if (!lan.isReceiving) {
+            val previous = qrBitmap
+            if (previous != null) {
+                delay(MotionTokens.DURATION_STANDARD.toLong() + QR_RECYCLE_GRACE_MS)
+                qrBitmap = null
+                withFrameNanos { }
+                recycleBitmapSafely(previous)
+            }
+            return@LaunchedEffect
+        }
+        val generated = withContext(Dispatchers.Default) {
+            val bmp = latestGenerateLanQr()
+            if (!isActive && bmp != null) {
+                recycleBitmapSafely(bmp)
+                null
+            } else {
+                bmp
+            }
+        }
+        val previous = qrBitmap
+        qrBitmap = generated
+        if (previous != null && previous !== generated) {
+            withFrameNanos { }
+            recycleBitmapSafely(previous)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val exiting = qrBitmap
+            qrBitmap = null
+            if (exiting != null) {
+                scheduleBitmapRecycle(exiting)
+            }
+        }
     }
 
     // 0. 2.5D 等距工坊实时局域网雷达搜索、连接握手、高速飞渡与自动重连动画舞台。
@@ -1100,7 +1451,11 @@ private fun LanTransferTabContent(
     )
 
     // Android 17+ 本地网络权限缺失提示卡片（未授权时 NSD/UDP/TCP 均会被系统拦截）。
-    if (RuntimePermissionHelper.requiresLocalNetworkPermission() && !localNetworkGranted) {
+    AnimatedVisibility(
+        visible = RuntimePermissionHelper.requiresLocalNetworkPermission() && !localNetworkGranted,
+        enter = MotionTokens.expandCollapseEnter(reducedMotion),
+        exit = MotionTokens.expandCollapseExit(reducedMotion)
+    ) {
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.DangerRedLight,
@@ -1140,6 +1495,12 @@ private fun LanTransferTabContent(
     }
 
     val pinnedPeer = lan.pinnedPeer
+    var lastPinnedPeer by remember { mutableStateOf(pinnedPeer) }
+    LaunchedEffect(pinnedPeer) {
+        if (pinnedPeer != null) {
+            lastPinnedPeer = pinnedPeer
+        }
+    }
 
     // ① 选择要发送的备份归档（自然操作流程第一步）。
     CartoonCard(
@@ -1162,7 +1523,12 @@ private fun LanTransferTabContent(
     }
 
     // ② 选择目标设备（已固定置顶 + 自动发现列表 + 扫码配对入口）。
-    if (pinnedPeer != null) {
+    AnimatedVisibility(
+        visible = pinnedPeer != null,
+        enter = MotionTokens.expandCollapseEnter(reducedMotion),
+        exit = MotionTokens.expandCollapseExit(reducedMotion)
+    ) {
+        val displayPinned = pinnedPeer ?: lastPinnedPeer ?: return@AnimatedVisibility
         CartoonCard(
             modifier = Modifier.fillMaxWidth(),
             containerColor = CrateColors.StampGreenLight,
@@ -1187,7 +1553,7 @@ private fun LanTransferTabContent(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "已固定：${pinnedPeer.deviceName}",
+                            text = "已固定：${displayPinned.deviceName}",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Black),
                             color = semantics.onSuccessContainer,
                             maxLines = 1,
@@ -1196,13 +1562,13 @@ private fun LanTransferTabContent(
                     }
                     val statusChipText = when {
                         lan.isProbingPeer -> "探测中..."
-                        pinnedPeer.reachable == true && pinnedPeer.latencyMs != null -> "在线 ${pinnedPeer.latencyMs}ms"
-                        pinnedPeer.reachable == false -> "端口未响应"
+                        displayPinned.reachable == true && displayPinned.latencyMs != null -> "在线 ${displayPinned.latencyMs}ms"
+                        displayPinned.reachable == false -> "端口未响应"
                         else -> "已固定"
                     }
                     CartoonChip(
                         text = statusChipText,
-                        containerColor = if (pinnedPeer.reachable == false) {
+                        containerColor = if (displayPinned.reachable == false) {
                             CrateColors.DangerRedLight
                         } else {
                             CrateColors.CreamCard
@@ -1210,7 +1576,7 @@ private fun LanTransferTabContent(
                     )
                 }
                 Text(
-                    text = "${pinnedPeer.host}:${pinnedPeer.port} · " + if (targetPairingCode.isBlank()) {
+                    text = "${displayPinned.host}:${displayPinned.port} · " + if (targetPairingCode.isBlank()) {
                         "免配对码直连"
                     } else {
                         "已固定配对码 $targetPairingCode"
@@ -1228,7 +1594,7 @@ private fun LanTransferTabContent(
                         containerColor = CrateColors.CreamCard,
                         modifier = Modifier.weight(1f),
                         shadowOffset = 2.dp,
-                        onClick = { onProbeLanPeer(pinnedPeer) }
+                        onClick = { onProbeLanPeer(displayPinned) }
                     )
                     CartoonButton(
                         text = "取消固定",
@@ -1248,7 +1614,19 @@ private fun LanTransferTabContent(
         containerColor = CrateColors.CreamCard,
         contentPadding = PaddingValues(14.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.animateContentSize(
+                animationSpec = if (reducedMotion) {
+                    snap()
+                } else {
+                    spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                }
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1289,76 +1667,107 @@ private fun LanTransferTabContent(
                     color = scheme.onSurfaceVariant
                 )
             } else {
+                val peerColorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+                val peerDpSpec = MotionTokens.dpSpec(reducedMotion = reducedMotion)
                 lan.discoveredPeers.forEach { peer ->
-                    val isPinned = pinnedPeer?.host == peer.host && pinnedPeer.port == peer.port
-                    val shape = RoundedCornerShape(12.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .background(if (isPinned) scheme.primaryContainer.copy(alpha = 0.45f) else scheme.surfaceContainer)
-                            .border(if (isPinned) 2.dp else 1.dp, if (isPinned) scheme.primary else semantics.borderColor, shape)
-                            .clickable {
-                                if (isPinned) {
-                                    onUnpinLanPeer()
-                                } else {
-                                    onPinLanPeer(peer)
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Text(
-                                text = peer.deviceName,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                                color = scheme.onSurface
-                            )
-                            Text(
-                                text = "${peer.host}:${peer.port}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = scheme.onSurfaceVariant
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                TransferTinyBadge(
-                                    text = peer.source.ifBlank { "局域网发现" },
-                                    bg = if (peer.source == "二维码") CrateColors.TapeAmber else CrateColors.StampGreenLight,
-                                    fg = if (peer.source == "二维码") CrateColors.InkOutline else semantics.onSuccessContainer
-                                )
-                                if (peer.directConnectSupported || peer.source != "手动") {
-                                    TransferTinyBadge(
-                                        text = "免密直连",
-                                        bg = semantics.cyanContainer,
-                                        fg = semantics.onCyanContainer
-                                    )
-                                }
-                                if (peer.reachable == true && peer.latencyMs != null) {
-                                    TransferTinyBadge(
-                                        text = "在线 ${peer.latencyMs}ms",
-                                        bg = semantics.successContainer,
-                                        fg = semantics.onSuccessContainer
-                                    )
-                                } else if (peer.reachable == false) {
-                                    TransferTinyBadge(
-                                        text = "未响应",
-                                        bg = CrateColors.DangerRedLight,
-                                        fg = scheme.onErrorContainer
-                                    )
-                                }
-                            }
-                        }
-                        CartoonChip(
-                            text = if (isPinned) "已固定" else "点选固定",
-                            icon = if (isPinned) Icons.Rounded.PushPin else null,
-                            containerColor = if (isPinned) CrateColors.TapeAmber else CrateColors.StampGreenLight
+                    key(peer.host, peer.port) {
+                        val isPinned = pinnedPeer?.host == peer.host && pinnedPeer.port == peer.port
+                        val shape = RoundedCornerShape(12.dp)
+                        val rowBg by animateColorAsState(
+                            targetValue = if (isPinned) {
+                                scheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                scheme.surfaceContainer
+                            },
+                            animationSpec = peerColorSpec,
+                            label = "lanPeerBg"
                         )
+                        val rowBorderColor by animateColorAsState(
+                            targetValue = if (isPinned) scheme.primary else semantics.borderColor,
+                            animationSpec = peerColorSpec,
+                            label = "lanPeerBorderColor"
+                        )
+                        val rowBorderWidth by animateDpAsState(
+                            targetValue = if (isPinned) 2.dp else 1.dp,
+                            animationSpec = peerDpSpec,
+                            label = "lanPeerBorderWidth"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(rowBg)
+                                .border(rowBorderWidth, rowBorderColor, shape)
+                                .clickable {
+                                    if (isPinned) {
+                                        onUnpinLanPeer()
+                                    } else {
+                                        onPinLanPeer(peer)
+                                    }
+                                }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = peer.deviceName,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = scheme.onSurface
+                                )
+                                Text(
+                                    text = "${peer.host}:${peer.port}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = scheme.onSurfaceVariant
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    TransferTinyBadge(
+                                        text = peer.source.ifBlank { "局域网发现" },
+                                        bg = if (peer.source == "二维码") {
+                                            semantics.accentContainer
+                                        } else {
+                                            semantics.successContainer
+                                        },
+                                        fg = if (peer.source == "二维码") {
+                                            semantics.onAccentContainer
+                                        } else {
+                                            semantics.onSuccessContainer
+                                        }
+                                    )
+                                    if (peer.directConnectSupported || peer.source != "手动") {
+                                        TransferTinyBadge(
+                                            text = "免密直连",
+                                            bg = semantics.cyanContainer,
+                                            fg = semantics.onCyanContainer
+                                        )
+                                    }
+                                    if (peer.reachable == true && peer.latencyMs != null) {
+                                        TransferTinyBadge(
+                                            text = "在线 ${peer.latencyMs}ms",
+                                            bg = semantics.successContainer,
+                                            fg = semantics.onSuccessContainer
+                                        )
+                                    } else if (peer.reachable == false) {
+                                        TransferTinyBadge(
+                                            text = "未响应",
+                                            bg = scheme.errorContainer,
+                                            fg = scheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
+                            CartoonChip(
+                                text = if (isPinned) "已固定" else "点选固定",
+                                icon = if (isPinned) Icons.Rounded.PushPin else null,
+                                containerColor = if (isPinned) CrateColors.TapeAmber else CrateColors.StampGreenLight
+                            )
+                        }
                     }
                 }
             }
@@ -1424,51 +1833,57 @@ private fun LanTransferTabContent(
                 shape = RoundedCornerShape(12.dp)
             )
 
-            if (lan.isSending || lan.isReceiving || lan.statusMessage.isNotBlank()) {
-                TransferProgressBox(
-                    progressFraction = lan.progressFraction,
-                    bytesTransferred = lan.bytesTransferred,
-                    totalBytes = lan.totalBytes,
-                    speedBytesPerSec = lan.displaySpeedBytesPerSec,
-                    statusMessage = lan.statusMessage
-                )
-            }
+            AnimatedTransferProgressSection(
+                visible = lan.isSending || lan.isReceiving || lan.statusMessage.isNotBlank(),
+                progressFraction = lan.progressFraction,
+                bytesTransferred = lan.bytesTransferred,
+                totalBytes = lan.totalBytes,
+                speedBytesPerSec = lan.displaySpeedBytesPerSec,
+                statusMessage = lan.statusMessage,
+                reducedMotion = reducedMotion
+            )
 
-            if (lan.isSending) {
-                CartoonButton(
-                    text = "停止发送",
-                    leadingIcon = Icons.Rounded.Stop,
-                    containerColor = CrateColors.DangerRed,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = onCancelLanSend
-                )
-            } else {
-                CartoonButton(
-                    text = if (confirmedArchives.isNotEmpty()) {
-                        if (targetPairingCode.isBlank()) {
-                            "免密直连发送 (${confirmedArchives.size})"
+            AnimatedContent(
+                targetState = lan.isSending,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                label = "lanSendStopAction"
+            ) { sending ->
+                if (sending) {
+                    CartoonButton(
+                        text = "停止发送",
+                        leadingIcon = Icons.Rounded.Stop,
+                        containerColor = CrateColors.DangerRed,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onCancelLanSend
+                    )
+                } else {
+                    CartoonButton(
+                        text = if (confirmedArchives.isNotEmpty()) {
+                            if (targetPairingCode.isBlank()) {
+                                "免密直连发送 (${confirmedArchives.size})"
+                            } else {
+                                "开始局域网发送 (${confirmedArchives.size})"
+                            }
                         } else {
-                            "开始局域网发送 (${confirmedArchives.size})"
+                            "请先选择要传输的备份归档"
+                        },
+                        leadingIcon = Icons.AutoMirrored.Rounded.Send,
+                        enabled = confirmedArchives.isNotEmpty() && targetHost.isNotBlank(),
+                        containerColor = CrateColors.TapeAmber,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            val portInt = targetPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: lan.targetPort
+                            runWithLocalNetworkPermission {
+                                onSendArchivesToLanPeer(
+                                    confirmedArchives,
+                                    targetHost.trim(),
+                                    portInt,
+                                    targetPairingCode.trim()
+                                )
+                            }
                         }
-                    } else {
-                        "请先选择要传输的备份归档"
-                    },
-                    leadingIcon = Icons.AutoMirrored.Rounded.Send,
-                    enabled = confirmedArchives.isNotEmpty() && targetHost.isNotBlank(),
-                    containerColor = CrateColors.TapeAmber,
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val portInt = targetPortText.toIntOrNull()?.takeIf { it in 1..65535 } ?: lan.targetPort
-                        runWithLocalNetworkPermission {
-                            onSendArchivesToLanPeer(
-                                confirmedArchives,
-                                targetHost.trim(),
-                                portInt,
-                                targetPairingCode.trim()
-                            )
-                        }
-                    }
-                )
+                    )
+                }
             }
         }
     }
@@ -1519,55 +1934,79 @@ private fun LanTransferTabContent(
                 )
             }
 
-            if (lan.wifiDirectEnabled) {
-                Text(
-                    text = lan.wifiDirectStatus,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (lan.wifiDirectConnected) semantics.onSuccessContainer else scheme.onSurfaceVariant
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CartoonButton(
-                        text = "建组等待接收",
-                        containerColor = CrateColors.CreamCard,
-                        modifier = Modifier.weight(1f),
-                        shadowOffset = 2.dp,
-                        onClick = onCreateWifiDirectGroup
-                    )
-                    CartoonButton(
-                        text = "搜索直连设备",
-                        containerColor = CrateColors.TapeAmber,
-                        modifier = Modifier.weight(1f),
-                        shadowOffset = 2.dp,
-                        onClick = onDiscoverWifiDirectPeers
-                    )
-                }
-                lan.wifiDirectPeers.forEach { p2pPeer ->
-                    val shape = RoundedCornerShape(10.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(shape)
-                            .background(CrateColors.CreamCard)
-                            .border(1.dp, semantics.borderColor, shape)
-                            .clickable {
-                                onConnectWifiDirectPeer(p2pPeer.deviceAddress, p2pPeer.deviceName)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(p2pPeer.deviceName, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                text = p2pPeer.deviceAddress,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = scheme.onSurfaceVariant
+            AnimatedVisibility(
+                visible = lan.wifiDirectEnabled,
+                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                exit = MotionTokens.expandCollapseExit(reducedMotion)
+            ) {
+                Column(
+                    modifier = Modifier.animateContentSize(
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
                             )
                         }
-                        CartoonChip(text = p2pPeer.statusLabel, containerColor = CrateColors.StampGreenLight)
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = lan.wifiDirectStatus,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (lan.wifiDirectConnected) semantics.onSuccessContainer else scheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CartoonButton(
+                            text = "建组等待接收",
+                            containerColor = CrateColors.CreamCard,
+                            modifier = Modifier.weight(1f),
+                            shadowOffset = 2.dp,
+                            onClick = onCreateWifiDirectGroup
+                        )
+                        CartoonButton(
+                            text = "搜索直连设备",
+                            containerColor = CrateColors.TapeAmber,
+                            modifier = Modifier.weight(1f),
+                            shadowOffset = 2.dp,
+                            onClick = onDiscoverWifiDirectPeers
+                        )
+                    }
+                    lan.wifiDirectPeers.forEach { p2pPeer ->
+                        key(p2pPeer.deviceAddress) {
+                            val shape = RoundedCornerShape(10.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(shape)
+                                    .background(scheme.surfaceContainerLow)
+                                    .border(1.dp, semantics.borderColor, shape)
+                                    .clickable {
+                                        onConnectWifiDirectPeer(p2pPeer.deviceAddress, p2pPeer.deviceName)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = p2pPeer.deviceName,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = scheme.onSurface
+                                    )
+                                    Text(
+                                        text = p2pPeer.deviceAddress,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                }
+                                CartoonChip(text = p2pPeer.statusLabel, containerColor = CrateColors.StampGreenLight)
+                            }
+                        }
                     }
                 }
             }
@@ -1602,7 +2041,11 @@ private fun LanTransferTabContent(
                 )
             }
 
-            if (lan.isReceiving) {
+            AnimatedVisibility(
+                visible = lan.isReceiving,
+                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                exit = MotionTokens.expandCollapseExit(reducedMotion)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1644,10 +2087,11 @@ private fun LanTransferTabContent(
                             color = scheme.onSurfaceVariant
                         )
                     }
-                    if (qrBitmap != null) {
+                    val displayQr = qrBitmap?.takeIf { !it.isRecycled }
+                    if (displayQr != null) {
                         Spacer(modifier = Modifier.width(10.dp))
                         Image(
-                            bitmap = qrBitmap.asImageBitmap(),
+                            bitmap = displayQr.asImageBitmap(),
                             contentDescription = "局域网配对二维码",
                             modifier = Modifier
                                 .size(92.dp)
@@ -1681,9 +2125,20 @@ private fun LanTransferTabContent(
                 )
             }
 
-            if (!lan.lastReceivedPath.isNullOrBlank()) {
+            var retainedReceivedPath by remember { mutableStateOf(lan.lastReceivedPath.orEmpty()) }
+            LaunchedEffect(lan.lastReceivedPath) {
+                val path = lan.lastReceivedPath
+                if (!path.isNullOrBlank()) {
+                    retainedReceivedPath = path
+                }
+            }
+            AnimatedVisibility(
+                visible = !lan.lastReceivedPath.isNullOrBlank(),
+                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                exit = MotionTokens.expandCollapseExit(reducedMotion)
+            ) {
                 Text(
-                    text = "最近接收：${lan.lastReceivedPath}",
+                    text = "最近接收：${lan.lastReceivedPath ?: retainedReceivedPath}",
                     style = MaterialTheme.typography.labelMedium,
                     color = semantics.onSuccessContainer,
                     maxLines = 2,
@@ -1726,17 +2181,60 @@ private fun RemoteCloudAndFtpTabContent(
     onUploadArchivesToCloud: (List<ArchiveRecord>) -> Unit,
     onDownloadFromCloud: (String) -> Unit
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val cfg = uiState.settings.cloudConfig
+    val cloud = uiState.cloudState
+    val ftp = uiState.ftpState
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+
     // 0=WebDAV, 1=SFTP, 2=SMB(NAS), 3=FTP
     var protocolIdx by rememberSaveable {
         mutableIntStateOf(
-            when (uiState.settings.cloudConfig.protocol) {
+            when (cfg.protocol) {
                 CloudProtocol.WEBDAV -> 0
                 CloudProtocol.SFTP -> 1
                 CloudProtocol.SMB -> 2
             }
         )
     }
+    // 记录最近一次选中的云端协议下标，切往 FTP 的退场动画期间避免闪烁为 SMB。
+    var lastCloudProtocolIdx by rememberSaveable { mutableIntStateOf(protocolIdx.coerceIn(0, 2)) }
+    LaunchedEffect(protocolIdx) {
+        if (protocolIdx in 0..2) {
+            lastCloudProtocolIdx = protocolIdx
+        }
+    }
+
     val protocolChoices = listOf("WebDAV", "SFTP", "SMB (NAS)", "FTP")
+
+    // 按协议隔离草稿，切换协议芯片时不覆盖已保存的 cloudConfig 与默认端口。
+    var draftsByProtocol by remember {
+        mutableStateOf(
+            CloudProtocol.entries.associateWith { proto ->
+                if (proto == cfg.protocol) {
+                    CloudProtocolDraft.fromConfig(cfg)
+                } else {
+                    CloudProtocolDraft(
+                        host = cfg.host,
+                        port = proto.defaultPort.toString(),
+                        username = cfg.username,
+                        password = cfg.password,
+                        remotePath = cfg.remotePath,
+                        useTls = proto == CloudProtocol.WEBDAV
+                    )
+                }
+            }
+        )
+    }
+    LaunchedEffect(cfg) {
+        draftsByProtocol = draftsByProtocol.toMutableMap().apply {
+            put(cfg.protocol, CloudProtocolDraft.fromConfig(cfg))
+        }
+    }
+
+    var pwdVisible by remember { mutableStateOf(false) }
+    var remoteDownloadName by rememberSaveable { mutableStateOf("") }
 
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
@@ -1747,257 +2245,318 @@ private fun RemoteCloudAndFtpTabContent(
             CartoonChip(
                 text = label,
                 containerColor = if (protocolIdx == idx) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
-                onClick = {
-                    protocolIdx = idx
-                    if (idx in 0..2) {
-                        val proto = CloudProtocol.entries[idx]
-                        onUpdateCloudConfig(
-                            uiState.settings.cloudConfig.copy(
-                                protocol = proto,
-                                port = proto.defaultPort
-                            )
-                        )
-                    }
-                }
+                onClick = { protocolIdx = idx }
             )
         }
     }
 
-    if (protocolIdx == 3) {
-        FtpBackupTabContent(
-            uiState = uiState,
-            confirmedSessionDate = confirmedSessionDate,
-            confirmedSessionLabel = confirmedSessionLabel,
-            confirmedArchives = confirmedArchives,
-            onOpenPicker = onOpenPicker,
-            onUpdateFtpConfig = onUpdateFtpConfig,
-            onTestFtpConnection = onTestFtpConnection,
-            onUploadArchivesToFtp = onUploadArchivesToFtp,
-            onDownloadFromFtp = onDownloadFromFtp
-        )
-        return
-    }
-
-    val cfg = uiState.settings.cloudConfig
-    val cloud = uiState.cloudState
-    val scheme = MaterialTheme.colorScheme
-    val semantics = LocalCrateSemanticColors.current
-    val activeProtocol = CloudProtocol.entries[protocolIdx.coerceIn(0, 2)]
-
-    var host by remember(cfg.host, activeProtocol) { mutableStateOf(cfg.host) }
-    var port by remember(cfg.port, activeProtocol) { mutableStateOf(cfg.port.toString()) }
-    var username by remember(cfg.username) { mutableStateOf(cfg.username) }
-    var password by remember(cfg.password) { mutableStateOf(cfg.password) }
-    var remotePath by remember(cfg.remotePath) { mutableStateOf(cfg.remotePath) }
-    var useTls by remember(cfg.useTls) { mutableStateOf(cfg.useTls) }
-    var pwdVisible by remember { mutableStateOf(false) }
-    var remoteDownloadName by rememberSaveable { mutableStateOf("") }
-
+    // 复用同一块远程传输舞台，避免切换协议时重建画布产生闪断。
     TransferBeamCanvas(
         isScanning = false,
-        isTransferring = cloud.isTransferring,
+        isTransferring = if (protocolIdx == 3) ftp.isTransferring else cloud.isTransferring,
         isReceiving = false,
         isFtpMode = true,
-        speedBytesPerSec = cloud.speedBytesPerSec,
+        speedBytesPerSec = if (protocolIdx == 3) ftp.speedBytesPerSec else cloud.speedBytesPerSec,
         modifier = Modifier
             .fillMaxWidth()
             .height(104.dp)
     )
 
-    CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = CrateColors.CreamCard,
-        contentPadding = PaddingValues(14.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "${activeProtocol.label} 远程服务器配置",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+    AnimatedContent(
+        targetState = protocolIdx,
+        transitionSpec = {
+            MotionTokens.directionalHorizontalSlideSpec(
+                forward = targetState >= initialState,
+                reducedMotion = reducedMotion
+            )
+        },
+        contentKey = { if (it == 3) 3 else 0 },
+        label = "remoteProtocolPanel"
+    ) { idx ->
+        if (idx == 3) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FtpBackupTabContent(
+                    uiState = uiState,
+                    confirmedSessionDate = confirmedSessionDate,
+                    confirmedSessionLabel = confirmedSessionLabel,
+                    confirmedArchives = confirmedArchives,
+                    onOpenPicker = onOpenPicker,
+                    onUpdateFtpConfig = onUpdateFtpConfig,
+                    onTestFtpConnection = onTestFtpConnection,
+                    onUploadArchivesToFtp = onUploadArchivesToFtp,
+                    onDownloadFromFtp = onDownloadFromFtp
                 )
-                if (cloud.hasResumeCheckpoint) {
-                    CartoonChip(text = "支持断点续传", containerColor = CrateColors.StampGreenLight)
+            }
+        } else {
+            val effectiveCloudIdx = if (protocolIdx in 0..2) protocolIdx else lastCloudProtocolIdx
+            val activeProtocol = CloudProtocol.entries[effectiveCloudIdx.coerceIn(0, 2)]
+            val draft = draftsByProtocol[activeProtocol] ?: CloudProtocolDraft.fromConfig(cfg)
+            val updateDraft: (CloudProtocolDraft) -> Unit = { updated ->
+                draftsByProtocol = draftsByProtocol.toMutableMap().apply {
+                    put(activeProtocol, updated)
+                }
+            }
+            val persistCloudDraftIfNeeded: () -> Unit = {
+                val targetConfig = draft.toConfig(activeProtocol)
+                if (targetConfig != cfg) {
+                    onUpdateCloudConfig(targetConfig)
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = host,
-                    onValueChange = { host = it },
-                    label = { Text("服务器地址") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1.4f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = { port = it.filter(Char::isDigit) },
-                    label = { Text("端口") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(0.7f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.animateContentSize(
+                            animationSpec = if (reducedMotion) {
+                                snap()
+                            } else {
+                                spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow
+                                )
+                            }
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AnimatedContent(
+                                targetState = activeProtocol,
+                                transitionSpec = {
+                                    MotionTokens.directionalHorizontalSlideSpec(
+                                        forward = targetState.ordinal >= initialState.ordinal,
+                                        reducedMotion = reducedMotion
+                                    )
+                                },
+                                label = "cloudProtocolTitle"
+                            ) { proto ->
+                                Text(
+                                    text = "${proto.label} 远程服务器配置",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                                )
+                            }
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = cloud.hasResumeCheckpoint,
+                                enter = MotionTokens.badgePopEnter(reducedMotion),
+                                exit = MotionTokens.badgePopExit(reducedMotion)
+                            ) {
+                                CartoonChip(text = "支持断点续传", containerColor = CrateColors.StampGreenLight)
+                            }
+                        }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("用户名") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("密码") },
-                    singleLine = true,
-                    visualTransformation = if (pwdVisible) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                    trailingIcon = {
-                        IconButton(onClick = { pwdVisible = !pwdVisible }) {
-                            Icon(
-                                imageVector = if (pwdVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (pwdVisible) "隐藏密码" else "显示密码"
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = draft.host,
+                                onValueChange = { updateDraft(draft.copy(host = it)) },
+                                label = { Text("服务器地址") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1.4f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            OutlinedTextField(
+                                value = draft.port,
+                                onValueChange = { updateDraft(draft.copy(port = it.filter(Char::isDigit))) },
+                                label = { Text("端口") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(0.7f),
+                                shape = RoundedCornerShape(12.dp)
                             )
                         }
-                    },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
-                )
-            }
 
-            OutlinedTextField(
-                value = remotePath,
-                onValueChange = { remotePath = it },
-                label = { Text(if (activeProtocol == CloudProtocol.SMB) "共享路径（如 /Backup）" else "远程目录") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            if (activeProtocol == CloudProtocol.WEBDAV) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("启用 HTTPS 安全连接", style = MaterialTheme.typography.titleMedium)
-                    Switch(
-                        checked = useTls,
-                        onCheckedChange = { enabled ->
-                            useTls = enabled
-                            // 仅在当前仍为默认端口（80/443）时自动联动切换，保留用户自定义端口。
-                            val currentPort = port.toIntOrNull() ?: 0
-                            port = WebDavEndpoint.togglePortForTls(currentPort, enabled).toString()
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = draft.username,
+                                onValueChange = { updateDraft(draft.copy(username = it)) },
+                                label = { Text("用户名") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            OutlinedTextField(
+                                value = draft.password,
+                                onValueChange = { updateDraft(draft.copy(password = it)) },
+                                label = { Text("密码") },
+                                singleLine = true,
+                                visualTransformation = if (pwdVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                trailingIcon = {
+                                    IconButton(onClick = { pwdVisible = !pwdVisible }) {
+                                        AnimatedContent(
+                                            targetState = pwdVisible,
+                                            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                                            label = "cloudPwdVisibility"
+                                        ) { visible ->
+                                            Icon(
+                                                imageVector = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (visible) "隐藏密码" else "显示密码"
+                                            )
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            )
                         }
-                    )
-                }
-            }
 
-            if (cloud.lastTestMessage.isNotBlank()) {
-                Text(
-                    text = cloud.lastTestMessage,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (cloud.lastTestSuccess == true) semantics.onSuccessContainer else scheme.error
-                )
-            }
+                        OutlinedTextField(
+                            value = draft.remotePath,
+                            onValueChange = { updateDraft(draft.copy(remotePath = it)) },
+                            label = {
+                                Text(if (activeProtocol == CloudProtocol.SMB) "共享路径（如 /Backup）" else "远程目录")
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
 
-            val currentConfig = {
-                CloudRemoteConfig(
-                    protocol = activeProtocol,
-                    host = host.trim(),
-                    port = port.toIntOrNull() ?: activeProtocol.defaultPort,
-                    username = username.trim(),
-                    password = password,
-                    remotePath = remotePath.trim().ifBlank { "/CrateBackup" },
-                    useTls = useTls
-                )
-            }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = activeProtocol == CloudProtocol.WEBDAV,
+                            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                            exit = MotionTokens.expandCollapseExit(reducedMotion)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("启用 HTTPS 安全连接", style = MaterialTheme.typography.titleMedium)
+                                Switch(
+                                    checked = draft.useTls,
+                                    onCheckedChange = { enabled ->
+                                        // 仅在当前仍为默认端口（80/443）时自动联动切换，保留用户自定义端口。
+                                        val currentPort = draft.port.toIntOrNull() ?: 0
+                                        updateDraft(
+                                            draft.copy(
+                                                useTls = enabled,
+                                                port = WebDavEndpoint.togglePortForTls(currentPort, enabled).toString()
+                                            )
+                                        )
+                                    }
+                                )
+                            }
+                        }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                CartoonButton(
-                    text = "保存配置",
-                    leadingIcon = Icons.Rounded.Save,
-                    containerColor = CrateColors.KraftPaperSurface,
-                    modifier = Modifier.weight(1f),
-                    onClick = { onUpdateCloudConfig(currentConfig()) }
-                )
-                CartoonButton(
-                    text = if (cloud.isTesting) "测试中..." else "测试连接",
-                    leadingIcon = Icons.Rounded.Verified,
-                    enabled = !cloud.isTesting && host.isNotBlank(),
-                    containerColor = CrateColors.TapeAmber,
-                    modifier = Modifier.weight(1f),
-                    onClick = {
-                        onUpdateCloudConfig(currentConfig())
-                        onTestCloudConnection()
+                        var retainedCloudTestMessage by remember { mutableStateOf(cloud.lastTestMessage) }
+                        var retainedCloudTestSuccess by remember { mutableStateOf(cloud.lastTestSuccess) }
+                        LaunchedEffect(cloud.lastTestMessage, cloud.lastTestSuccess) {
+                            if (cloud.lastTestMessage.isNotBlank()) {
+                                retainedCloudTestMessage = cloud.lastTestMessage
+                                retainedCloudTestSuccess = cloud.lastTestSuccess
+                            }
+                        }
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = cloud.lastTestMessage.isNotBlank(),
+                            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                            exit = MotionTokens.expandCollapseExit(reducedMotion)
+                        ) {
+                            val ok = if (cloud.lastTestMessage.isNotBlank()) cloud.lastTestSuccess else retainedCloudTestSuccess
+                            val msgColor by animateColorAsState(
+                                targetValue = if (ok == true) semantics.onSuccessContainer else scheme.error,
+                                animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                                label = "cloudTestMsgColor"
+                            )
+                            Text(
+                                text = cloud.lastTestMessage.ifBlank { retainedCloudTestMessage },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = msgColor
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            CartoonButton(
+                                text = "保存配置",
+                                leadingIcon = Icons.Rounded.Save,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onUpdateCloudConfig(draft.toConfig(activeProtocol)) }
+                            )
+                            CartoonButton(
+                                text = if (cloud.isTesting) "测试中..." else "测试连接",
+                                leadingIcon = Icons.Rounded.Verified,
+                                enabled = !cloud.isTesting && draft.host.isNotBlank(),
+                                containerColor = CrateColors.TapeAmber,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    persistCloudDraftIfNeeded()
+                                    onTestCloudConnection()
+                                }
+                            )
+                        }
                     }
-                )
-            }
-        }
-    }
+                }
 
-    CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
-        containerColor = CrateColors.CreamCard,
-        contentPadding = PaddingValues(14.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                text = "批量上传 / 下载归档（支持断点续传）",
-                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
-            )
-            SelectedTransferArchivesCard(
-                sessionDate = confirmedSessionDate,
-                sessionLabel = confirmedSessionLabel,
-                selectedArchives = confirmedArchives,
-                onOpenPicker = onOpenPicker
-            )
-            CartoonButton(
-                text = if (cloud.isTransferring) {
-                    "传输中..."
-                } else if (confirmedArchives.isNotEmpty()) {
-                    "上传至 ${activeProtocol.label} (${confirmedArchives.size})"
-                } else {
-                    "请先选择要传输的备份归档"
-                },
-                leadingIcon = Icons.Rounded.CloudUpload,
-                enabled = !cloud.isTransferring && confirmedArchives.isNotEmpty() && host.isNotBlank(),
-                containerColor = CrateColors.TapeAmber,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = { onUploadArchivesToCloud(confirmedArchives) }
-            )
-            OutlinedTextField(
-                value = remoteDownloadName,
-                onValueChange = { remoteDownloadName = it },
-                label = { Text("远程归档文件名") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            )
-            CartoonButton(
-                text = "从 ${activeProtocol.label} 下载归档",
-                leadingIcon = Icons.Rounded.CloudDownload,
-                enabled = !cloud.isTransferring && remoteDownloadName.isNotBlank() && host.isNotBlank(),
-                containerColor = CrateColors.KraftPaperSurface,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = { onDownloadFromCloud(remoteDownloadName.trim()) }
-            )
-            if (cloud.isTransferring || cloud.statusMessage.isNotBlank()) {
-                TransferProgressBox(
-                    progressFraction = cloud.progressFraction,
-                    bytesTransferred = cloud.bytesTransferred,
-                    totalBytes = cloud.totalBytes,
-                    speedBytesPerSec = cloud.speedBytesPerSec,
-                    statusMessage = cloud.statusMessage
-                )
+                CartoonCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    containerColor = CrateColors.CreamCard,
+                    contentPadding = PaddingValues(14.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "批量上传 / 下载归档（支持断点续传）",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold)
+                        )
+                        SelectedTransferArchivesCard(
+                            sessionDate = confirmedSessionDate,
+                            sessionLabel = confirmedSessionLabel,
+                            selectedArchives = confirmedArchives,
+                            onOpenPicker = onOpenPicker
+                        )
+                        CartoonButton(
+                            text = if (cloud.isTransferring) {
+                                "传输中..."
+                            } else if (confirmedArchives.isNotEmpty()) {
+                                "上传至 ${activeProtocol.label} (${confirmedArchives.size})"
+                            } else {
+                                "请先选择要传输的备份归档"
+                            },
+                            leadingIcon = Icons.Rounded.CloudUpload,
+                            enabled = !cloud.isTransferring && confirmedArchives.isNotEmpty() && draft.host.isNotBlank(),
+                            containerColor = CrateColors.TapeAmber,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                // 上传前同步落盘当前协议草稿，与“测试连接”行为保持一致。
+                                persistCloudDraftIfNeeded()
+                                onUploadArchivesToCloud(confirmedArchives)
+                            }
+                        )
+                        OutlinedTextField(
+                            value = remoteDownloadName,
+                            onValueChange = { remoteDownloadName = it },
+                            label = { Text("远程归档文件名") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        CartoonButton(
+                            text = "从 ${activeProtocol.label} 下载归档",
+                            leadingIcon = Icons.Rounded.CloudDownload,
+                            enabled = !cloud.isTransferring && remoteDownloadName.isNotBlank() && draft.host.isNotBlank(),
+                            containerColor = CrateColors.KraftPaperSurface,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                persistCloudDraftIfNeeded()
+                                onDownloadFromCloud(remoteDownloadName.trim())
+                            }
+                        )
+                        AnimatedTransferProgressSection(
+                            visible = cloud.isTransferring || cloud.statusMessage.isNotBlank(),
+                            progressFraction = cloud.progressFraction,
+                            bytesTransferred = cloud.bytesTransferred,
+                            totalBytes = cloud.totalBytes,
+                            speedBytesPerSec = cloud.speedBytesPerSec,
+                            statusMessage = cloud.statusMessage,
+                            reducedMotion = reducedMotion
+                        )
+                    }
+                }
             }
         }
     }
@@ -2022,6 +2581,7 @@ private fun FtpBackupTabContent(
     val ftp = uiState.ftpState
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
 
     var host by remember(cfg.host) { mutableStateOf(cfg.host) }
     var port by remember(cfg.port) { mutableStateOf(cfg.port.toString()) }
@@ -2032,19 +2592,24 @@ private fun FtpBackupTabContent(
     var pwdVisible by remember { mutableStateOf(false) }
     var remoteDownloadName by rememberSaveable { mutableStateOf("") }
 
-    // 0. 实时 FTP 高速数据包飞渡动效画布。
-    TransferBeamCanvas(
-        isScanning = false,
-        isTransferring = ftp.isTransferring,
-        isReceiving = false,
-        isFtpMode = true,
-        speedBytesPerSec = ftp.speedBytesPerSec,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(104.dp)
-    )
+    val buildFtpConfig: () -> FtpConfig = {
+        FtpConfig(
+            host = host.trim(),
+            port = port.toIntOrNull() ?: 21,
+            username = username.trim(),
+            password = password,
+            remoteDir = remoteDir.trim().ifBlank { "/CrateBackup" },
+            autoUploadAfterBackup = autoUpload
+        )
+    }
+    val persistFtpDraftIfNeeded: () -> Unit = {
+        val targetConfig = buildFtpConfig()
+        if (targetConfig != cfg) {
+            onUpdateFtpConfig(targetConfig)
+        }
+    }
 
-    // 1. FTP 服务器配置卡片。
+    // 1. FTP 服务器配置卡片（远程传输动画舞台已由外层容器共享挂载）。
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
         containerColor = CrateColors.CreamCard,
@@ -2094,10 +2659,16 @@ private fun FtpBackupTabContent(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     trailingIcon = {
                         IconButton(onClick = { pwdVisible = !pwdVisible }) {
-                            Icon(
-                                imageVector = if (pwdVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (pwdVisible) "隐藏密码" else "显示密码"
-                            )
+                            AnimatedContent(
+                                targetState = pwdVisible,
+                                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                                label = "ftpPwdVisibility"
+                            ) { visible ->
+                                Icon(
+                                    imageVector = if (visible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (visible) "隐藏密码" else "显示密码"
+                                )
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),
@@ -2132,24 +2703,35 @@ private fun FtpBackupTabContent(
                     onCheckedChange = { checked ->
                         autoUpload = checked
                         onUpdateFtpConfig(
-                            FtpConfig(
-                                host = host.trim(),
-                                port = port.toIntOrNull() ?: 21,
-                                username = username.trim(),
-                                password = password,
-                                remoteDir = remoteDir.trim().ifBlank { "/CrateBackup" },
-                                autoUploadAfterBackup = checked
-                            )
+                            buildFtpConfig().copy(autoUploadAfterBackup = checked)
                         )
                     }
                 )
             }
 
-            if (ftp.lastTestMessage.isNotBlank()) {
+            var retainedFtpTestMessage by remember { mutableStateOf(ftp.lastTestMessage) }
+            var retainedFtpTestSuccess by remember { mutableStateOf(ftp.lastTestSuccess) }
+            LaunchedEffect(ftp.lastTestMessage, ftp.lastTestSuccess) {
+                if (ftp.lastTestMessage.isNotBlank()) {
+                    retainedFtpTestMessage = ftp.lastTestMessage
+                    retainedFtpTestSuccess = ftp.lastTestSuccess
+                }
+            }
+            AnimatedVisibility(
+                visible = ftp.lastTestMessage.isNotBlank(),
+                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                exit = MotionTokens.expandCollapseExit(reducedMotion)
+            ) {
+                val ok = if (ftp.lastTestMessage.isNotBlank()) ftp.lastTestSuccess else retainedFtpTestSuccess
+                val msgColor by animateColorAsState(
+                    targetValue = if (ok == true) semantics.onSuccessContainer else scheme.error,
+                    animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                    label = "ftpTestMsgColor"
+                )
                 Text(
-                    text = ftp.lastTestMessage,
+                    text = ftp.lastTestMessage.ifBlank { retainedFtpTestMessage },
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (ftp.lastTestSuccess == true) semantics.onSuccessContainer else scheme.error
+                    color = msgColor
                 )
             }
 
@@ -2159,18 +2741,7 @@ private fun FtpBackupTabContent(
                     leadingIcon = Icons.Rounded.Save,
                     containerColor = CrateColors.KraftPaperSurface,
                     modifier = Modifier.weight(1f),
-                    onClick = {
-                        onUpdateFtpConfig(
-                            FtpConfig(
-                                host = host.trim(),
-                                port = port.toIntOrNull() ?: 21,
-                                username = username.trim(),
-                                password = password,
-                                remoteDir = remoteDir.trim().ifBlank { "/CrateBackup" },
-                                autoUploadAfterBackup = autoUpload
-                            )
-                        )
-                    }
+                    onClick = { onUpdateFtpConfig(buildFtpConfig()) }
                 )
                 CartoonButton(
                     text = if (ftp.isTesting) "测试中..." else "测试连接",
@@ -2179,16 +2750,7 @@ private fun FtpBackupTabContent(
                     containerColor = CrateColors.TapeAmber,
                     modifier = Modifier.weight(1f),
                     onClick = {
-                        onUpdateFtpConfig(
-                            FtpConfig(
-                                host = host.trim(),
-                                port = port.toIntOrNull() ?: 21,
-                                username = username.trim(),
-                                password = password,
-                                remoteDir = remoteDir.trim().ifBlank { "/CrateBackup" },
-                                autoUploadAfterBackup = autoUpload
-                            )
-                        )
+                        persistFtpDraftIfNeeded()
                         onTestFtpConnection()
                     }
                 )
@@ -2227,7 +2789,11 @@ private fun FtpBackupTabContent(
                 enabled = !ftp.isTransferring && confirmedArchives.isNotEmpty() && host.isNotBlank(),
                 containerColor = CrateColors.TapeAmber,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { onUploadArchivesToFtp(confirmedArchives) }
+                onClick = {
+                    // 上传前同步落盘当前 FTP 草稿，与“测试连接”行为保持一致。
+                    persistFtpDraftIfNeeded()
+                    onUploadArchivesToFtp(confirmedArchives)
+                }
             )
 
             OutlinedTextField(
@@ -2245,18 +2811,21 @@ private fun FtpBackupTabContent(
                 enabled = !ftp.isTransferring && remoteDownloadName.isNotBlank() && host.isNotBlank(),
                 containerColor = CrateColors.KraftPaperSurface,
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { onDownloadFromFtp(remoteDownloadName.trim()) }
+                onClick = {
+                    persistFtpDraftIfNeeded()
+                    onDownloadFromFtp(remoteDownloadName.trim())
+                }
             )
 
-            if (ftp.isTransferring || ftp.statusMessage.isNotBlank()) {
-                TransferProgressBox(
-                    progressFraction = ftp.progressFraction,
-                    bytesTransferred = ftp.bytesTransferred,
-                    totalBytes = ftp.totalBytes,
-                    speedBytesPerSec = ftp.speedBytesPerSec,
-                    statusMessage = ftp.statusMessage
-                )
-            }
+            AnimatedTransferProgressSection(
+                visible = ftp.isTransferring || ftp.statusMessage.isNotBlank(),
+                progressFraction = ftp.progressFraction,
+                bytesTransferred = ftp.bytesTransferred,
+                totalBytes = ftp.totalBytes,
+                speedBytesPerSec = ftp.speedBytesPerSec,
+                statusMessage = ftp.statusMessage,
+                reducedMotion = reducedMotion
+            )
         }
     }
 }
@@ -2287,7 +2856,55 @@ private fun TransferTinyBadge(text: String, bg: Color, fg: Color) {
 }
 
 /**
- * 通用实时传输速率与进度条展示块（LAN / FTP 复用）。
+ * 带折叠进退场动画的传输进度区域封装，收起期间保留上一条状态文案以避免高度瞬时塌缩闪白。
+ *
+ * @param visible 是否展示进度区域。
+ * @param progressFraction 归一化进度（0..1）。
+ * @param bytesTransferred 已传输字节数。
+ * @param totalBytes 总字节数。
+ * @param speedBytesPerSec 实时或平滑传输速率（字节/秒）。
+ * @param statusMessage 当前传输状态说明文本。
+ * @param reducedMotion 是否启用减弱动效。
+ */
+@Composable
+private fun AnimatedTransferProgressSection(
+    visible: Boolean,
+    progressFraction: Float,
+    bytesTransferred: Long,
+    totalBytes: Long,
+    speedBytesPerSec: Long,
+    statusMessage: String,
+    reducedMotion: Boolean
+) {
+    var retainedMessage by remember { mutableStateOf(statusMessage) }
+    LaunchedEffect(statusMessage, visible) {
+        if (visible) {
+            retainedMessage = statusMessage
+        }
+    }
+    AnimatedVisibility(
+        visible = visible,
+        enter = MotionTokens.expandCollapseEnter(reducedMotion),
+        exit = MotionTokens.expandCollapseExit(reducedMotion)
+    ) {
+        TransferProgressBox(
+            progressFraction = progressFraction,
+            bytesTransferred = bytesTransferred,
+            totalBytes = totalBytes,
+            speedBytesPerSec = speedBytesPerSec,
+            statusMessage = if (visible) statusMessage else retainedMessage
+        )
+    }
+}
+
+/**
+ * 通用实时传输速率与平滑进度条展示块（LAN / Cloud / FTP 复用）。
+ *
+ * @param progressFraction 归一化进度（0..1）。
+ * @param bytesTransferred 已传输字节数。
+ * @param totalBytes 总字节数。
+ * @param speedBytesPerSec 实时传输速率（字节/秒）。
+ * @param statusMessage 状态或错误说明文本。
  */
 @Composable
 private fun TransferProgressBox(
@@ -2298,6 +2915,22 @@ private fun TransferProgressBox(
     statusMessage: String
 ) {
     val scheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotionEnabled()
+    val animatedProgress by animateFloatAsState(
+        targetValue = progressFraction.coerceIn(0f, 1f),
+        animationSpec = MotionTokens.floatSpec(
+            durationMillis = MotionTokens.DURATION_STANDARD,
+            reducedMotion = reducedMotion
+        ),
+        label = "transferProgressBar"
+    )
+    var retainedStatus by remember { mutableStateOf(statusMessage) }
+    LaunchedEffect(statusMessage) {
+        if (statusMessage.isNotBlank()) {
+            retainedStatus = statusMessage
+        }
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2319,24 +2952,34 @@ private fun TransferProgressBox(
             )
         }
         LinearProgressIndicator(
-            progress = { progressFraction.coerceIn(0f, 1f) },
+            progress = { animatedProgress },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(8.dp)
                 .clip(RoundedCornerShape(4.dp))
         )
-        if (statusMessage.isNotBlank()) {
-            val isFailure = statusMessage.contains("失败") ||
-                statusMessage.contains("拦截") ||
-                statusMessage.contains("超时") ||
-                statusMessage.contains("拒绝") ||
-                statusMessage.contains("无法") ||
-                statusMessage.contains("中断") ||
-                statusMessage.contains("未授予")
+        AnimatedVisibility(
+            visible = statusMessage.isNotBlank(),
+            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+            exit = MotionTokens.expandCollapseExit(reducedMotion)
+        ) {
+            val activeMessage = statusMessage.ifBlank { retainedStatus }
+            val isFailure = activeMessage.contains("失败") ||
+                activeMessage.contains("拦截") ||
+                activeMessage.contains("超时") ||
+                activeMessage.contains("拒绝") ||
+                activeMessage.contains("无法") ||
+                activeMessage.contains("中断") ||
+                activeMessage.contains("未授予")
+            val statusColor by animateColorAsState(
+                targetValue = if (isFailure) scheme.error else scheme.onSurfaceVariant,
+                animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                label = "transferStatusColor"
+            )
             Text(
-                text = statusMessage,
+                text = activeMessage,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (isFailure) scheme.error else scheme.onSurfaceVariant
+                color = statusColor
             )
         }
     }

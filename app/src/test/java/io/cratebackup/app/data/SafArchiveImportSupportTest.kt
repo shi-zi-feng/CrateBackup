@@ -123,4 +123,56 @@ class SafArchiveImportSupportTest {
         assertTrue(!opened)
         assertArrayEquals(byteArrayOf(4, 5, 6), existing.readBytes())
     }
+
+    /**
+     * 确认传入 `sourceFingerprint` 时，相同长度但源指纹变化会强制重新拉取并更新缓存与元数据，
+     * 防止远端文件被同长度新归档覆盖后误命中旧缓存。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun copyArchive_withSourceFingerprint_refreshesCacheWhenFingerprintChanges() {
+        val directory = temporaryFolder.newFolder("imports_fp")
+        var openCount = 0
+
+        val initial = SafArchiveImportSupport.copyArchive(
+            name = "same-size.cbak",
+            expectedSizeBytes = 3L,
+            destinationDirectory = directory,
+            sourceFingerprint = "fp-v1"
+        ) {
+            openCount++
+            ByteArrayInputStream(byteArrayOf(1, 2, 3))
+        }
+        assertNotNull(initial)
+        assertEquals(1, openCount)
+        assertArrayEquals(byteArrayOf(1, 2, 3), initial!!.readBytes())
+
+        // 相同长度且相同指纹：必须命中缓存，不重复打开输入流。
+        val reused = SafArchiveImportSupport.copyArchive(
+            name = "same-size.cbak",
+            expectedSizeBytes = 3L,
+            destinationDirectory = directory,
+            sourceFingerprint = "fp-v1"
+        ) {
+            openCount++
+            ByteArrayInputStream(byteArrayOf(9, 9, 9))
+        }
+        assertEquals(initial, reused)
+        assertEquals(1, openCount)
+
+        // 相同长度但指纹变化：必须重新读取输入流并覆盖本地缓存。
+        val refreshed = SafArchiveImportSupport.copyArchive(
+            name = "same-size.cbak",
+            expectedSizeBytes = 3L,
+            destinationDirectory = directory,
+            sourceFingerprint = "fp-v2"
+        ) {
+            openCount++
+            ByteArrayInputStream(byteArrayOf(7, 8, 9))
+        }
+        assertEquals(initial, refreshed)
+        assertEquals(2, openCount)
+        assertArrayEquals(byteArrayOf(7, 8, 9), refreshed!!.readBytes())
+    }
 }

@@ -10,12 +10,13 @@ import org.xml.sax.InputSource
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.StringReader
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.ProtocolException
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -23,6 +24,9 @@ import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.cert.CertPathValidatorException
 import java.util.Base64
 import java.util.Locale
@@ -168,7 +172,7 @@ data class WebDavEndpoint(
          * @param rawRemotePath 配置的远程目录路径。
          * @param useTls 开关配置的 TLS 状态；若 `rawHost` 显式携带协议头则以协议头为准。
          * @return 解析后的 [WebDavEndpoint]。
-         * @throws IllegalArgumentException 当服务器地址为空或格式非法时抛出。
+         * @throws IllegalArgumentException 当服务器地址为空、格式非法或包含 URL 内嵌 `userInfo` 时抛出。
          */
         fun parse(
             rawHost: String,
@@ -200,6 +204,9 @@ data class WebDavEndpoint(
                     else -> throw IllegalArgumentException("WebDAV 仅支持 http:// 或 https:// 协议")
                 }
                 // 严禁接受 URL 内嵌的 userInfo 或将其透传至错误消息，避免凭据泄露。
+                if (uri.rawUserInfo != null) {
+                    throw IllegalArgumentException("请勿在服务器地址 URL 中嵌入账号或密码，请改用独立的用户名与密码字段")
+                }
                 parsedHost = uri.host?.trim('[', ']')?.takeIf { it.isNotEmpty() }
                     ?: throw IllegalArgumentException("服务器地址缺少有效主机名")
                 parsedPort = when {
@@ -268,23 +275,35 @@ data class WebDavEndpoint(
         }
 
         /**
-         * 拼接远端目录与文件名，并严格拦截路径穿越字符。
+         * 拼接远端目录与文件名，并按路径分段严格拦截穿越片段与非法控制字符。
+         *
+         * 仅拒绝独立路径段 `.`、`..`、路径分隔符与 `\u0000`，以兼容 `a..b.cbak` 等合法文件名。
          *
          * @param dir 远端目录路径。
          * @param fileName 目标文件名。
          * @return 规范化后的远端绝对路径。
-         * @throws IllegalArgumentException 当文件名包含非法路径分隔符或 `..` 时抛出。
+         * @throws IllegalArgumentException 当目录或文件名包含路径穿越段或非法字符时抛出。
          */
         fun joinRemotePath(dir: String, fileName: String): String {
             val cleanName = fileName.trim()
             if (cleanName.isEmpty()
+                || cleanName == "."
+                || cleanName == ".."
                 || cleanName.contains('/')
                 || cleanName.contains('\\')
-                || cleanName.contains("..")
+                || cleanName.contains('\u0000')
             ) {
                 throw IllegalArgumentException("远程文件名包含非法路径字符")
             }
-            val normDir = dir.trim().replace('\\', '/').trim('/')
+            val rawDir = dir.trim().replace('\\', '/')
+            if (rawDir.contains('\u0000')) {
+                throw IllegalArgumentException("远程目录包含非法路径字符")
+            }
+            val dirSegments = rawDir.split('/').filter { it.isNotEmpty() }
+            if (dirSegments.any { it == "." || it == ".." }) {
+                throw IllegalArgumentException("远程目录包含非法路径穿越片段")
+            }
+            val normDir = dirSegments.joinToString("/")
             return if (normDir.isEmpty()) "/$cleanName" else "/$normDir/$cleanName"
         }
 
@@ -516,6 +535,8 @@ class WebDavTlsClient(
         callback: BackupProgressCallback
     ): CloudTransferResult {
         val started = System.nanoTime()
+        // 在流关闭作用域外记录取消态，防止 FixedLengthOutputStream.close() 抛 IOException 覆盖 cancelled。
+        var cancelled = false
         return try {
             if (isCancelled(cancelFlagPath)) {
                 return CloudTransferResult(ok = false, cancelled = true, error = "已取消上传")
@@ -570,11 +591,12 @@ class WebDavTlsClient(
                     conn.outputStream.use { out ->
                         while (offset < fileSize) {
                             if (isCancelled(cancelFlagPath)) {
+                                cancelled = true
                                 saveCheckpoint(
                                     resumeStatePath,
                                     ResumeCheckpointData(transferId, fileSize, offset)
                                 )
-                                return CloudTransferResult(ok = false, cancelled = true, error = "已取消上传")
+                                break
                             }
                             val read = raf.read(buffer)
                             if (read <= 0) break
@@ -598,8 +620,13 @@ class WebDavTlsClient(
                                 )
                             }
                         }
-                        out.flush()
+                        if (!cancelled) {
+                            out.flush()
+                        }
                     }
+                }
+                if (cancelled) {
+                    return CloudTransferResult(ok = false, cancelled = true, error = "已取消上传")
                 }
 
                 val code = conn.responseCode
@@ -626,7 +653,11 @@ class WebDavTlsClient(
                 blake3 = digest
             )
         } catch (t: Throwable) {
-            CloudTransferResult(ok = false, error = WebDavTlsErrorFormatter.fromThrowable(t))
+            if (cancelled) {
+                CloudTransferResult(ok = false, cancelled = true, error = "已取消上传")
+            } else {
+                CloudTransferResult(ok = false, error = WebDavTlsErrorFormatter.fromThrowable(t))
+            }
         }
     }
 
@@ -660,6 +691,11 @@ class WebDavTlsClient(
         callback: BackupProgressCallback
     ): CloudTransferResult {
         val started = System.nanoTime()
+        // 独立记录取消标志与传输进度，避免关闭流或服务端提前断流时丢失 cancelled 与断点。
+        var cancelled = false
+        var transferId = ""
+        var totalSize = 0L
+        var downloadedOffset = 0L
         return try {
             if (localOutputPath.isBlank()) {
                 return CloudTransferResult(ok = false, error = "本地输出路径不能为空")
@@ -673,7 +709,7 @@ class WebDavTlsClient(
             val outFile = File(localOutputPath)
             outFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
             val tmpFile = File("$localOutputPath.tmp")
-            val transferId = "webdav:down:${endpoint.host}:$fullRemote"
+            transferId = "webdav:down:${endpoint.host}:$fullRemote"
 
             val remoteTotal = headRemoteSize(fileUrl, username, password) ?: 0L
             var resumeOffset = 0L
@@ -691,8 +727,8 @@ class WebDavTlsClient(
             }
 
             val conn = openConnection(fileUrl, "GET", username, password)
-            var downloadedOffset = resumeOffset
-            var totalSize = remoteTotal
+            downloadedOffset = resumeOffset
+            totalSize = remoteTotal
             try {
                 if (resumeOffset > 0L) {
                     conn.setRequestProperty("Range", "bytes=$resumeOffset-")
@@ -708,9 +744,40 @@ class WebDavTlsClient(
                 if (code == 200) {
                     resumeOffset = 0L
                     downloadedOffset = 0L
+                } else {
+                    // 校验 HTTP 206 的 Content-Range 起始偏移与总长度，防止错位续传污染本地文件。
+                    if (resumeOffset <= 0L) {
+                        return CloudTransferResult(
+                            ok = false,
+                            error = "WebDAV 服务端返回了非预期的分段响应（HTTP 206）"
+                        )
+                    }
+                    val contentRange = parseContentRange(conn.getHeaderField("Content-Range"))
+                        ?: return CloudTransferResult(
+                            ok = false,
+                            error = "WebDAV 服务端返回的 Content-Range 响应头缺失或格式无效"
+                        )
+                    if (contentRange.first != resumeOffset) {
+                        return CloudTransferResult(
+                            ok = false,
+                            error = "WebDAV 断点续传起始偏移不匹配（期望 $resumeOffset，实际 ${contentRange.first}）"
+                        )
+                    }
+                    val rangeTotal = contentRange.second
+                    if (rangeTotal != null && rangeTotal > 0L) {
+                        if (remoteTotal > 0L && rangeTotal != remoteTotal) {
+                            return CloudTransferResult(
+                                ok = false,
+                                error = "WebDAV 远程文件大小已变化，请重新下载"
+                            )
+                        }
+                        totalSize = rangeTotal
+                    }
                 }
                 val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
-                if (totalSize <= 0L && contentLength > 0L) {
+                if (code == 200 && contentLength > 0L) {
+                    totalSize = contentLength
+                } else if (totalSize <= 0L && contentLength > 0L) {
                     totalSize = resumeOffset + contentLength
                 }
 
@@ -723,79 +790,108 @@ class WebDavTlsClient(
                         RandomAccessFile(tmpFile, "rw").use { raf ->
                             raf.setLength(resumeOffset)
                             raf.seek(resumeOffset)
-                            while (true) {
-                                if (isCancelled(cancelFlagPath)) {
-                                    saveCheckpoint(
-                                        resumeStatePath,
-                                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
-                                    )
-                                    return CloudTransferResult(ok = false, cancelled = true, error = "已取消下载")
+                            try {
+                                while (true) {
+                                    if (isCancelled(cancelFlagPath)) {
+                                        cancelled = true
+                                        saveCheckpoint(
+                                            resumeStatePath,
+                                            ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                                        )
+                                        break
+                                    }
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    raf.write(buffer, 0, read)
+                                    downloadedOffset += read
+                                    sinceCheckpoint += read
+                                    val now = System.nanoTime()
+                                    if (now - lastEmitTime >= PROGRESS_INTERVAL_NS) {
+                                        lastEmitTime = now
+                                        emitDownloadProgress(callback, started, downloadedOffset, resumeOffset, totalSize)
+                                    }
+                                    if (sinceCheckpoint >= CHECKPOINT_FLUSH_BYTES) {
+                                        sinceCheckpoint = 0L
+                                        saveCheckpoint(
+                                            resumeStatePath,
+                                            ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                                        )
+                                    }
                                 }
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                raf.write(buffer, 0, read)
-                                downloadedOffset += read
-                                sinceCheckpoint += read
-                                val now = System.nanoTime()
-                                if (now - lastEmitTime >= PROGRESS_INTERVAL_NS) {
-                                    lastEmitTime = now
-                                    emitDownloadProgress(callback, started, downloadedOffset, resumeOffset, totalSize)
-                                }
-                                if (sinceCheckpoint >= CHECKPOINT_FLUSH_BYTES) {
-                                    sinceCheckpoint = 0L
-                                    saveCheckpoint(
-                                        resumeStatePath,
-                                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
-                                    )
+                            } finally {
+                                // 即使 read 抛 Premature EOF 或连接重置，也尽量落盘已写入字节以便续传。
+                                if (!cancelled && downloadedOffset > resumeOffset) {
+                                    runCatching { raf.fd.sync() }
                                 }
                             }
-                            raf.fd.sync()
                         }
                     } else {
                         FileOutputStream(tmpFile, false).use { out ->
-                            while (true) {
-                                if (isCancelled(cancelFlagPath)) {
-                                    saveCheckpoint(
-                                        resumeStatePath,
-                                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
-                                    )
-                                    return CloudTransferResult(ok = false, cancelled = true, error = "已取消下载")
+                            try {
+                                while (true) {
+                                    if (isCancelled(cancelFlagPath)) {
+                                        cancelled = true
+                                        saveCheckpoint(
+                                            resumeStatePath,
+                                            ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                                        )
+                                        break
+                                    }
+                                    val read = input.read(buffer)
+                                    if (read <= 0) break
+                                    out.write(buffer, 0, read)
+                                    downloadedOffset += read
+                                    sinceCheckpoint += read
+                                    val now = System.nanoTime()
+                                    if (now - lastEmitTime >= PROGRESS_INTERVAL_NS) {
+                                        lastEmitTime = now
+                                        emitDownloadProgress(callback, started, downloadedOffset, resumeOffset, totalSize)
+                                    }
+                                    if (sinceCheckpoint >= CHECKPOINT_FLUSH_BYTES) {
+                                        sinceCheckpoint = 0L
+                                        saveCheckpoint(
+                                            resumeStatePath,
+                                            ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                                        )
+                                    }
                                 }
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                out.write(buffer, 0, read)
-                                downloadedOffset += read
-                                sinceCheckpoint += read
-                                val now = System.nanoTime()
-                                if (now - lastEmitTime >= PROGRESS_INTERVAL_NS) {
-                                    lastEmitTime = now
-                                    emitDownloadProgress(callback, started, downloadedOffset, resumeOffset, totalSize)
-                                }
-                                if (sinceCheckpoint >= CHECKPOINT_FLUSH_BYTES) {
-                                    sinceCheckpoint = 0L
-                                    saveCheckpoint(
-                                        resumeStatePath,
-                                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
-                                    )
+                            } finally {
+                                if (!cancelled && downloadedOffset > 0L) {
+                                    runCatching {
+                                        out.flush()
+                                        out.fd.sync()
+                                    }
                                 }
                             }
-                            out.flush()
-                            out.fd.sync()
                         }
                     }
+                }
+                if (cancelled) {
+                    return CloudTransferResult(ok = false, cancelled = true, error = "已取消下载")
                 }
             } finally {
                 conn.disconnect()
             }
 
-            if (outFile.exists() && !outFile.delete()) {
-                return CloudTransferResult(ok = false, error = "无法替换本地目标文件")
-            }
-            if (!tmpFile.renameTo(outFile)) {
-                FileInputStream(tmpFile).use { src ->
-                    FileOutputStream(outFile).use { dst -> src.copyTo(dst, IO_BUFFER_SIZE) }
+            if (totalSize > 0L && downloadedOffset != totalSize) {
+                // 仅在字节数严格小于预期时保留检查点，防止异常超长响应写入非法断点。
+                if (downloadedOffset in 1 until totalSize) {
+                    saveCheckpoint(
+                        resumeStatePath,
+                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                    )
                 }
-                tmpFile.delete()
+                return CloudTransferResult(
+                    ok = false,
+                    error = "下载内容不完整（已接收 $downloadedOffset/$totalSize 字节），请重试"
+                )
+            }
+            try {
+                moveAtomically(tmpFile, outFile)
+            } catch (t: Throwable) {
+                // 原子替换失败时保留原有目标文件与临时文件，避免先删后移导致数据丢失。
+                val detail = WebDavTlsErrorFormatter.sanitize(t.message).ifEmpty { t.javaClass.simpleName }
+                return CloudTransferResult(ok = false, error = "无法替换本地目标文件：$detail")
             }
 
             clearCheckpoint(resumeStatePath)
@@ -812,7 +908,18 @@ class WebDavTlsClient(
                 blake3 = digest
             )
         } catch (t: Throwable) {
-            CloudTransferResult(ok = false, error = WebDavTlsErrorFormatter.fromThrowable(t))
+            if (cancelled) {
+                CloudTransferResult(ok = false, cancelled = true, error = "已取消下载")
+            } else {
+                // 捕获 Premature EOF / 连接重置等中断异常时保存有效断点，便于后续 Range 续传。
+                if (transferId.isNotEmpty() && totalSize > 0L && downloadedOffset in 1 until totalSize) {
+                    saveCheckpoint(
+                        resumeStatePath,
+                        ResumeCheckpointData(transferId, totalSize, downloadedOffset)
+                    )
+                }
+                CloudTransferResult(ok = false, error = WebDavTlsErrorFormatter.fromThrowable(t))
+            }
         }
     }
 
@@ -987,9 +1094,9 @@ class WebDavTlsClient(
 
             val reader = BufferedInputStream(sock.getInputStream(), IO_BUFFER_SIZE)
             val statusLine = readAsciiLine(reader)
-                ?: throw java.io.IOException("WebDAV 服务端提前关闭连接")
+                ?: throw IOException("WebDAV 服务端提前关闭连接")
             val statusCode = statusLine.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull()
-                ?: throw java.io.IOException("WebDAV 响应状态行格式异常")
+                ?: throw IOException("WebDAV 响应状态行格式异常")
 
             var isChunked = false
             var contentLength = -1L
@@ -1001,7 +1108,11 @@ class WebDavTlsClient(
                     val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                     val value = line.substring(colon + 1).trim()
                     if (key == "content-length") {
-                        contentLength = value.toLongOrNull() ?: -1L
+                        val parsed = value.toLongOrNull()
+                        if (parsed == null || parsed < 0L) {
+                            throw IOException("WebDAV 响应 Content-Length 格式无效")
+                        }
+                        contentLength = parsed
                     } else if (key == "transfer-encoding" && value.contains("chunked", ignoreCase = true)) {
                         isChunked = true
                     }
@@ -1009,9 +1120,14 @@ class WebDavTlsClient(
             }
 
             val responseBytes = when {
-                isChunked -> readChunkedBody(reader)
-                contentLength >= 0L -> readFixedBody(reader, contentLength.toInt())
-                else -> reader.readBytes()
+                isChunked -> readChunkedBody(reader, MAX_CONTROL_RESPONSE_BYTES)
+                contentLength >= 0L -> {
+                    if (contentLength > MAX_CONTROL_RESPONSE_BYTES.toLong()) {
+                        throw IOException("WebDAV 响应体超过安全上限（16 MiB）")
+                    }
+                    readFixedBody(reader, contentLength.toInt())
+                }
+                else -> readBoundedBody(reader, MAX_CONTROL_RESPONSE_BYTES)
             }
             return statusCode to String(responseBytes, Charsets.UTF_8)
         }
@@ -1019,22 +1135,35 @@ class WebDavTlsClient(
 
     /**
      * 建立原始 TCP 或 TLS 套接字；TLS 模式下显式启用 SNI 与 `HTTPS` 主机名校验。
+     *
+     * @param endpoint 已规范化的 WebDAV 连接端点。
+     * @return 已完成连接（及 TLS 握手）的套接字。
      */
     private fun openRawSocket(endpoint: WebDavEndpoint): Socket {
         val plain = Socket()
-        plain.connect(java.net.InetSocketAddress(endpoint.host, endpoint.port), connectTimeoutMs)
-        plain.soTimeout = readTimeoutMs
-        if (!endpoint.useTls) {
-            return plain
+        var sslSocket: SSLSocket? = null
+        return try {
+            plain.connect(InetSocketAddress(endpoint.host, endpoint.port), connectTimeoutMs)
+            plain.soTimeout = readTimeoutMs
+            if (!endpoint.useTls) {
+                plain
+            } else {
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                val created = factory.createSocket(plain, endpoint.host, endpoint.port, true) as SSLSocket
+                sslSocket = created
+                val params: SSLParameters = created.sslParameters
+                // 显式开启 HTTPS 主机名校验，防止中间人证书冒充。
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                created.sslParameters = params
+                created.startHandshake()
+                created
+            }
+        } catch (t: Throwable) {
+            // createSocket 或 startHandshake 失败时必须回收底层 TCP 套接字，避免 fd 泄漏。
+            runCatching { sslSocket?.close() }
+            runCatching { plain.close() }
+            throw t
         }
-        val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-        val sslSocket = factory.createSocket(plain, endpoint.host, endpoint.port, true) as SSLSocket
-        val params: SSLParameters = sslSocket.sslParameters
-        // 显式开启 HTTPS 主机名校验，防止中间人证书冒充。
-        params.endpointIdentificationAlgorithm = "HTTPS"
-        sslSocket.sslParameters = params
-        sslSocket.startHandshake()
-        return sslSocket
     }
 
     /**
@@ -1101,24 +1230,50 @@ class WebDavTlsClient(
     }
 
     /**
-     * 以显式 UTF-8 原子写入 `.resume.json` 检查点。
+     * 以显式 UTF-8 原子写入 `.resume.json` 检查点；替换失败时清理临时文件并保留旧检查点。
+     *
+     * @param path 检查点文件路径。
+     * @param data 待持久化的检查点数据。
      */
     private fun saveCheckpoint(path: String, data: ResumeCheckpointData) {
         val trimmed = path.trim()
         if (trimmed.isEmpty()) return
+        val tmp = File("$trimmed.tmp")
         try {
             val dst = File(trimmed)
             dst.parentFile?.let { if (!it.exists()) it.mkdirs() }
-            val tmp = File("$trimmed.tmp")
             val json = JSONObject()
                 .put("transferId", data.transferId)
                 .put("fileSize", data.fileSize)
                 .put("offsetBytes", data.offsetBytes)
             tmp.writeText(json.toString(), Charsets.UTF_8)
-            if (dst.exists()) dst.delete()
-            tmp.renameTo(dst)
+            moveAtomically(tmp, dst)
         } catch (_: Throwable) {
-            // 检查点落盘失败不影响当前流式传输主流程。
+            // 替换失败时清理临时文件，保留原检查点且不中断流式传输主流程。
+            runCatching { tmp.delete() }
+        }
+    }
+
+    /**
+     * 通过 `ATOMIC_MOVE` 原子替换目标文件；文件系统不支持时安全回退为 `REPLACE_EXISTING`。
+     *
+     * @param source 同目录下的临时源文件。
+     * @param target 最终目标文件。
+     */
+    private fun moveAtomically(source: File, target: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                source.toPath(),
+                target.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
         }
     }
 
@@ -1145,9 +1300,41 @@ class WebDavTlsClient(
         /** 进度回调最小节流间隔（120 毫秒）。 */
         private const val PROGRESS_INTERVAL_NS = 120_000_000L
 
+        /** 原始 WebDAV 控制请求（`PROPFIND` / `MKCOL`）响应体安全上限（16 MiB）。 */
+        internal const val MAX_CONTROL_RESPONSE_BYTES = 16 * 1024 * 1024
+
+        /** HTTP 响应头单行字节上限（64 KiB），防止畸形服务端耗尽内存。 */
+        private const val MAX_HEADER_LINE_BYTES = 64 * 1024
+
+        /** HTTP `Content-Range: bytes start-end/total` 解析正则。 */
+        private val CONTENT_RANGE_REGEX = Regex("""^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$""", RegexOption.IGNORE_CASE)
+
         /** `PROPFIND` 目录列举请求体。 */
         private const val PROPFIND_REQUEST_BODY =
             """<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/></d:prop></d:propfind>"""
+
+        /**
+         * 解析 HTTP `Content-Range` 响应头并校验字节区间合法性。
+         *
+         * @param header 原始 `Content-Range` 响应头值。
+         * @return 成功时返回 `(起始偏移, 可选总字节数)`；缺失或格式非法时返回 `null`。
+         */
+        internal fun parseContentRange(header: String?): Pair<Long, Long?>? {
+            if (header.isNullOrBlank()) return null
+            val match = CONTENT_RANGE_REGEX.matchEntire(header) ?: return null
+            val start = match.groupValues[1].toLongOrNull() ?: return null
+            val end = match.groupValues[2].toLongOrNull() ?: return null
+            if (start < 0L || end < start) return null
+            val totalText = match.groupValues[3]
+            val total = if (totalText == "*") {
+                null
+            } else {
+                val parsed = totalText.toLongOrNull() ?: return null
+                if (parsed <= end) return null
+                parsed
+            }
+            return start to total
+        }
 
         /**
          * 默认 BLAKE3 摘要计算实现：当 Rust 原生库已加载时复用 `nativeDigestFile`，否则返回空串。
@@ -1164,7 +1351,11 @@ class WebDavTlsClient(
         }
 
         /**
-         * 从字节流中读取一行以 CRLF 或 LF 结尾的 ASCII 头部文本。
+         * 从字节流中读取一行以 CRLF 或 LF 结尾的头部文本，并限制单行最大字节数。
+         *
+         * @param input 响应缓冲输入流。
+         * @return 去除行尾换行后的文本；已到达 EOF 时返回 `null`。
+         * @throws IOException 当单行长度超出 [MAX_HEADER_LINE_BYTES] 时抛出。
          */
         private fun readAsciiLine(input: BufferedInputStream): String? {
             val out = ByteArrayOutputStream()
@@ -1174,38 +1365,98 @@ class WebDavTlsClient(
                 if (b == -1) return if (readAny) out.toString(Charsets.UTF_8.name()) else null
                 readAny = true
                 if (b == '\n'.code) break
-                if (b != '\r'.code) out.write(b)
+                if (b != '\r'.code) {
+                    if (out.size() >= MAX_HEADER_LINE_BYTES) {
+                        throw IOException("WebDAV 响应头单行长度超出安全上限")
+                    }
+                    out.write(b)
+                }
             }
             return out.toString(Charsets.UTF_8.name())
         }
 
         /**
-         * 读取固定长度 HTTP 响应体。
+         * 按块流式读取固定长度 HTTP 响应体，避免服务端虚报大长度时一次性预分配大数组。
+         *
+         * @param input 响应缓冲输入流。
+         * @param length 预期读取字节数。
+         * @return 实际读取到的响应字节数组。
          */
-        private fun readFixedBody(input: BufferedInputStream, length: Int): ByteArray {
+        internal fun readFixedBody(input: BufferedInputStream, length: Int): ByteArray {
             if (length <= 0) return ByteArray(0)
-            val result = ByteArray(length)
-            var offset = 0
-            while (offset < length) {
-                val n = input.read(result, offset, length - offset)
+            val out = ByteArrayOutputStream(minOf(length, 8192))
+            val chunk = ByteArray(minOf(length, 16 * 1024))
+            var remaining = length
+            while (remaining > 0) {
+                val n = input.read(chunk, 0, minOf(chunk.size, remaining))
                 if (n <= 0) break
-                offset += n
+                out.write(chunk, 0, n)
+                remaining -= n
             }
-            return if (offset == length) result else result.copyOf(offset)
+            return out.toByteArray()
         }
 
         /**
-         * 读取 `Transfer-Encoding: chunked` HTTP 响应体。
+         * 读取无 `Content-Length` 且非 chunked 的 HTTP 响应体，并严格执行上限保护。
+         *
+         * @param input 响应缓冲输入流。
+         * @param maxBytes 允许读取的最大字节数。
+         * @return 完整响应字节数组。
+         * @throws IOException 当响应体超出 [maxBytes] 时抛出。
          */
-        private fun readChunkedBody(input: BufferedInputStream): ByteArray {
+        internal fun readBoundedBody(input: BufferedInputStream, maxBytes: Int): ByteArray {
             val out = ByteArrayOutputStream()
+            val chunk = ByteArray(8 * 1024)
+            var total = 0L
             while (true) {
-                val sizeLine = readAsciiLine(input) ?: break
-                val size = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
-                if (size == 0) break
-                out.write(readFixedBody(input, size))
-                // 跳过每个 chunk 末尾的 CRLF。
+                val n = input.read(chunk)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes.toLong()) {
+                    throw IOException("WebDAV 响应体超过安全上限")
+                }
+                out.write(chunk, 0, n)
+            }
+            return out.toByteArray()
+        }
+
+        /**
+         * 读取 `Transfer-Encoding: chunked` HTTP 响应体，校验分块长度并强制限制总字节上限。
+         *
+         * @param input 响应缓冲输入流。
+         * @param maxBytes 允许累计读取的最大字节数。
+         * @return 解码后的完整响应字节数组。
+         * @throws IOException 当分块长度非法或总字节超出 [maxBytes] 时抛出。
+         */
+        internal fun readChunkedBody(
+            input: BufferedInputStream,
+            maxBytes: Int = MAX_CONTROL_RESPONSE_BYTES
+        ): ByteArray {
+            val out = ByteArrayOutputStream()
+            var totalRead = 0L
+            while (true) {
+                val sizeLine = readAsciiLine(input)
+                    ?: throw IOException("WebDAV 分块响应提前结束，缺少终止块")
+                val size = sizeLine.substringBefore(';').trim().toLongOrNull(16)
+                    ?: throw IOException("WebDAV 分块响应长度格式无效")
+                if (size < 0L) {
+                    throw IOException("WebDAV 分块响应长度不能为负数")
+                }
+                if (size == 0L) break
+                // 使用减法比较避免 Long/Int 加法溢出绕过上限校验。
+                if (size > maxBytes.toLong() - totalRead) {
+                    throw IOException("WebDAV 响应体超过安全上限")
+                }
+                val expectedChunkBytes = size.toInt()
+                val body = readFixedBody(input, expectedChunkBytes)
+                if (body.size < expectedChunkBytes) {
+                    throw IOException("WebDAV 分块响应体被截断")
+                }
+                totalRead += body.size
+                out.write(body)
+                // 跳过并校验每个 chunk 末尾的 CRLF 结束行。
                 readAsciiLine(input)
+                    ?: throw IOException("WebDAV 分块响应缺少分块结束符")
             }
             return out.toByteArray()
         }

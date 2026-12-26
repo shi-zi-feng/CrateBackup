@@ -319,7 +319,7 @@ fn main() -> ExitCode {
             }
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
-        _ => {
+        "full" => {
             let mut res = match create_backup_with_options(
                 &req.manifest_json,
                 &direct_source_paths,
@@ -338,6 +338,13 @@ fn main() -> ExitCode {
                 res.archive_path = Some(req.output_path.clone());
             }
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
+        }
+        other => {
+            let err = cratebackup_core::error::CoreError::InvalidArgument(format!(
+                "不支持的 CLI 备份模式: {other}"
+            ));
+            let res = CreateBackupResult::from_error(&err);
+            serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"unsupported cli backup mode\"}".to_string())
         }
     };
 

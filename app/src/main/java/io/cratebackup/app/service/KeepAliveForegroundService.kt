@@ -29,9 +29,9 @@ import java.util.LinkedHashMap
 /**
  * CrateBackup 后台守护前台服务（Keep-Alive Foreground Service）。
  *
- * 采用低优先级静默通知渠道（无提示音、无震动、不显示角标）与 `START_STICKY` 重建策略，
- * 以 [ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC] 类型在后台保活，
- * 保障大体积应用归档、定时自动增量备份以及局域网/云端断点续传不易被系统回收。
+ * 采用低优先级静默通知渠道（无提示音、无震动、不显示角标）并依据持久化保活开关决定重启策略：
+ * 仅在用户显式启用后台守护时返回 `START_STICKY`，其余临时备份进度任务均返回 `START_NOT_STICKY`，
+ * 避免进程被回收后误弹过期常驻通知。同时实现 Android 15+ [onTimeout] 超时优雅退出，防止触发配额崩溃。
  */
 class KeepAliveForegroundService : Service() {
 
@@ -41,8 +41,11 @@ class KeepAliveForegroundService : Service() {
     private var backupTheme: AppThemeStyle = AppThemeStyle.CARTOON_CRAFT
     private var isForeground = false
     private var finishKeepAliveEnabled = false
+    /** 标记当前是否正处于备份完成后的短暂结果展示窗口，用于忽略迟到的旧进度刷新。 */
+    private var isWaitingFinishClear = false
     private val finishHandler = Handler(Looper.getMainLooper())
     private val clearFinishedBackup = Runnable {
+        isWaitingFinishClear = false
         if (backupProgress == 100) {
             if (finishKeepAliveEnabled) {
                 backupProgress = null
@@ -73,18 +76,35 @@ class KeepAliveForegroundService : Service() {
     /**
      * 处理服务的启动、状态文案刷新与优雅停止指令。
      *
-     * 所有 `startForeground` 调用均包裹异常边界，避免 Android 12+ 后台启动限制引发进程崩溃。
+     * 所有 `startForeground` 调用均包裹异常边界，避免 Android 12+ 后台启动限制引发进程崩溃；
+     * 当系统以 `intent == null` 重建服务且持久化保活开关为关闭时，立即退出并返回 [START_NOT_STICKY]。
      *
      * @param intent 控制指令与可选状态文本。
      * @param flags 系统启动标志位。
      * @param startId 本次启动请求标识。
-     * @return 正常守护返回 [START_STICKY]，主动停止返回 [START_NOT_STICKY]。
+     * @return 仅在后台守护持久化开启时返回 [START_STICKY]，其余场景返回 [START_NOT_STICKY]。
      */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null && !isKeepAlivePersistedEnabled(this)) {
+            isRunning = false
+            isStartRequested = false
+            isForeground = false
+            isWaitingFinishClear = false
+            runCatching {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
         when (intent?.action) {
             ACTION_STOP -> {
+                persistKeepAliveEnabled(this, false)
                 isRunning = false
                 isStartRequested = false
+                isForeground = false
+                isWaitingFinishClear = false
+                finishHandler.removeCallbacks(clearFinishedBackup)
                 runCatching {
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 }
@@ -100,7 +120,9 @@ class KeepAliveForegroundService : Service() {
             }
 
             ACTION_START -> {
+                persistKeepAliveEnabled(this, true)
                 finishHandler.removeCallbacks(clearFinishedBackup)
+                isWaitingFinishClear = false
                 backupProgress = null
                 backupProgressIndeterminate = false
                 currentStatusText = intent.getStringExtra(EXTRA_STATUS_TEXT)
@@ -109,10 +131,29 @@ class KeepAliveForegroundService : Service() {
                     ?: DEFAULT_STATUS_TEXT
             }
 
-            ACTION_START_BACKUP,
-            ACTION_UPDATE_BACKUP_PROGRESS -> {
+            ACTION_START_BACKUP -> {
                 finishHandler.removeCallbacks(clearFinishedBackup)
-                finishKeepAliveEnabled = false
+                isWaitingFinishClear = false
+                finishKeepAliveEnabled = isKeepAlivePersistedEnabled(this)
+                currentStatusText = intent.getStringExtra(EXTRA_STATUS_TEXT)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "正在备份应用..."
+                backupProgress = intent.getIntExtra(EXTRA_PROGRESS, 0).coerceIn(0, 100)
+                backupProgressIndeterminate = intent.getBooleanExtra(EXTRA_INDETERMINATE, false)
+                backupTheme = AppThemeStyle.entries.firstOrNull {
+                    it.name == intent.getStringExtra(EXTRA_THEME_STYLE)
+                } ?: AppThemeStyle.CARTOON_CRAFT
+            }
+
+            ACTION_UPDATE_BACKUP_PROGRESS -> {
+                // 完成通知短暂展示期间忽略迟到的旧进度包，双重防止完成态被覆写回 99% 进行中。
+                if (isWaitingFinishClear && isForeground) {
+                    return if (isKeepAlivePersistedEnabled(this)) START_STICKY else START_NOT_STICKY
+                }
+                finishHandler.removeCallbacks(clearFinishedBackup)
+                isWaitingFinishClear = false
+                finishKeepAliveEnabled = isKeepAlivePersistedEnabled(this)
                 currentStatusText = intent.getStringExtra(EXTRA_STATUS_TEXT)
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
@@ -135,6 +176,8 @@ class KeepAliveForegroundService : Service() {
                     it.name == intent.getStringExtra(EXTRA_THEME_STYLE)
                 } ?: backupTheme
                 finishKeepAliveEnabled = intent.getBooleanExtra(EXTRA_KEEP_ALIVE, false)
+                persistKeepAliveEnabled(this, finishKeepAliveEnabled)
+                isWaitingFinishClear = true
                 finishHandler.removeCallbacks(clearFinishedBackup)
                 finishHandler.postDelayed(clearFinishedBackup, FINISHED_NOTIFICATION_HOLD_MS)
             }
@@ -176,12 +219,51 @@ class KeepAliveForegroundService : Service() {
             isRunning = false
             isStartRequested = false
             isForeground = false
+            isWaitingFinishClear = false
             stopSelf()
             return START_NOT_STICKY
         }
 
         isRunning = true
-        return START_STICKY
+        return if (isKeepAlivePersistedEnabled(this)) START_STICKY else START_NOT_STICKY
+    }
+
+    /**
+     * 响应 Android 15+ 前台服务 `dataSync` 运行时长配额超时回调。
+     *
+     * 立即停止前台状态并结束对应 `startId`，再发送一条可滑动关闭的提示通知，
+     * 防止系统抛出 `RemoteServiceException` 导致进程崩溃。
+     *
+     * @param startId 触发超时的服务启动请求标识。
+     * @param fgsType 触发超时的前台服务类型标志位。
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "前台服务达到系统 dataSync 配额超时，优雅停止: fgsType=$fgsType startId=$startId")
+        finishHandler.removeCallbacks(clearFinishedBackup)
+        isWaitingFinishClear = false
+        backupProgress = null
+        backupProgressIndeterminate = false
+        isForeground = false
+        isRunning = false
+        isStartRequested = false
+        runCatching {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        }
+        runCatching {
+            val timeoutNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_backup)
+                .setContentTitle("后台守护已暂停")
+                .setContentText(TIMEOUT_STATUS_TEXT)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(TIMEOUT_STATUS_TEXT))
+                .setOngoing(false)
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+            (getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)
+                ?.notify(TIMEOUT_NOTIFICATION_ID, timeoutNotification)
+        }
+        stopSelf(startId)
     }
 
     /** 将服务当前唯一状态源同步发布到前台通知。 */
@@ -231,6 +313,7 @@ class KeepAliveForegroundService : Service() {
         isRunning = false
         isStartRequested = false
         isForeground = false
+        isWaitingFinishClear = false
         finishHandler.removeCallbacks(clearFinishedBackup)
         super.onDestroy()
     }
@@ -252,6 +335,14 @@ class KeepAliveForegroundService : Service() {
          * 前台服务常驻通知 ID。
          */
         const val NOTIFICATION_ID = 4102
+
+        /** 前台服务配额超时后的非驻留提示通知 ID。 */
+        private const val TIMEOUT_NOTIFICATION_ID = 4103
+
+        /** 记录用户是否开启后台守护的私有偏好文件名，供系统重建服务时免阻塞读取。 */
+        private const val PREFS_NAME = "cratebackup_keep_alive_prefs"
+        private const val KEY_KEEP_ALIVE_ENABLED = "keep_alive_enabled"
+        private const val TIMEOUT_STATUS_TEXT = "已达到系统后台运行时长配额上限，守护服务已安全停止；下次打开应用或发起备份时将自动恢复。"
 
         /**
          * 启动前台守护服务的动作名。
@@ -320,15 +411,24 @@ class KeepAliveForegroundService : Service() {
                     putExtra(EXTRA_STATUS_TEXT, statusText)
                 }
                 ContextCompat.startForegroundService(appContext, intent)
+                // 仅在前台服务成功拉起后再持久化保活开启状态，避免启动失败时遗留脏标记。
+                persistKeepAliveEnabled(appContext, true)
                 isStartRequested = true
                 true
             }.onFailure { err ->
+                isStartRequested = false
                 Log.w(TAG, "请求启动 KeepAliveForegroundService 失败: ${err.javaClass.simpleName}")
             }.getOrDefault(false)
         }
 
         /**
          * 在用户启动备份时开启带进度的前台通知。
+         *
+         * @param context 应用或界面上下文。
+         * @param statusText 当前备份进度摘要文案。
+         * @param progressFraction 归一化进度（`0f..1f`）。
+         * @param themeStyle 当前界面主题风格。
+         * @return 成功下发前台启动指令返回 `true`，失败返回 `false`。
          */
         fun startBackupProgress(
             context: Context,
@@ -349,11 +449,17 @@ class KeepAliveForegroundService : Service() {
             isStartRequested = true
             true
         }.onFailure { err ->
+            isStartRequested = false
             Log.w(TAG, "请求启动备份进度通知失败: ${err.javaClass.simpleName}")
         }.getOrDefault(false)
 
         /**
          * 刷新当前备份进度，通知大图与界面选择的主题风格保持一致。
+         *
+         * @param context 应用或界面上下文。
+         * @param statusText 最新备份进度文案。
+         * @param progressFraction 归一化进度（`0f..1f`）。
+         * @param themeStyle 当前界面主题风格。
          */
         fun updateBackupProgress(
             context: Context,
@@ -379,11 +485,21 @@ class KeepAliveForegroundService : Service() {
                 }
                 appContext.startService(intent)
             }.onFailure { err ->
+                // 后台受限导致 startService 失败时复位乐观请求标记，避免后续状态更新被长期静默吞掉。
+                isStartRequested = false
+                isRunning = false
                 Log.w(TAG, "刷新备份进度通知失败: ${err.javaClass.simpleName}")
             }
         }
 
-        /** 短暂保留最终结果通知，随后按配置恢复后台守护常驻通知或移除前台服务。 */
+        /**
+         * 短暂保留最终结果通知，随后按配置恢复后台守护常驻通知或移除前台服务。
+         *
+         * @param context 应用或界面上下文。
+         * @param statusText 备份终态摘要文案。
+         * @param themeStyle 当前界面主题风格。
+         * @param keepAliveEnabled 是否在结果展示结束后继续保持后台守护服务。
+         */
         fun finishBackupProgress(
             context: Context,
             statusText: String,
@@ -392,6 +508,7 @@ class KeepAliveForegroundService : Service() {
         ) {
             runCatching {
                 val appContext = context.applicationContext
+                persistKeepAliveEnabled(appContext, keepAliveEnabled)
                 val intent = Intent(appContext, KeepAliveForegroundService::class.java).apply {
                     action = ACTION_FINISH_BACKUP
                     putExtra(EXTRA_STATUS_TEXT, statusText)
@@ -406,6 +523,8 @@ class KeepAliveForegroundService : Service() {
                     isStartRequested = true
                 }
             }.onFailure { err ->
+                isStartRequested = false
+                isRunning = false
                 Log.w(TAG, "发布备份完成通知失败: ${err.javaClass.simpleName}")
             }
         }
@@ -428,6 +547,7 @@ class KeepAliveForegroundService : Service() {
         fun stop(context: Context) {
             runCatching {
                 val appContext = context.applicationContext
+                persistKeepAliveEnabled(appContext, false)
                 val intent = Intent(appContext, KeepAliveForegroundService::class.java).apply {
                     action = ACTION_STOP
                 }
@@ -456,16 +576,44 @@ class KeepAliveForegroundService : Service() {
                 }
                 appContext.startService(intent)
             }.onFailure { err ->
+                isStartRequested = false
+                isRunning = false
                 Log.w(TAG, "刷新守护通知文案失败: ${err.javaClass.simpleName}")
             }
         }
 
         /**
-         * 确保低打扰静默通知渠道已注册。
+         * 将后台守护开关状态同步写入轻量私有偏好，供系统重启服务时快速判定是否沿用 `START_STICKY`。
+         *
+         * @param context 应用上下文。
+         * @param enabled 是否开启持久化后台守护。
+         */
+        private fun persistKeepAliveEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_KEEP_ALIVE_ENABLED, enabled)
+                .apply()
+        }
+
+        /**
+         * 读取持久化后台守护开关状态。
+         *
+         * @param context 应用上下文。
+         * @return 开启时返回 `true`，默认返回 `false`。
+         */
+        private fun isKeepAlivePersistedEnabled(context: Context): Boolean {
+            return context.applicationContext
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_KEEP_ALIVE_ENABLED, false)
+        }
+
+        /**
+         * 确保低打扰静默通知渠道已注册（供 `ScheduledBackupWorker` 提升前台时复用）。
          *
          * @param context 应用上下文。
          */
-        private fun ensureNotificationChannel(context: Context) {
+        internal fun ensureNotificationChannel(context: Context) {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
             val existing = manager.getNotificationChannel(CHANNEL_ID)

@@ -30,10 +30,12 @@ import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -770,6 +772,100 @@ class BackupPipelineAndPaletteTest {
     }
 
     /**
+     * 验证 CDC 去重仓目录解析严格要求祖父目录名等于 `cdc_vault`，且还原异常路径会拒绝非法路径而不触碰 Root 复制。
+     *
+     * 回归风险：防止篡改的快照路径将任意系统或用户目录当作去重仓复制。
+     */
+    @Test
+    fun resolveCdcVaultDir_validatesGrandparentNameAndRestoreRejectsInvalidPath() = runTest {
+        val validVault = BackupPipelineRepository.resolveCdcVaultDir(
+            "/storage/emulated/0/CrateBackup/cdc_vault/snapshots/snap_01.json"
+        )
+        assertEquals("cdc_vault", validVault?.name)
+        assertNull(
+            BackupPipelineRepository.resolveCdcVaultDir(
+                "/storage/emulated/0/not_vault/snapshots/snap_01.json"
+            )
+        )
+
+        val fakeSnap = tempFolder.newFile("snap_invalid.json").apply { writeText("{}", Charsets.UTF_8) }
+        val fakeRoot = FakeRootShellHelper()
+        val repo = BackupPipelineRepository(
+            workCacheDir = tempFolder.newFolder("work_invalid_cdc"),
+            nativeEngine = FakeBackupNativeEngine(),
+            rootShellHelper = fakeRoot,
+            catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_invalid_cdc.json"))
+        )
+        val record = io.cratebackup.app.domain.ArchiveRecord(
+            id = "cdc_invalid",
+            packageName = "com.example.cdc",
+            appName = "非法快照",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = fakeSnap.absolutePath,
+            archiveSizeBytes = fakeSnap.length(),
+            blake3Hash = "h_cdc",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.BALANCED,
+            isCdcSnapshot = true
+        )
+
+        val outcome = repo.restoreArchive(
+            archive = record,
+            activeMode = BackupMode.ROOT,
+            passphrase = null,
+            onProgress = { _, _ -> }
+        )
+        assertFalse(outcome.success)
+        assertTrue(outcome.message.contains("cdc_vault"))
+    }
+
+    /**
+     * 验证 `restoreArchive` 在下游抛出 [CancellationException] 时必须原样重抛并清理工作目录，
+     * 防止协程取消被吞掉并误报为普通失败结果。
+     */
+    @Test
+    fun restoreArchive_rethrowsCancellationExceptionAndCleansWorkDir() = runTest {
+        val fakeArchive = tempFolder.newFile("cancel_restore.cbak").apply { writeBytes(ByteArray(32)) }
+        val workCache = tempFolder.newFolder("work_cancel_restore")
+        val repo = BackupPipelineRepository(
+            workCacheDir = workCache,
+            nativeEngine = FakeBackupNativeEngine(),
+            rootShellHelper = FakeRootShellHelper(throwCancelOnRestore = true),
+            catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_cancel_restore.json"))
+        )
+        val record = io.cratebackup.app.domain.ArchiveRecord(
+            id = "u0_cancel_restore",
+            packageName = "com.example.cancel",
+            appName = "取消还原测试",
+            versionName = "1.0",
+            backupMode = BackupMode.ROOT,
+            archivePath = fakeArchive.absolutePath,
+            archiveSizeBytes = 32L,
+            blake3Hash = "h_cancel",
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            compressionLevel = CompressionLevel.BALANCED
+        )
+
+        var caughtCancellation = false
+        try {
+            repo.restoreArchive(
+                archive = record,
+                activeMode = BackupMode.ROOT,
+                passphrase = null,
+                onProgress = { _, _ -> }
+            )
+        } catch (_: CancellationException) {
+            caughtCancellation = true
+        }
+
+        assertTrue("restoreArchive 必须向上重抛 CancellationException", caughtCancellation)
+        assertTrue("取消后必须清理还原临时目录与取消标记", workCache.listFiles().orEmpty().isEmpty())
+    }
+
+    /**
      * 用于 JVM 单元测试的纯内存/文件替身原生引擎实现。
      */
     private class FakeBackupNativeEngine : BackupNativeEngine {
@@ -920,7 +1016,8 @@ class BackupPipelineAndPaletteTest {
      * @property failApkInstall 是否模拟系统应用 `pm install` 失败。
      */
     private class FakeRootShellHelper(
-        private val failApkInstall: Boolean = false
+        private val failApkInstall: Boolean = false,
+        private val throwCancelOnRestore: Boolean = false
     ) : RootShellHelper() {
 
         /**
@@ -985,6 +1082,9 @@ class BackupPipelineAndPaletteTest {
             unpackedDeDir: File?,
             cancelCheck: (() -> Boolean)?
         ): ShellCommandResult {
+            if (throwCancelOnRestore) {
+                throw CancellationException("模拟还原过程中协程取消")
+            }
             restoredCeDeUsers.add(userId to packageName)
             return ShellCommandResult(0, "", "")
         }

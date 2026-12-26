@@ -25,6 +25,10 @@ import io.cratebackup.app.domain.GalleryManifestFolderEntry
 import io.cratebackup.app.domain.MediaFolderBucket
 import io.cratebackup.app.domain.MediaKind
 import java.io.File
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -674,9 +678,14 @@ class ExtendedDataBackupService(
         val root = JSONObject(inFile.readText(Charsets.UTF_8))
         val items = root.optJSONArray("items") ?: JSONArray()
         var restoredCount = 0
+        var failedCount = 0
 
         for (i in 0 until items.length()) {
-            val obj = items.optJSONObject(i) ?: continue
+            val obj = items.optJSONObject(i)
+            if (obj == null) {
+                failedCount++
+                continue
+            }
             val displayName = obj.optString("displayName", "").trim()
             val givenName = obj.optString("givenName", "").trim()
             val familyName = obj.optString("familyName", "").trim()
@@ -748,16 +757,27 @@ class ExtendedDataBackupService(
                 }.getOrDefault(false)
                 if (applied) {
                     restoredCount++
+                } else {
+                    failedCount++
                 }
+            } else {
+                failedCount++
             }
         }
 
+        val totalRows = items.length()
+        val success = isBatchRestoreSuccessful(totalRows, restoredCount)
+        val message = when {
+            !success -> "恢复联系人失败：共 $totalRows 位均未写入"
+            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 位联系人（$failedCount 位失败）"
+            else -> "已恢复 $restoredCount 位联系人"
+        }
         return ExtendedBackupResult(
             type = ExtendedDataType.CONTACTS,
-            success = true,
+            success = success,
             itemCount = restoredCount,
             filePath = inFile.absolutePath,
-            message = "已恢复 $restoredCount 位联系人"
+            message = message
         )
     }
 
@@ -954,11 +974,19 @@ class ExtendedDataBackupService(
         val root = JSONObject(inFile.readText(Charsets.UTF_8))
         val items = root.optJSONArray("items") ?: JSONArray()
         var restoredCount = 0
+        var failedCount = 0
 
         for (i in 0 until items.length()) {
-            val obj = items.optJSONObject(i) ?: continue
+            val obj = items.optJSONObject(i)
+            if (obj == null) {
+                failedCount++
+                continue
+            }
             val number = obj.optString("number", "").trim()
-            if (number.isEmpty()) continue
+            if (number.isEmpty()) {
+                failedCount++
+                continue
+            }
 
             val values = ContentValues().apply {
                 put(CallLog.Calls.NUMBER, number)
@@ -977,15 +1005,24 @@ class ExtendedDataBackupService(
             }.getOrDefault(false)
             if (inserted) {
                 restoredCount++
+            } else {
+                failedCount++
             }
         }
 
+        val totalRows = items.length()
+        val success = isBatchRestoreSuccessful(totalRows, restoredCount)
+        val message = when {
+            !success -> "恢复通话记录失败：共 $totalRows 条均未写入"
+            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 条通话记录（$failedCount 条失败）"
+            else -> "已恢复 $restoredCount 条通话记录"
+        }
         return ExtendedBackupResult(
             type = ExtendedDataType.CALL_LOGS,
-            success = true,
+            success = success,
             itemCount = restoredCount,
             filePath = inFile.absolutePath,
-            message = "已恢复 $restoredCount 条通话记录"
+            message = message
         )
     }
 
@@ -1007,12 +1044,7 @@ class ExtendedDataBackupService(
         val wifiDir = File(extendedDir, "wifi_config").apply { mkdirs() }
         val destFile = File(wifiDir, WIFI_CONFIG_FILE_NAME)
         val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-        val qDest = RootShellHelper.quoteShellArg(destFile.absolutePath)
-        val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
-        val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
-
-        val script = "if [ -f $qApex ]; then SRC=$qApex; elif [ -f $qLegacy ]; then SRC=$qLegacy; else exit 2; fi && " +
-            "cp -f \"\$SRC\" $qDest && chown $callerUid:$callerUid $qDest 2>/dev/null || true && chmod 644 $qDest"
+        val script = buildBackupWifiConfigScript(destFile.absolutePath, callerUid)
         val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
 
         if (!result.isSuccess || !destFile.exists() || destFile.length() == 0L) {
@@ -1063,14 +1095,7 @@ class ExtendedDataBackupService(
             )
         }
 
-        val qSrc = RootShellHelper.quoteShellArg(srcFile.absolutePath)
-        val qApexDir = RootShellHelper.quoteShellArg("/data/misc/apexdata/com.android.wifi")
-        val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
-        val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
-
-        val script = "if [ -d $qApexDir ]; then DST=$qApex; else DST=$qLegacy; fi && " +
-            "cp -f $qSrc \"\$DST\" && chown system:system \"\$DST\" 2>/dev/null || true && " +
-            "chmod 600 \"\$DST\" && restorecon \"\$DST\" 2>/dev/null || true"
+        val script = buildRestoreWifiConfigScript(srcFile.absolutePath)
         val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
 
         return if (result.isSuccess) {
@@ -1116,22 +1141,16 @@ class ExtendedDataBackupService(
         }
 
         val layoutRoot = File(extendedDir, "launcher_layout").apply { mkdirs() }
-        val pkgDir = File(layoutRoot, launcherPkg).apply {
-            deleteRecursively()
-            mkdirs()
-        }
+        val pkgDir = File(layoutRoot, launcherPkg)
+        // 先复制到独立暂存目录，避免特权复制失败时提前清空既有桌面布局备份。
+        val stageDir = Files.createTempDirectory(layoutRoot.toPath(), ".${launcherPkg}.stage-").toFile()
         val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-        val qSrcBase = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
-        val qDstBase = RootShellHelper.quoteShellArg(pkgDir.absolutePath)
-
-        val script = "mkdir -p $qDstBase && " +
-            "if [ -d $qSrcBase/databases ]; then cp -a $qSrcBase/databases $qDstBase/; fi && " +
-            "if [ -d $qSrcBase/shared_prefs ]; then cp -a $qSrcBase/shared_prefs $qDstBase/; fi && " +
-            "chown -R $callerUid:$callerUid $qDstBase 2>/dev/null || true && chmod -R a+rX $qDstBase"
+        val script = buildBackupLauncherLayoutScript(launcherPkg, stageDir.absolutePath, callerUid)
         val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
 
-        val fileCount = countRegularFiles(pkgDir)
+        val fileCount = countRegularFiles(stageDir)
         if (!result.isSuccess || fileCount == 0) {
+            runCatching { stageDir.deleteRecursively() }
             return ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
@@ -1139,6 +1158,7 @@ class ExtendedDataBackupService(
                 message = "未能读取默认桌面（$launcherPkg）的布局数据库或配置"
             )
         }
+        swapDirectorySafely(stageDir, pkgDir)
 
         val metaFile = File(layoutRoot, LAUNCHER_META_FILE_NAME)
         val metaObj = JSONObject().apply {
@@ -1204,18 +1224,7 @@ class ExtendedDataBackupService(
             )
         }
 
-        val qPkg = RootShellHelper.quoteShellArg(launcherPkg)
-        val qSrc = RootShellHelper.quoteShellArg(srcDir.absolutePath)
-        val qDst = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
-
-        val script = "if [ ! -d $qDst ]; then exit 3; fi && " +
-            "OWNER=\$(stat -c '%u:%g' $qDst) && " +
-            "am force-stop $qPkg 2>/dev/null || true && " +
-            "if [ -d $qSrc/databases ]; then rm -rf $qDst/databases && cp -a $qSrc/databases $qDst/; fi && " +
-            "if [ -d $qSrc/shared_prefs ]; then rm -rf $qDst/shared_prefs && cp -a $qSrc/shared_prefs $qDst/; fi && " +
-            "if [ -n \"\$OWNER\" ]; then chown -R \"\$OWNER\" $qDst/databases $qDst/shared_prefs 2>/dev/null || true; fi && " +
-            "restorecon -RF $qDst/databases $qDst/shared_prefs 2>/dev/null || true"
-
+        val script = buildRestoreLauncherLayoutScript(launcherPkg, srcDir.absolutePath)
         val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
         val restoredFiles = countRegularFiles(srcDir)
         return if (result.isSuccess) {
@@ -1265,6 +1274,13 @@ class ExtendedDataBackupService(
         return File(baseDir, "extended").apply { mkdirs() }
     }
 
+    /**
+     * 将内部目录/媒体操作结果转换为对外统一的 [ExtendedBackupResult]。
+     *
+     * @param type 对应的扩展数据类型。
+     * @param extendedDir 扩展备份根目录；仅成功时填充为结果路径。
+     * @return 结构化备份或恢复结果。
+     */
     private fun ExtendedContentResult.toBackupResult(type: ExtendedDataType, extendedDir: File) = ExtendedBackupResult(
         type = type,
         success = success,
@@ -1278,16 +1294,51 @@ class ExtendedDataBackupService(
      *
      * @param targetFile 最终落盘文件。
      * @param content UTF-8 文本内容。
+     * @throws java.io.IOException 当写入或替换目标文件失败时抛出。
      */
     private fun writeFileAtomicallyUtf8(targetFile: File, content: String) {
-        targetFile.parentFile?.mkdirs()
-        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
-        tmpFile.writeText(content, Charsets.UTF_8)
-        if (targetFile.exists() && !tmpFile.renameTo(targetFile)) {
-            targetFile.delete()
-            tmpFile.renameTo(targetFile)
-        } else if (!targetFile.exists()) {
-            tmpFile.renameTo(targetFile)
+        ExtendedArchiveContent.writeTextAtomicallyUtf8(targetFile, content)
+    }
+
+    /**
+     * 通过同级目录重命名将新备份暂存目录切换至正式目录，切换失败时自动回滚旧副本。
+     *
+     * @param stageDir 已完整写入且文件数非零的新暂存目录。
+     * @param targetDir 正式备份目录。
+     * @throws java.io.IOException 当目录重命名失败时抛出。
+     */
+    private fun swapDirectorySafely(stageDir: File, targetDir: File) {
+        val backupOldDir = if (targetDir.exists()) {
+            File(targetDir.parentFile, ".${targetDir.name}.bak-${UUID.randomUUID()}")
+        } else {
+            null
+        }
+        if (backupOldDir != null) {
+            movePathAtomically(targetDir, backupOldDir)
+        }
+        try {
+            movePathAtomically(stageDir, targetDir)
+        } catch (failure: Exception) {
+            // 新暂存目录切换失败时回滚既有备份，避免丢失上一份可用桌面布局。
+            if (backupOldDir != null && backupOldDir.exists() && !targetDir.exists()) {
+                runCatching { movePathAtomically(backupOldDir, targetDir) }
+            }
+            throw failure
+        }
+        backupOldDir?.deleteRecursively()
+    }
+
+    /**
+     * 将文件或空目标位置执行原子移动，文件系统不支持 `ATOMIC_MOVE` 时回退至普通移动。
+     *
+     * @param source 源路径。
+     * @param target 目标路径。
+     */
+    private fun movePathAtomically(source: File, target: File) {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source.toPath(), target.toPath())
         }
     }
 
@@ -1645,10 +1696,125 @@ class ExtendedDataBackupService(
         private const val LAUNCHER_META_FILE_NAME = "launcher_meta.json"
         private const val WIFI_APEX_PATH = "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml"
         private const val WIFI_LEGACY_PATH = "/data/misc/wifi/WifiConfigStore.xml"
+        private const val WIFI_APEX_DIR = "/data/misc/apexdata/com.android.wifi"
         private const val ESTIMATED_BYTES_PER_CONTACT = 384L
         private const val ESTIMATED_BYTES_PER_SMS = 280L
         private const val ESTIMATED_BYTES_PER_CALL_LOG = 200L
         private val NETWORK_TAG_REGEX = Regex("""<Network\b""")
+
+        /**
+         * 判断联系人或通话记录批量恢复是否可视为成功。
+         *
+         * 备份记录数为 0 时视为成功空操作；记录数大于 0 但全部失败时必须返回 `false`。
+         *
+         * @param totalRows 备份文件中的总记录数。
+         * @param restoredRows 实际写入成功的记录数。
+         * @return 成功状态。
+         */
+        internal fun isBatchRestoreSuccessful(totalRows: Int, restoredRows: Int): Boolean =
+            totalRows == 0 || restoredRows > 0
+
+        /**
+         * 生成备份系统 Wi-Fi 配置的特权 Shell 脚本。
+         *
+         * 可选 `chown` 使用子壳分组 `( ... || true )` 隔离，避免 POSIX `&&`/`||` 左结合吞掉前序复制失败；
+         * 文件权限收敛为 `600`，防止包含 Wi-Fi 凭据的配置对其他应用可读。
+         *
+         * @param destPath 目标备份文件绝对路径。
+         * @param callerUid 调用应用进程 UID。
+         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         */
+        internal fun buildBackupWifiConfigScript(destPath: String, callerUid: Int): String {
+            val qDest = RootShellHelper.quoteShellArg(destPath)
+            val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
+            val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
+            return "if [ -f $qApex ]; then SRC=$qApex; elif [ -f $qLegacy ]; then SRC=$qLegacy; else exit 2; fi && " +
+                "cp -f \"\$SRC\" $qDest && " +
+                "(chown $callerUid:$callerUid $qDest 2>/dev/null || true) && " +
+                "chmod 600 $qDest"
+        }
+
+        /**
+         * 生成恢复系统 Wi-Fi 配置的特权 Shell 脚本。
+         *
+         * 可选 `chown` 与 `restorecon` 均使用子壳分组，确保 `cp -f` 与 `chmod 600` 的失败退出码完整传播。
+         *
+         * @param srcPath 已备份的 `WifiConfigStore.xml` 绝对路径。
+         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         */
+        internal fun buildRestoreWifiConfigScript(srcPath: String): String {
+            val qSrc = RootShellHelper.quoteShellArg(srcPath)
+            val qApexDir = RootShellHelper.quoteShellArg(WIFI_APEX_DIR)
+            val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
+            val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
+            return "if [ -d $qApexDir ]; then DST=$qApex; else DST=$qLegacy; fi && " +
+                "cp -f $qSrc \"\$DST\" && " +
+                "(chown system:system \"\$DST\" 2>/dev/null || true) && " +
+                "chmod 600 \"\$DST\" && " +
+                "(restorecon \"\$DST\" 2>/dev/null || true)"
+        }
+
+        /**
+         * 生成备份默认桌面布局到暂存目录的特权 Shell 脚本。
+         *
+         * 可选 `chown` 使用子壳分组并收敛权限为 `u+rwX,go-rwx`，防止桌面数据库与配置暴露给其他用户。
+         *
+         * @param launcherPkg 已校验的默认桌面包名。
+         * @param stageDirPath 本次新建的暂存目录绝对路径。
+         * @param callerUid 调用应用进程 UID。
+         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         */
+        internal fun buildBackupLauncherLayoutScript(
+            launcherPkg: String,
+            stageDirPath: String,
+            callerUid: Int
+        ): String {
+            val qSrcBase = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
+            val qStageBase = RootShellHelper.quoteShellArg(stageDirPath)
+            return "mkdir -p $qStageBase && " +
+                "if [ -d $qSrcBase/databases ]; then cp -a $qSrcBase/databases $qStageBase/; fi && " +
+                "if [ -d $qSrcBase/shared_prefs ]; then cp -a $qSrcBase/shared_prefs $qStageBase/; fi && " +
+                "(chown -R $callerUid:$callerUid $qStageBase 2>/dev/null || true) && " +
+                "chmod -R u+rwX,go-rwx $qStageBase"
+        }
+
+        /**
+         * 生成恢复默认桌面布局的特权 Shell 脚本。
+         *
+         * 强制先将源目录完整复制到同分区暂存目录并修复属主，再通过备份目录替换正式子目录；
+         * 任一步失败时由 `EXIT` trap 清理暂存并回滚原目录，可选 `am force-stop` 与 `find ... -exec restorecon -F {} +`
+         * 均以子壳分组隔离，避免吞掉前序错误。
+         *
+         * @param launcherPkg 已校验的默认桌面包名。
+         * @param srcDirPath 已备份桌面布局目录绝对路径。
+         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         */
+        internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String {
+            val qPkg = RootShellHelper.quoteShellArg(launcherPkg)
+            val qSrc = RootShellHelper.quoteShellArg(srcDirPath)
+            val qDst = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
+            return "set -e; " +
+                "if [ ! -d $qDst ]; then exit 3; fi; " +
+                "if [ ! -d $qSrc/databases ] && [ ! -d $qSrc/shared_prefs ]; then exit 5; fi; " +
+                "OWNER=\$(stat -c '%u:%g' $qDst); " +
+                "if [ -z \"\$OWNER\" ]; then exit 4; fi; " +
+                "(am force-stop $qPkg 2>/dev/null || true); " +
+                "STAGE=$qDst/.cb_launcher_stage_\$\$; " +
+                "BAK=$qDst/.cb_launcher_bak_\$\$; " +
+                "cleanup() { " +
+                "rm -rf \"\$STAGE\" 2>/dev/null || true; " +
+                "if { [ -e \"\$BAK/databases\" ] || [ -L \"\$BAK/databases\" ]; } && [ ! -e $qDst/databases ] && [ ! -L $qDst/databases ]; then mv \"\$BAK/databases\" $qDst/databases 2>/dev/null || true; fi; " +
+                "if { [ -e \"\$BAK/shared_prefs\" ] || [ -L \"\$BAK/shared_prefs\" ]; } && [ ! -e $qDst/shared_prefs ] && [ ! -L $qDst/shared_prefs ]; then mv \"\$BAK/shared_prefs\" $qDst/shared_prefs 2>/dev/null || true; fi; " +
+                "rm -rf \"\$BAK\" 2>/dev/null || true; " +
+                "}; " +
+                "trap cleanup EXIT; " +
+                "rm -rf \"\$STAGE\" \"\$BAK\"; " +
+                "mkdir -m 700 \"\$STAGE\" \"\$BAK\"; " +
+                "if [ -d $qSrc/databases ]; then cp -a $qSrc/databases \"\$STAGE/databases\"; chown -R \"\$OWNER\" \"\$STAGE/databases\"; fi; " +
+                "if [ -d $qSrc/shared_prefs ]; then cp -a $qSrc/shared_prefs \"\$STAGE/shared_prefs\"; chown -R \"\$OWNER\" \"\$STAGE/shared_prefs\"; fi; " +
+                "if [ -d \"\$STAGE/databases\" ]; then if [ -e $qDst/databases ] || [ -L $qDst/databases ]; then mv $qDst/databases \"\$BAK/databases\"; fi; mv \"\$STAGE/databases\" $qDst/databases; (find $qDst/databases -exec restorecon -F {} + 2>/dev/null || true); fi; " +
+                "if [ -d \"\$STAGE/shared_prefs\" ]; then if [ -e $qDst/shared_prefs ] || [ -L $qDst/shared_prefs ]; then mv $qDst/shared_prefs \"\$BAK/shared_prefs\"; fi; mv \"\$STAGE/shared_prefs\" $qDst/shared_prefs; (find $qDst/shared_prefs -exec restorecon -F {} + 2>/dev/null || true); fi"
+        }
 
         /**
          * 纯逻辑构建 Root 直读相册媒体的源目录、归档条目与排除目录集合，消除父子目录重复打包并严格尊重用户取消勾选的文件夹。

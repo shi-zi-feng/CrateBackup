@@ -1,11 +1,12 @@
-//! 纯 Rust 多协议云端/NAS 传输引擎（WebDAV、SFTP v3、SMB2/3）与统一断点续传检查点模块。
+//! 纯 Rust 多协议云端/NAS 传输引擎（WebDAV）与统一断点续传检查点模块。
 //!
-//! 全纯 Rust 标准库 TCP 套接字实现（零 C-OpenSSL / 零 libssh2 依赖，确保 Android 3 ABI
-//! 稳定交叉编译），支持 256 KiB–512 KiB 流式缓冲、`TCP_NODELAY`、实时 64 分片进度回调、
-//! BLAKE3 完整性校验以及原子落盘的 `.resume.json` 断点续传，严禁在日志或错误消息中泄露口令。
+//! 全纯 Rust 标准库 TCP 套接字实现（零 C-OpenSSL 依赖，确保 Android 3 ABI 稳定交叉编译）。
+//! 当前仅启用 WebDAV (HTTP/1.1) 协议（支持 1 MiB 流式缓冲、`TCP_NODELAY`、断点续传检查点、
+//! 响应长度与 chunked 完整性校验及 CRLF/路径注入防护）；未实现完整加密认证的明文 SFTP/SMB2
+//! 路径已按 fail-closed 原则停用。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{atomic_replace_file, COPY_BUF_SIZE};
 use crate::error::{CoreError, CoreResult};
+use crate::fs_safe::{read_file_bounded, read_line_bounded, MAX_CONTROL_LINE_BYTES};
 use crate::incremental::{compute_avg_speed, compute_file_blake3};
 use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
@@ -23,7 +25,24 @@ const CLOUD_TIMEOUT: Duration = Duration::from_secs(15);
 /// 断点续传检查点持久化间隔阈值（每传输 1 MiB 刷新一次 `.resume.json`）。
 const CHECKPOINT_FLUSH_BYTES: u64 = 1024 * 1024;
 
-/// 统一断点续传检查点结构（供 WebDAV / SFTP / SMB 与 LAN `CBL2` 共用）。
+/// `.resume.json` 检查点文件允许的最大读取字节数（1 MiB）。
+const MAX_RESUME_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+
+/// 单条 HTTP 响应允许解析的最大响应头行数。
+const MAX_HTTP_HEADERS: usize = 256;
+
+/// 单个 HTTP chunked 分块允许声明的最大字节数（64 MiB）。
+const MAX_CHUNK_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 明文 SFTP 停用时的统一错误说明。
+const SFTP_DISABLED_ERROR: &str =
+    "明文 SFTP 模式已出于安全原因停用（当前版本尚未实现完整 SSH/SFTP 加密与凭据认证），请改用 WebDAV (HTTPS) 或局域网传输";
+
+/// 明文 SMB2 停用时的统一错误说明。
+const SMB_DISABLED_ERROR: &str =
+    "明文 SMB2 模式已出于安全原因停用（当前版本尚未实现完整 SMB2/3 认证与 UTF-16LE 协议帧），请改用 WebDAV (HTTPS) 或局域网传输";
+
+/// 统一断点续传检查点结构（供 WebDAV 与 LAN `CBL2` 共用）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeCheckpoint {
@@ -41,13 +60,18 @@ pub struct ResumeCheckpoint {
     pub blake3_partial: String,
 }
 
-/// 原子加载指定路径的 `.resume.json` 检查点；文件不存在或损坏时安全返回 `None`。
+/// 原子加载指定路径的 `.resume.json` 检查点；文件不存在、超限或损坏时安全返回 `None`。
 pub(crate) fn load_resume_checkpoint(path: &str) -> Option<ResumeCheckpoint> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+    if trimmed.is_empty() {
         return None;
     }
-    let raw = fs::read(trimmed).ok()?;
+    let raw = read_file_bounded(
+        Path::new(trimmed),
+        MAX_RESUME_CHECKPOINT_BYTES,
+        "resume checkpoint",
+    )
+    .ok()?;
     let text = String::from_utf8(raw).ok()?;
     serde_json::from_str(&text).ok()
 }
@@ -166,7 +190,7 @@ impl CloudTransferResult {
     }
 }
 
-/// 测试 WebDAV / SFTP / SMB 远端服务连通性。
+/// 测试 WebDAV 远端服务连通性；明文 SFTP/SMB2 直接返回 fail-closed 错误。
 pub fn cloud_test_connection(
     protocol: &str,
     host: &str,
@@ -180,8 +204,8 @@ pub fn cloud_test_connection(
     let started = Instant::now();
     let info = match proto.as_str() {
         "webdav" => webdav_test(host, port, username, password, remote_path, use_tls)?,
-        "sftp" => sftp_test(host, port)?,
-        "smb" => smb_test(host, port, remote_path)?,
+        "sftp" => return Err(CoreError::InvalidArgument(SFTP_DISABLED_ERROR.into())),
+        "smb" => return Err(CoreError::InvalidArgument(SMB_DISABLED_ERROR.into())),
         other => {
             return Err(CoreError::InvalidArgument(format!(
                 "unsupported cloud protocol: {}",
@@ -198,7 +222,9 @@ pub fn cloud_test_connection(
     })
 }
 
-/// 将本地文件上传至 WebDAV / SFTP / SMB 远端（支持 `.resume.json` 断点续传与实时进度）。
+/// 将本地文件上传至 WebDAV 远端（支持 `.resume.json` 断点续传与实时进度）。
+///
+/// 明文 SFTP/SMB2 直接返回 fail-closed 错误，避免在未加密 TCP 上忽略凭据或发送非标准帧。
 #[allow(clippy::too_many_arguments)]
 pub fn cloud_upload(
     protocol: &str,
@@ -229,26 +255,8 @@ pub fn cloud_upload(
             cancel_flag_path,
             callback,
         ),
-        "sftp" => sftp_upload(
-            host,
-            port,
-            remote_path,
-            local_file_path,
-            remote_file_name,
-            resume_state_path,
-            cancel_flag_path,
-            callback,
-        ),
-        "smb" => smb_upload(
-            host,
-            port,
-            remote_path,
-            local_file_path,
-            remote_file_name,
-            resume_state_path,
-            cancel_flag_path,
-            callback,
-        ),
+        "sftp" => Err(CoreError::InvalidArgument(SFTP_DISABLED_ERROR.into())),
+        "smb" => Err(CoreError::InvalidArgument(SMB_DISABLED_ERROR.into())),
         other => Err(CoreError::InvalidArgument(format!(
             "unsupported cloud protocol: {}",
             other
@@ -256,7 +264,9 @@ pub fn cloud_upload(
     }
 }
 
-/// 从 WebDAV / SFTP / SMB 远端下载文件（支持 `.resume.json` 断点续传与原子 `.tmp` 落盘）。
+/// 从 WebDAV 远端下载文件（支持断点续传、响应完整性核验与原子 `.tmp` 落盘）。
+///
+/// 明文 SFTP/SMB2 直接返回 fail-closed 错误。
 #[allow(clippy::too_many_arguments)]
 pub fn cloud_download(
     protocol: &str,
@@ -287,26 +297,8 @@ pub fn cloud_download(
             cancel_flag_path,
             callback,
         ),
-        "sftp" => sftp_download(
-            host,
-            port,
-            remote_path,
-            remote_file_name,
-            local_output_path,
-            resume_state_path,
-            cancel_flag_path,
-            callback,
-        ),
-        "smb" => smb_download(
-            host,
-            port,
-            remote_path,
-            remote_file_name,
-            local_output_path,
-            resume_state_path,
-            cancel_flag_path,
-            callback,
-        ),
+        "sftp" => Err(CoreError::InvalidArgument(SFTP_DISABLED_ERROR.into())),
+        "smb" => Err(CoreError::InvalidArgument(SMB_DISABLED_ERROR.into())),
         other => Err(CoreError::InvalidArgument(format!(
             "unsupported cloud protocol: {}",
             other
@@ -315,15 +307,58 @@ pub fn cloud_download(
 }
 
 // ============================================================================
-// 一、纯 Rust WebDAV (HTTP/1.1) 实现
+// 纯 Rust WebDAV (HTTP/1.1) 实现
 // ============================================================================
 
-/// 建立带 `TCP_NODELAY` 与 15s 超时的 TCP 连接。
+/// 拒绝 HTTP 请求头或请求行中的 `\r`、`\n`、`\0`（以及可选空白字符），防止 CRLF 注入。
+fn reject_http_injection(value: &str, field: &str, reject_whitespace: bool) -> CoreResult<()> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(CoreError::InvalidArgument(format!(
+            "WebDAV {} contains illegal control characters",
+            field
+        )));
+    }
+    if reject_whitespace && value.chars().any(char::is_whitespace) {
+        return Err(CoreError::InvalidArgument(format!(
+            "WebDAV {} must not contain whitespace",
+            field
+        )));
+    }
+    Ok(())
+}
+
+/// 校验并规范化 WebDAV 远端目录路径（拒绝 CRLF、空字符、空白与 `..` 路径段）。
+fn validate_remote_dir(remote_dir: &str) -> CoreResult<String> {
+    reject_http_injection(remote_dir.trim(), "remote_path", true)?;
+    let normalized = remote_dir.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok("/".to_string());
+    }
+    let mut segments = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(CoreError::PathTraversal(remote_dir.to_string()));
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+/// 校验主机名并建立带 `TCP_NODELAY` 与 15s 超时的 TCP 连接。
 fn connect_tcp(host: &str, port: u16) -> CoreResult<TcpStream> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidArgument("host must not be empty".into()));
     }
+    reject_http_injection(trimmed, "host", true)?;
     let addr: SocketAddr = (trimmed, port)
         .to_socket_addrs()
         .map_err(|e| CoreError::Io(format!("DNS resolve failed for {}:{}: {}", trimmed, port, e)))?
@@ -373,32 +408,47 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-/// 规范化 WebDAV 远端路径与文件名拼接。
+/// 规范化 WebDAV 远端路径与文件名拼接，拒绝控制字符、空白及路径穿越。
 fn join_remote_path(dir: &str, file_name: &str) -> CoreResult<String> {
     let clean_name = file_name.trim();
+    reject_http_injection(clean_name, "remote_file_name", true)?;
     if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
         || clean_name.contains('/')
         || clean_name.contains('\\')
-        || clean_name.contains("..")
     {
         return Err(CoreError::PathTraversal(file_name.to_string()));
     }
-    let norm_dir = dir.trim().replace('\\', "/");
-    let trimmed_dir = norm_dir.trim_matches('/');
-    if trimmed_dir.is_empty() {
+    let clean_dir = validate_remote_dir(dir)?;
+    if clean_dir == "/" {
         Ok(format!("/{}", clean_name))
     } else {
-        Ok(format!("/{}/{}", trimmed_dir, clean_name))
+        Ok(format!("{}/{}", clean_dir, clean_name))
     }
 }
 
-/// 读取 HTTP/1.1 响应状态码与头部（返回 `(status_code, status_line, content_length, reader)`）。
+/// 已解析的 HTTP/1.1 响应头摘要。
+struct HttpResponseHead {
+    /// HTTP 状态码。
+    code: u16,
+    /// 原始状态行（已去除行尾 CRLF）。
+    status_line: String,
+    /// 可选 `Content-Length` 值。
+    content_length: Option<u64>,
+    /// 是否启用了 `Transfer-Encoding: chunked`。
+    is_chunked: bool,
+    /// `Content-Range: bytes <start>-...` 中的起始字节偏移量。
+    content_range_start: Option<u64>,
+}
+
+/// 读取 HTTP/1.1 响应状态码与头部（严格限制行长与头数量以防 OOM）。
 fn read_http_response_head(
     stream: TcpStream,
-) -> CoreResult<(u16, String, Option<u64>, BufReader<TcpStream>)> {
+) -> CoreResult<(HttpResponseHead, BufReader<TcpStream>)> {
     let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, stream);
     let mut status_line = String::new();
-    if reader.read_line(&mut status_line)? == 0 {
+    if read_line_bounded(&mut reader, &mut status_line, MAX_CONTROL_LINE_BYTES)? == 0 {
         return Err(CoreError::Io("HTTP server closed connection".into()));
     }
     let status_trimmed = status_line.trim_end_matches(['\r', '\n']).to_string();
@@ -409,19 +459,160 @@ fn read_http_response_head(
         .ok_or_else(|| CoreError::Io(format!("malformed HTTP status: {}", status_trimmed)))?;
 
     let mut content_length: Option<u64> = None;
+    let mut is_chunked = false;
+    let mut content_range_start: Option<u64> = None;
+    let mut headers_read = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        if headers_read >= MAX_HTTP_HEADERS {
+            return Err(CoreError::Io("HTTP response exceeded header limit".into()));
+        }
+        let n = read_line_bounded(&mut reader, &mut line, MAX_CONTROL_LINE_BYTES)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
+        headers_read += 1;
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<u64>().ok();
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if val
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                {
+                    is_chunked = true;
+                }
+            } else if key.eq_ignore_ascii_case("content-range") {
+                if let Some(rest) = val.strip_prefix("bytes ") {
+                    if let Some((start_s, _)) = rest.split_once('-') {
+                        content_range_start = start_s.trim().parse::<u64>().ok();
+                    }
+                }
             }
         }
     }
-    Ok((code, status_trimmed, content_length, reader))
+    Ok((
+        HttpResponseHead {
+            code,
+            status_line: status_trimmed,
+            content_length,
+            is_chunked,
+            content_range_start,
+        },
+        reader,
+    ))
+}
+
+/// 严格解码 HTTP/1.1 `Transfer-Encoding: chunked` 响应体并流式写入 `out_file`。
+///
+/// 若遇到提前 EOF、畸形分块长度、缺少分块尾部 CRLF 或缺失终止 `0\r\n` 帧，立即返回错误。
+#[allow(clippy::too_many_arguments)]
+fn read_chunked_to_file(
+    reader: &mut BufReader<TcpStream>,
+    out_file: &mut File,
+    buf: &mut [u8],
+    offset: &mut u64,
+    since_cp: &mut u64,
+    total_hint: u64,
+    transfer_id: &str,
+    resume_state_path: &str,
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<()> {
+    let mut size_line = String::new();
+    let mut crlf = [0u8; 2];
+    loop {
+        tracker.check_cancelled()?;
+        let n = read_line_bounded(reader, &mut size_line, MAX_CONTROL_LINE_BYTES)?;
+        if n == 0 {
+            return Err(CoreError::Io("WebDAV chunked response truncated at chunk size".into()));
+        }
+        let hex_part = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = u64::from_str_radix(hex_part, 16)
+            .map_err(|_| CoreError::Io("malformed HTTP chunk size".into()))?;
+        if chunk_len > MAX_CHUNK_SIZE_BYTES {
+            return Err(CoreError::Io("HTTP chunk size exceeds safety limit".into()));
+        }
+        if chunk_len == 0 {
+            // 消耗可选 trailer 头直至空行；若连接提前关闭则视为未完整结束。
+            let mut trailer = String::new();
+            let mut trailer_count = 0usize;
+            loop {
+                if trailer_count >= MAX_HTTP_HEADERS {
+                    return Err(CoreError::Io("HTTP chunked trailer exceeded limit".into()));
+                }
+                let tn = read_line_bounded(reader, &mut trailer, MAX_CONTROL_LINE_BYTES)?;
+                if tn == 0 {
+                    return Err(CoreError::Io(
+                        "WebDAV chunked response truncated before terminating CRLF".into(),
+                    ));
+                }
+                if trailer == "\r\n" || trailer == "\n" {
+                    return Ok(());
+                }
+                trailer_count += 1;
+            }
+        }
+        let mut remaining = chunk_len;
+        while remaining > 0 {
+            tracker.check_cancelled()?;
+            let want = (remaining as usize).min(buf.len());
+            let read_n = reader.read(&mut buf[..want])?;
+            if read_n == 0 {
+                return Err(CoreError::Io("WebDAV chunked body truncated mid-chunk".into()));
+            }
+            out_file.write_all(&buf[..read_n])?;
+            remaining -= read_n as u64;
+            *offset = offset.saturating_add(read_n as u64);
+            *since_cp = since_cp.saturating_add(read_n as u64);
+            tracker.advance(read_n as u64)?;
+            if *since_cp >= CHECKPOINT_FLUSH_BYTES {
+                *since_cp = 0;
+                let _ = save_resume_checkpoint(
+                    resume_state_path,
+                    &ResumeCheckpoint {
+                        transfer_id: transfer_id.to_string(),
+                        file_size: total_hint,
+                        offset_bytes: *offset,
+                        completed_stripes: Vec::new(),
+                        blake3_partial: String::new(),
+                    },
+                );
+            }
+        }
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(CoreError::Io("malformed CRLF delimiter after HTTP chunk".into()));
+        }
+    }
+}
+
+/// 持久化 WebDAV 下载断点（仅当 `offset > 0` 且未超出已知总长时更新，避免写入越界断点）。
+fn persist_download_checkpoint(
+    resume_state_path: &str,
+    transfer_id: &str,
+    file_size: u64,
+    offset: u64,
+) {
+    if offset == 0 || (file_size > 0 && offset >= file_size) {
+        return;
+    }
+    let _ = save_resume_checkpoint(
+        resume_state_path,
+        &ResumeCheckpoint {
+            transfer_id: transfer_id.to_string(),
+            file_size,
+            offset_bytes: offset,
+            completed_stripes: Vec::new(),
+            blake3_partial: String::new(),
+        },
+    );
 }
 
 /// 测试 WebDAV 远端可达性（`OPTIONS`）。
@@ -440,26 +631,29 @@ fn webdav_test(
         ));
     }
     let effective_port = if port == 0 { 80 } else { port };
-    let path = if remote_path.trim().is_empty() {
-        "/"
-    } else {
-        remote_path.trim()
-    };
-    let mut stream = connect_tcp(host, effective_port)?;
+    let host_clean = host.trim();
+    let path = validate_remote_dir(remote_path)?;
+    let mut stream = connect_tcp(host_clean, effective_port)?;
     let auth = build_basic_auth_header(username, password).unwrap_or_default();
     let req = format!(
         "OPTIONS {} HTTP/1.1\r\nHost: {}:{}\r\n{}Connection: close\r\n\r\n",
-        path, host, effective_port, auth
+        path, host_clean, effective_port, auth
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
-    let (code, status, _, _) = read_http_response_head(stream)?;
-    if (200..400).contains(&code) || code == 405 {
-        Ok(status)
-    } else if code == 401 || code == 403 {
-        Err(CoreError::AuthFailed(format!("WebDAV auth failed ({})", code)))
+    let (head, _) = read_http_response_head(stream)?;
+    if (200..400).contains(&head.code) || head.code == 405 {
+        Ok(head.status_line)
+    } else if head.code == 401 || head.code == 403 {
+        Err(CoreError::AuthFailed(format!(
+            "WebDAV auth failed ({})",
+            head.code
+        )))
     } else {
-        Err(CoreError::Io(format!("WebDAV OPTIONS failed: {}", status)))
+        Err(CoreError::Io(format!(
+            "WebDAV OPTIONS failed: {}",
+            head.status_line
+        )))
     }
 }
 
@@ -471,46 +665,53 @@ fn webdav_head_size(
     password: &str,
     full_path: &str,
 ) -> CoreResult<Option<u64>> {
-    let mut stream = connect_tcp(host, port)?;
+    let host_clean = host.trim();
+    reject_http_injection(full_path, "remote_path", true)?;
+    let mut stream = connect_tcp(host_clean, port)?;
     let auth = build_basic_auth_header(username, password).unwrap_or_default();
     let req = format!(
         "HEAD {} HTTP/1.1\r\nHost: {}:{}\r\n{}Connection: close\r\n\r\n",
-        full_path, host, port, auth
+        full_path, host_clean, port, auth
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
-    let (code, _, len, _) = read_http_response_head(stream)?;
-    if code == 200 {
-        Ok(len)
+    let (head, _) = read_http_response_head(stream)?;
+    if head.code == 200 {
+        Ok(head.content_length)
     } else {
         Ok(None)
     }
 }
 
-/// 逐级尝试 `MKCOL` 创建 WebDAV 目标目录（忽略 201/405 已存在状态）。
+/// 逐级尝试 `MKCOL` 创建 WebDAV 目标目录（先校验路径无注入与 `..`）。
 fn webdav_ensure_dir(
     host: &str,
     port: u16,
     username: &str,
     password: &str,
     remote_dir: &str,
-) {
-    let norm = remote_dir.trim().replace('\\', "/");
+) -> CoreResult<()> {
+    let host_clean = host.trim();
+    let validated = validate_remote_dir(remote_dir)?;
+    if validated == "/" {
+        return Ok(());
+    }
     let auth = build_basic_auth_header(username, password).unwrap_or_default();
     let mut prefix = String::new();
-    for seg in norm.split('/').filter(|s| !s.is_empty() && *s != ".") {
+    for seg in validated.split('/').filter(|s| !s.is_empty()) {
         prefix.push('/');
         prefix.push_str(seg);
-        if let Ok(mut stream) = connect_tcp(host, port) {
+        if let Ok(mut stream) = connect_tcp(host_clean, port) {
             let req = format!(
                 "MKCOL {} HTTP/1.1\r\nHost: {}:{}\r\n{}Connection: close\r\n\r\n",
-                prefix, host, port, auth
+                prefix, host_clean, port, auth
             );
             let _ = stream.write_all(req.as_bytes());
             let _ = stream.flush();
             let _ = read_http_response_head(stream);
         }
     }
+    Ok(())
 }
 
 /// WebDAV 流式上传（支持 `HEAD` 探测 + `Content-Range` 断点续传 + `.resume.json` 持久化）。
@@ -537,13 +738,14 @@ fn webdav_upload(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
+    let host_clean = host.trim();
     let effective_port = if port == 0 { 80 } else { port };
     let full_remote = join_remote_path(remote_path, remote_file_name)?;
     let local_p = Path::new(local_file_path);
     let file_size = fs::metadata(local_p)?.len();
-    let transfer_id = format!("webdav:up:{}:{}", host, full_remote);
+    let transfer_id = format!("webdav:up:{}:{}", host_clean, full_remote);
 
-    webdav_ensure_dir(host, effective_port, username, password, remote_path);
+    webdav_ensure_dir(host_clean, effective_port, username, password, remote_path)?;
 
     // 确定安全断点偏移量：需同时满足本地检查点与远端 HEAD 大小一致
     let mut resume_offset: u64 = 0;
@@ -551,7 +753,7 @@ fn webdav_upload(
         if cp.transfer_id == transfer_id && cp.file_size == file_size && cp.offset_bytes < file_size
         {
             if let Ok(Some(remote_len)) =
-                webdav_head_size(host, effective_port, username, password, &full_remote)
+                webdav_head_size(host_clean, effective_port, username, password, &full_remote)
             {
                 resume_offset = cp.offset_bytes.min(remote_len);
             }
@@ -559,7 +761,7 @@ fn webdav_upload(
     }
 
     let remaining = file_size.saturating_sub(resume_offset);
-    let mut stream = connect_tcp(host, effective_port)?;
+    let mut stream = connect_tcp(host_clean, effective_port)?;
     let auth = build_basic_auth_header(username, password).unwrap_or_default();
     let range_hdr = if resume_offset > 0 && remaining > 0 {
         format!(
@@ -573,7 +775,7 @@ fn webdav_upload(
     };
     let req_head = format!(
         "PUT {} HTTP/1.1\r\nHost: {}:{}\r\n{}Content-Length: {}\r\n{}Connection: close\r\n\r\n",
-        full_remote, host, effective_port, auth, remaining, range_hdr
+        full_remote, host_clean, effective_port, auth, remaining, range_hdr
     );
     stream.write_all(req_head.as_bytes())?;
 
@@ -618,9 +820,12 @@ fn webdav_upload(
     writer.flush()?;
     drop(writer);
 
-    let (code, status, _, _) = read_http_response_head(stream)?;
-    if !(200..300).contains(&code) {
-        return Err(CoreError::Io(format!("WebDAV PUT failed: {}", status)));
+    let (head, _) = read_http_response_head(stream)?;
+    if !(200..300).contains(&head.code) {
+        return Err(CoreError::Io(format!(
+            "WebDAV PUT failed: {}",
+            head.status_line
+        )));
     }
 
     clear_resume_checkpoint(resume_state_path);
@@ -633,7 +838,10 @@ fn webdav_upload(
         bytes_transferred: Some(file_size),
         resumed_from_bytes: Some(resume_offset),
         elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(file_size.saturating_sub(resume_offset), elapsed_ms)),
+        avg_speed_bytes_per_sec: Some(compute_avg_speed(
+            file_size.saturating_sub(resume_offset),
+            elapsed_ms,
+        )),
         blake3: Some(blake3_hex),
         remote_path: Some(full_remote),
         local_path: None,
@@ -642,7 +850,7 @@ fn webdav_upload(
     })
 }
 
-/// WebDAV 流式下载（支持 `Range: bytes=<offset>-` 断点续传、`.tmp` 原子替换与 BLAKE3 校验）。
+/// WebDAV 流式下载（严格校验 `Content-Range`、chunked 结束帧与总字节数，失败时保留 `.tmp` 与检查点）。
 #[allow(clippy::too_many_arguments)]
 fn webdav_download(
     host: &str,
@@ -671,6 +879,7 @@ fn webdav_download(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
+    let host_clean = host.trim();
     let effective_port = if port == 0 { 80 } else { port };
     let full_remote = join_remote_path(remote_path, remote_file_name)?;
     let out_p = Path::new(local_output_path);
@@ -680,9 +889,9 @@ fn webdav_download(
         }
     }
     let tmp_p = PathBuf::from(format!("{}.tmp", local_output_path));
-    let transfer_id = format!("webdav:down:{}:{}", host, full_remote);
+    let transfer_id = format!("webdav:down:{}:{}", host_clean, full_remote);
 
-    let remote_total = webdav_head_size(host, effective_port, username, password, &full_remote)?
+    let remote_total = webdav_head_size(host_clean, effective_port, username, password, &full_remote)?
         .unwrap_or(0);
     let mut resume_offset: u64 = 0;
     if tmp_p.exists() {
@@ -699,7 +908,7 @@ fn webdav_download(
         }
     }
 
-    let mut stream = connect_tcp(host, effective_port)?;
+    let mut stream = connect_tcp(host_clean, effective_port)?;
     let auth = build_basic_auth_header(username, password).unwrap_or_default();
     let range_hdr = if resume_offset > 0 {
         format!("Range: bytes={}-\r\n", resume_offset)
@@ -708,26 +917,44 @@ fn webdav_download(
     };
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}:{}\r\n{}{}Connection: close\r\n\r\n",
-        full_remote, host, effective_port, auth, range_hdr
+        full_remote, host_clean, effective_port, auth, range_hdr
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
-    let (code, status, content_len, mut reader) = read_http_response_head(stream)?;
-    if code != 200 && code != 206 {
-        return Err(CoreError::Io(format!("WebDAV GET failed: {}", status)));
+    let (head, mut reader) = read_http_response_head(stream)?;
+    if head.code != 200 && head.code != 206 {
+        return Err(CoreError::Io(format!(
+            "WebDAV GET failed: {}",
+            head.status_line
+        )));
     }
-    if code == 200 {
+    if head.code == 206 && resume_offset > 0 && head.content_range_start != Some(resume_offset) {
+        return Err(CoreError::Io(
+            "WebDAV 206 Content-Range start offset mismatch".into(),
+        ));
+    }
+    if head.code == 200 {
         // 服务端不支持 Range 时安全回退为从头覆盖写入
         resume_offset = 0;
     }
 
-    let total_size = if remote_total > 0 {
-        remote_total
+    let expected_total: Option<u64> = if remote_total > 0 {
+        Some(remote_total)
+    } else if !head.is_chunked {
+        head.content_length
+            .map(|cl| resume_offset.saturating_add(cl))
     } else {
-        resume_offset.saturating_add(content_len.unwrap_or(0))
+        None
     };
 
+    if expected_total.is_none() && !head.is_chunked {
+        return Err(CoreError::Io(
+            "WebDAV response missing Content-Length and Transfer-Encoding: chunked".into(),
+        ));
+    }
+
+    let progress_total = expected_total.unwrap_or(0);
     let mut out_file = if resume_offset > 0 {
         let mut f = OpenOptions::new().write(true).open(&tmp_p)?;
         f.set_len(resume_offset)?;
@@ -737,7 +964,7 @@ fn webdav_download(
         File::create(&tmp_p)?
     };
 
-    let mut tracker = ProgressTracker::new(total_size, cancel_checker.clone(), callback);
+    let mut tracker = ProgressTracker::new(progress_total, cancel_checker.clone(), callback);
     if resume_offset > 0 {
         tracker.advance(resume_offset)?;
     }
@@ -745,33 +972,63 @@ fn webdav_download(
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut offset = resume_offset;
     let mut since_cp: u64 = 0;
-    loop {
-        tracker.check_cancelled()?;
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        out_file.write_all(&buf[..n])?;
-        offset = offset.saturating_add(n as u64);
-        since_cp = since_cp.saturating_add(n as u64);
-        tracker.advance(n as u64)?;
-        if since_cp >= CHECKPOINT_FLUSH_BYTES {
-            since_cp = 0;
-            let _ = save_resume_checkpoint(
+
+    let download_res: CoreResult<()> = (|| {
+        if head.is_chunked {
+            read_chunked_to_file(
+                &mut reader,
+                &mut out_file,
+                &mut buf,
+                &mut offset,
+                &mut since_cp,
+                progress_total,
+                &transfer_id,
                 resume_state_path,
-                &ResumeCheckpoint {
-                    transfer_id: transfer_id.clone(),
-                    file_size: total_size,
-                    offset_bytes: offset,
-                    completed_stripes: Vec::new(),
-                    blake3_partial: String::new(),
-                },
-            );
+                &mut tracker,
+            )?;
+        } else {
+            loop {
+                tracker.check_cancelled()?;
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out_file.write_all(&buf[..n])?;
+                offset = offset.saturating_add(n as u64);
+                since_cp = since_cp.saturating_add(n as u64);
+                tracker.advance(n as u64)?;
+                if since_cp >= CHECKPOINT_FLUSH_BYTES {
+                    since_cp = 0;
+                    persist_download_checkpoint(
+                        resume_state_path,
+                        &transfer_id,
+                        progress_total,
+                        offset,
+                    );
+                }
+            }
         }
-    }
+        // 严格校验实际落盘偏移量与已知总长度一致，防止静默接受截断响应。
+        if let Some(expected) = expected_total {
+            if offset != expected {
+                return Err(CoreError::Io(format!(
+                    "WebDAV download truncated: received {} of {} bytes",
+                    offset, expected
+                )));
+            }
+        }
+        Ok(())
+    })();
+
     out_file.flush()?;
     out_file.sync_all()?;
     drop(out_file);
+
+    if let Err(err) = download_res {
+        // 失败或截断时保留 .tmp 与更新后的 .resume.json，绝不覆盖目标文件或清空断点。
+        persist_download_checkpoint(resume_state_path, &transfer_id, progress_total, offset);
+        return Err(err);
+    }
 
     let blake3_hex = compute_file_blake3(&tmp_p, &mut buf, &cancel_checker)?;
     atomic_replace_file(&tmp_p, out_p)?;
@@ -785,7 +1042,10 @@ fn webdav_download(
         bytes_transferred: Some(offset),
         resumed_from_bytes: Some(resume_offset),
         elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(offset.saturating_sub(resume_offset), elapsed_ms)),
+        avg_speed_bytes_per_sec: Some(compute_avg_speed(
+            offset.saturating_sub(resume_offset),
+            elapsed_ms,
+        )),
         blake3: Some(blake3_hex),
         remote_path: None,
         local_path: Some(local_output_path.to_string()),
@@ -795,793 +1055,13 @@ fn webdav_download(
 }
 
 // ============================================================================
-// 二、纯 Rust SFTP v3 分帧协议客户端（零 libssh2 / OpenSSL 依赖）
-// ============================================================================
-
-/// SFTP v3 数据包类型常量。
-const SSH_FXP_INIT: u8 = 1;
-const SSH_FXP_VERSION: u8 = 2;
-const SSH_FXP_OPEN: u8 = 3;
-const SSH_FXP_CLOSE: u8 = 4;
-const SSH_FXP_READ: u8 = 5;
-const SSH_FXP_WRITE: u8 = 6;
-const SSH_FXP_STAT: u8 = 17;
-const SSH_FXP_STATUS: u8 = 101;
-const SSH_FXP_HANDLE: u8 = 102;
-const SSH_FXP_DATA: u8 = 103;
-const SSH_FXP_ATTRS: u8 = 105;
-
-/// 发送一条 SFTP v3 二进制帧（`u32 be len + u8 type + payload`）。
-fn sftp_send_packet(stream: &mut TcpStream, pkt_type: u8, payload: &[u8]) -> CoreResult<()> {
-    let total_len = (1 + payload.len()) as u32;
-    stream.write_all(&total_len.to_be_bytes())?;
-    stream.write_all(&[pkt_type])?;
-    stream.write_all(payload)?;
-    stream.flush()?;
-    Ok(())
-}
-
-/// 读取一条 SFTP v3 二进制帧（自动检测原始 SSH-2.0 横幅以给出清晰诊断）。
-fn sftp_recv_packet(stream: &mut TcpStream) -> CoreResult<(u8, Vec<u8>)> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf)?;
-    if &len_buf == b"SSH-" {
-        return Err(CoreError::Io(
-            "remote port returned raw SSH-2.0 banner; direct SFTP v3 framing requires an SFTP bridge"
-                .into(),
-        ));
-    }
-    let pkt_len = u32::from_be_bytes(len_buf) as usize;
-    if pkt_len == 0 || pkt_len > 8 * 1024 * 1024 {
-        return Err(CoreError::InvalidArchive(format!(
-            "invalid SFTP packet length: {}",
-            pkt_len
-        )));
-    }
-    let mut body = vec![0u8; pkt_len];
-    stream.read_exact(&mut body)?;
-    let pkt_type = body[0];
-    Ok((pkt_type, body[1..].to_vec()))
-}
-
-/// 向缓冲追加 SFTP 字符串（`u32 be len + bytes`）。
-fn sftp_put_bytes(buf: &mut Vec<u8>, data: &[u8]) {
-    buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    buf.extend_from_slice(data);
-}
-
-/// 从 SFTP 载荷偏移处读取 `u32 be` 长度前缀字节切片。
-fn sftp_get_bytes(payload: &[u8], offset: &mut usize) -> CoreResult<Vec<u8>> {
-    if *offset + 4 > payload.len() {
-        return Err(CoreError::InvalidArchive("truncated SFTP string length".into()));
-    }
-    let len = u32::from_be_bytes(payload[*offset..*offset + 4].try_into().unwrap()) as usize;
-    *offset += 4;
-    if *offset + len > payload.len() {
-        return Err(CoreError::InvalidArchive("truncated SFTP string payload".into()));
-    }
-    let slice = payload[*offset..*offset + len].to_vec();
-    *offset += len;
-    Ok(slice)
-}
-
-/// 执行 SFTP v3 `INIT` 握手并返回服务端版本号。
-fn sftp_init(stream: &mut TcpStream) -> CoreResult<u32> {
-    sftp_send_packet(stream, SSH_FXP_INIT, &3u32.to_be_bytes())?;
-    let (ptype, body) = sftp_recv_packet(stream)?;
-    if ptype != SSH_FXP_VERSION || body.len() < 4 {
-        return Err(CoreError::Io("SFTP handshake did not return VERSION".into()));
-    }
-    Ok(u32::from_be_bytes(body[0..4].try_into().unwrap()))
-}
-
-/// 测试 SFTP v3 服务端连通性。
-fn sftp_test(host: &str, port: u16) -> CoreResult<String> {
-    let effective_port = if port == 0 { 22 } else { port };
-    let mut stream = connect_tcp(host, effective_port)?;
-    let ver = sftp_init(&mut stream)?;
-    Ok(format!("SFTP v{}", ver))
-}
-
-/// 通过 SFTP v3 `SSH_FXP_WRITE` 按偏移量执行支持断点续传的文件上传。
-#[allow(clippy::too_many_arguments)]
-fn sftp_upload(
-    host: &str,
-    port: u16,
-    remote_path: &str,
-    local_file_path: &str,
-    remote_file_name: &str,
-    resume_state_path: &str,
-    cancel_flag_path: &str,
-    callback: &mut dyn ProgressCallback,
-) -> CoreResult<CloudTransferResult> {
-    let cancel_checker = CancelChecker::new(cancel_flag_path);
-    cancel_checker.check()?;
-
-    let effective_port = if port == 0 { 22 } else { port };
-    let full_remote = join_remote_path(remote_path, remote_file_name)?;
-    let local_p = Path::new(local_file_path);
-    let file_size = fs::metadata(local_p)?.len();
-    let transfer_id = format!("sftp:up:{}:{}", host, full_remote);
-
-    let mut stream = connect_tcp(host, effective_port)?;
-    let _ = sftp_init(&mut stream)?;
-
-    // 探测远端已有文件大小以校验断点续传偏移
-    let mut resume_offset: u64 = 0;
-    if let Some(cp) = load_resume_checkpoint(resume_state_path) {
-        if cp.transfer_id == transfer_id && cp.file_size == file_size && cp.offset_bytes < file_size
-        {
-            let mut stat_req = Vec::new();
-            stat_req.extend_from_slice(&1u32.to_be_bytes());
-            sftp_put_bytes(&mut stat_req, full_remote.as_bytes());
-            sftp_send_packet(&mut stream, SSH_FXP_STAT, &stat_req)?;
-            if let Ok((SSH_FXP_ATTRS, body)) = sftp_recv_packet(&mut stream) {
-                if body.len() >= 16 {
-                    let remote_sz = u64::from_be_bytes(body[8..16].try_into().unwrap());
-                    resume_offset = cp.offset_bytes.min(remote_sz);
-                }
-            }
-        }
-    }
-
-    // OPEN（flags: WRITE | CREAT，若无续传则加 TRUNC）
-    let pflags: u32 = if resume_offset > 0 { 0x02 | 0x08 } else { 0x02 | 0x08 | 0x10 };
-    let mut open_req = Vec::new();
-    open_req.extend_from_slice(&2u32.to_be_bytes());
-    sftp_put_bytes(&mut open_req, full_remote.as_bytes());
-    open_req.extend_from_slice(&pflags.to_be_bytes());
-    open_req.extend_from_slice(&0u32.to_be_bytes()); // empty attrs flags
-    sftp_send_packet(&mut stream, SSH_FXP_OPEN, &open_req)?;
-    let (otype, obody) = sftp_recv_packet(&mut stream)?;
-    if otype != SSH_FXP_HANDLE || obody.len() < 8 {
-        return Err(CoreError::Io("SFTP OPEN failed".into()));
-    }
-    let mut off_parse = 4usize;
-    let handle = sftp_get_bytes(&obody, &mut off_parse)?;
-
-    let mut tracker = ProgressTracker::new(file_size, cancel_checker.clone(), callback);
-    if resume_offset > 0 {
-        tracker.advance(resume_offset)?;
-    }
-
-    let mut file = File::open(local_p)?;
-    if resume_offset > 0 {
-        file.seek(SeekFrom::Start(resume_offset))?;
-    }
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut offset = resume_offset;
-    let mut req_id: u32 = 10;
-    let mut since_cp: u64 = 0;
-
-    while offset < file_size {
-        tracker.check_cancelled()?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let mut wreq = Vec::with_capacity(24 + handle.len() + n);
-        wreq.extend_from_slice(&req_id.to_be_bytes());
-        req_id = req_id.wrapping_add(1);
-        sftp_put_bytes(&mut wreq, &handle);
-        wreq.extend_from_slice(&offset.to_be_bytes());
-        sftp_put_bytes(&mut wreq, &buf[..n]);
-        sftp_send_packet(&mut stream, SSH_FXP_WRITE, &wreq)?;
-        let (rtype, rbody) = sftp_recv_packet(&mut stream)?;
-        if rtype != SSH_FXP_STATUS
-            || rbody.len() < 8
-            || u32::from_be_bytes(rbody[4..8].try_into().unwrap()) != 0
-        {
-            return Err(CoreError::Io("SFTP WRITE returned non-OK status".into()));
-        }
-        offset = offset.saturating_add(n as u64);
-        since_cp = since_cp.saturating_add(n as u64);
-        tracker.advance(n as u64)?;
-        if since_cp >= CHECKPOINT_FLUSH_BYTES {
-            since_cp = 0;
-            let _ = save_resume_checkpoint(
-                resume_state_path,
-                &ResumeCheckpoint {
-                    transfer_id: transfer_id.clone(),
-                    file_size,
-                    offset_bytes: offset,
-                    completed_stripes: Vec::new(),
-                    blake3_partial: String::new(),
-                },
-            );
-        }
-    }
-
-    let mut creq = Vec::new();
-    creq.extend_from_slice(&req_id.to_be_bytes());
-    sftp_put_bytes(&mut creq, &handle);
-    let _ = sftp_send_packet(&mut stream, SSH_FXP_CLOSE, &creq);
-    let _ = sftp_recv_packet(&mut stream);
-
-    clear_resume_checkpoint(resume_state_path);
-    let blake3_hex = compute_file_blake3(local_p, &mut buf, &cancel_checker)?;
-    tracker.finish();
-    let elapsed_ms = tracker.elapsed_ms();
-    Ok(CloudTransferResult {
-        ok: true,
-        protocol: "sftp".to_string(),
-        bytes_transferred: Some(file_size),
-        resumed_from_bytes: Some(resume_offset),
-        elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(file_size.saturating_sub(resume_offset), elapsed_ms)),
-        blake3: Some(blake3_hex),
-        remote_path: Some(full_remote),
-        local_path: None,
-        error: None,
-        cancelled: None,
-    })
-}
-
-/// 通过 SFTP v3 `SSH_FXP_READ` 按偏移量执行支持断点续传与原子落盘的文件下载。
-#[allow(clippy::too_many_arguments)]
-fn sftp_download(
-    host: &str,
-    port: u16,
-    remote_path: &str,
-    remote_file_name: &str,
-    local_output_path: &str,
-    resume_state_path: &str,
-    cancel_flag_path: &str,
-    callback: &mut dyn ProgressCallback,
-) -> CoreResult<CloudTransferResult> {
-    if local_output_path.trim().is_empty() {
-        return Err(CoreError::InvalidArgument(
-            "local_output_path must not be empty".into(),
-        ));
-    }
-    let cancel_checker = CancelChecker::new(cancel_flag_path);
-    cancel_checker.check()?;
-
-    let effective_port = if port == 0 { 22 } else { port };
-    let full_remote = join_remote_path(remote_path, remote_file_name)?;
-    let out_p = Path::new(local_output_path);
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_p = PathBuf::from(format!("{}.tmp", local_output_path));
-    let transfer_id = format!("sftp:down:{}:{}", host, full_remote);
-
-    let mut stream = connect_tcp(host, effective_port)?;
-    let _ = sftp_init(&mut stream)?;
-
-    // STAT 获取远端文件总长度
-    let mut stat_req = Vec::new();
-    stat_req.extend_from_slice(&1u32.to_be_bytes());
-    sftp_put_bytes(&mut stat_req, full_remote.as_bytes());
-    sftp_send_packet(&mut stream, SSH_FXP_STAT, &stat_req)?;
-    let (stype, sbody) = sftp_recv_packet(&mut stream)?;
-    if stype != SSH_FXP_ATTRS || sbody.len() < 16 {
-        return Err(CoreError::Io("SFTP STAT failed for remote file".into()));
-    }
-    let total_size = u64::from_be_bytes(sbody[8..16].try_into().unwrap());
-
-    let mut resume_offset: u64 = 0;
-    if tmp_p.exists() {
-        let tmp_len = fs::metadata(&tmp_p)?.len();
-        if let Some(cp) = load_resume_checkpoint(resume_state_path) {
-            if cp.transfer_id == transfer_id
-                && cp.file_size == total_size
-                && tmp_len >= cp.offset_bytes
-                && cp.offset_bytes < total_size
-            {
-                resume_offset = cp.offset_bytes;
-            }
-        }
-    }
-
-    // 打开远端文件用于只读下载（READ = 0x01）
-    let mut open_req = Vec::new();
-    open_req.extend_from_slice(&2u32.to_be_bytes());
-    sftp_put_bytes(&mut open_req, full_remote.as_bytes());
-    open_req.extend_from_slice(&0x01u32.to_be_bytes());
-    open_req.extend_from_slice(&0u32.to_be_bytes());
-    sftp_send_packet(&mut stream, SSH_FXP_OPEN, &open_req)?;
-    let (otype, obody) = sftp_recv_packet(&mut stream)?;
-    if otype != SSH_FXP_HANDLE || obody.len() < 8 {
-        return Err(CoreError::Io("SFTP OPEN for read failed".into()));
-    }
-    let mut off_parse = 4usize;
-    let handle = sftp_get_bytes(&obody, &mut off_parse)?;
-
-    let mut out_file = if resume_offset > 0 {
-        let mut f = OpenOptions::new().write(true).open(&tmp_p)?;
-        f.set_len(resume_offset)?;
-        f.seek(SeekFrom::Start(resume_offset))?;
-        f
-    } else {
-        File::create(&tmp_p)?
-    };
-
-    let mut tracker = ProgressTracker::new(total_size, cancel_checker.clone(), callback);
-    if resume_offset > 0 {
-        tracker.advance(resume_offset)?;
-    }
-
-    let mut offset = resume_offset;
-    let mut req_id: u32 = 10;
-    let mut since_cp: u64 = 0;
-
-    while offset < total_size {
-        tracker.check_cancelled()?;
-        let to_read = (total_size - offset).min(COPY_BUF_SIZE as u64) as u32;
-        let mut rreq = Vec::with_capacity(24 + handle.len());
-        rreq.extend_from_slice(&req_id.to_be_bytes());
-        req_id = req_id.wrapping_add(1);
-        sftp_put_bytes(&mut rreq, &handle);
-        rreq.extend_from_slice(&offset.to_be_bytes());
-        rreq.extend_from_slice(&to_read.to_be_bytes());
-        sftp_send_packet(&mut stream, SSH_FXP_READ, &rreq)?;
-
-        let (rtype, rbody) = sftp_recv_packet(&mut stream)?;
-        if rtype == SSH_FXP_STATUS {
-            break;
-        }
-        if rtype != SSH_FXP_DATA || rbody.len() < 8 {
-            return Err(CoreError::Io("SFTP READ returned unexpected packet".into()));
-        }
-        let mut data_off = 4usize;
-        let chunk = sftp_get_bytes(&rbody, &mut data_off)?;
-        if chunk.is_empty() {
-            break;
-        }
-        out_file.write_all(&chunk)?;
-        offset = offset.saturating_add(chunk.len() as u64);
-        since_cp = since_cp.saturating_add(chunk.len() as u64);
-        tracker.advance(chunk.len() as u64)?;
-        if since_cp >= CHECKPOINT_FLUSH_BYTES {
-            since_cp = 0;
-            let _ = save_resume_checkpoint(
-                resume_state_path,
-                &ResumeCheckpoint {
-                    transfer_id: transfer_id.clone(),
-                    file_size: total_size,
-                    offset_bytes: offset,
-                    completed_stripes: Vec::new(),
-                    blake3_partial: String::new(),
-                },
-            );
-        }
-    }
-    out_file.flush()?;
-    out_file.sync_all()?;
-    drop(out_file);
-
-    let mut creq = Vec::new();
-    creq.extend_from_slice(&req_id.to_be_bytes());
-    sftp_put_bytes(&mut creq, &handle);
-    let _ = sftp_send_packet(&mut stream, SSH_FXP_CLOSE, &creq);
-    let _ = sftp_recv_packet(&mut stream);
-
-    let mut hash_buf = vec![0u8; COPY_BUF_SIZE];
-    let blake3_hex = compute_file_blake3(&tmp_p, &mut hash_buf, &cancel_checker)?;
-    atomic_replace_file(&tmp_p, out_p)?;
-    clear_resume_checkpoint(resume_state_path);
-
-    tracker.finish();
-    let elapsed_ms = tracker.elapsed_ms();
-    Ok(CloudTransferResult {
-        ok: true,
-        protocol: "sftp".to_string(),
-        bytes_transferred: Some(offset),
-        resumed_from_bytes: Some(resume_offset),
-        elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(offset.saturating_sub(resume_offset), elapsed_ms)),
-        blake3: Some(blake3_hex),
-        remote_path: None,
-        local_path: Some(local_output_path.to_string()),
-        error: None,
-        cancelled: None,
-    })
-}
-
-// ============================================================================
-// 三、纯 Rust SMB2/3 (NetBIOS-over-TCP 445) 分帧协议客户端
-// ============================================================================
-
-/// SMB2 协议头魔数（`\xFE S M B`）。
-const SMB2_MAGIC: [u8; 4] = [0xFE, b'S', b'M', b'B'];
-const SMB2_CMD_NEGOTIATE: u16 = 0x0000;
-const SMB2_CMD_SESSION_SETUP: u16 = 0x0001;
-const SMB2_CMD_TREE_CONNECT: u16 = 0x0003;
-const SMB2_CMD_CREATE: u16 = 0x0005;
-const SMB2_CMD_CLOSE: u16 = 0x0006;
-const SMB2_CMD_READ: u16 = 0x0008;
-const SMB2_CMD_WRITE: u16 = 0x0009;
-
-/// 发送一条 SMB2 NetBIOS-over-TCP 帧（4 字节大端长度 + 64 字节 SMB2 头 + 载荷）。
-fn smb2_send(
-    stream: &mut TcpStream,
-    command: u16,
-    msg_id: u64,
-    tree_id: u32,
-    session_id: u64,
-    body: &[u8],
-) -> CoreResult<()> {
-    let mut header = [0u8; 64];
-    header[0..4].copy_from_slice(&SMB2_MAGIC);
-    header[4..6].copy_from_slice(&64u16.to_le_bytes()); // StructureSize
-    header[12..14].copy_from_slice(&command.to_le_bytes());
-    header[24..32].copy_from_slice(&msg_id.to_le_bytes());
-    header[36..40].copy_from_slice(&tree_id.to_le_bytes());
-    header[40..48].copy_from_slice(&session_id.to_le_bytes());
-
-    let nbss_len = (64 + body.len()) as u32;
-    stream.write_all(&nbss_len.to_be_bytes())?;
-    stream.write_all(&header)?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    Ok(())
-}
-
-/// 读取一条 SMB2 响应帧，返回 `(nt_status, tree_id, session_id, body)`。
-fn smb2_recv(stream: &mut TcpStream) -> CoreResult<(u32, u32, u64, Vec<u8>)> {
-    let mut nbss = [0u8; 4];
-    stream.read_exact(&mut nbss)?;
-    let frame_len = u32::from_be_bytes(nbss) as usize;
-    if frame_len < 64 || frame_len > 8 * 1024 * 1024 {
-        return Err(CoreError::InvalidArchive(format!(
-            "invalid SMB2 frame length: {}",
-            frame_len
-        )));
-    }
-    let mut frame = vec![0u8; frame_len];
-    stream.read_exact(&mut frame)?;
-    if frame[0..4] != SMB2_MAGIC {
-        return Err(CoreError::InvalidArchive("invalid SMB2 response magic".into()));
-    }
-    let status = u32::from_le_bytes(frame[8..12].try_into().unwrap());
-    let tree_id = u32::from_le_bytes(frame[36..40].try_into().unwrap());
-    let session_id = u64::from_le_bytes(frame[40..48].try_into().unwrap());
-    Ok((status, tree_id, session_id, frame[64..].to_vec()))
-}
-
-/// 完成 SMB2 `NEGOTIATE -> SESSION_SETUP -> TREE_CONNECT` 会话初始化。
-fn smb_connect_tree(
-    host: &str,
-    port: u16,
-    share_path: &str,
-) -> CoreResult<(TcpStream, u32, u64, u64)> {
-    let effective_port = if port == 0 { 445 } else { port };
-    let mut stream = connect_tcp(host, effective_port)?;
-    let mut msg_id: u64 = 1;
-
-    // 1. 协议协商（支持 SMB 2.1 / 3.0 / 3.1.1 方言）
-    let mut neg_body = vec![0u8; 36 + 6];
-    neg_body[0..2].copy_from_slice(&36u16.to_le_bytes());
-    neg_body[2..4].copy_from_slice(&3u16.to_le_bytes()); // 方言数量 = 3
-    neg_body[36..38].copy_from_slice(&0x0210u16.to_le_bytes());
-    neg_body[38..40].copy_from_slice(&0x0300u16.to_le_bytes());
-    neg_body[40..42].copy_from_slice(&0x0311u16.to_le_bytes());
-    smb2_send(&mut stream, SMB2_CMD_NEGOTIATE, msg_id, 0, 0, &neg_body)?;
-    msg_id += 1;
-    let (st, _, _, _) = smb2_recv(&mut stream)?;
-    if st != 0 {
-        return Err(CoreError::Io(format!("SMB2 NEGOTIATE failed: 0x{:08x}", st)));
-    }
-
-    // 2. 建立 SMB 会话（SESSION_SETUP）
-    let mut sess_body = vec![0u8; 24];
-    sess_body[0..2].copy_from_slice(&25u16.to_le_bytes());
-    smb2_send(&mut stream, SMB2_CMD_SESSION_SETUP, msg_id, 0, 0, &sess_body)?;
-    msg_id += 1;
-    let (st, _, session_id, _) = smb2_recv(&mut stream)?;
-    if st != 0 {
-        return Err(CoreError::AuthFailed(format!(
-            "SMB2 SESSION_SETUP failed: 0x{:08x}",
-            st
-        )));
-    }
-
-    // 3. 连接共享目录树（TREE_CONNECT）
-    let share_norm = share_path.trim().trim_matches('/').trim_matches('\\');
-    let unc = if share_norm.is_empty() {
-        format!("\\\\{}\\CrateBackup", host)
-    } else {
-        format!("\\\\{}\\{}", host, share_norm.replace('/', "\\"))
-    };
-    let unc_bytes = unc.as_bytes();
-    let mut tree_body = Vec::with_capacity(8 + unc_bytes.len());
-    tree_body.extend_from_slice(&9u16.to_le_bytes());
-    tree_body.extend_from_slice(&0u16.to_le_bytes());
-    tree_body.extend_from_slice(&72u16.to_le_bytes()); // 路径偏移量（PathOffset）
-    tree_body.extend_from_slice(&(unc_bytes.len() as u16).to_le_bytes());
-    tree_body.extend_from_slice(unc_bytes);
-    smb2_send(
-        &mut stream,
-        SMB2_CMD_TREE_CONNECT,
-        msg_id,
-        0,
-        session_id,
-        &tree_body,
-    )?;
-    msg_id += 1;
-    let (st, tree_id, _, _) = smb2_recv(&mut stream)?;
-    if st != 0 {
-        return Err(CoreError::Io(format!("SMB2 TREE_CONNECT failed: 0x{:08x}", st)));
-    }
-    Ok((stream, tree_id, session_id, msg_id))
-}
-
-/// 测试 SMB2/3 NAS 连通性。
-fn smb_test(host: &str, port: u16, remote_path: &str) -> CoreResult<String> {
-    let (_stream, tree_id, _session_id, _) = smb_connect_tree(host, port, remote_path)?;
-    Ok(format!("SMB2/3 TreeConnected (treeId={})", tree_id))
-}
-
-/// 通过 SMB2 `CREATE -> WRITE(offset) -> CLOSE` 执行支持断点续传的文件上传。
-#[allow(clippy::too_many_arguments)]
-fn smb_upload(
-    host: &str,
-    port: u16,
-    remote_path: &str,
-    local_file_path: &str,
-    remote_file_name: &str,
-    resume_state_path: &str,
-    cancel_flag_path: &str,
-    callback: &mut dyn ProgressCallback,
-) -> CoreResult<CloudTransferResult> {
-    let cancel_checker = CancelChecker::new(cancel_flag_path);
-    cancel_checker.check()?;
-
-    let local_p = Path::new(local_file_path);
-    let file_size = fs::metadata(local_p)?.len();
-    let clean_name = remote_file_name.trim();
-    if clean_name.is_empty() || clean_name.contains('/') || clean_name.contains('\\') || clean_name.contains("..") {
-        return Err(CoreError::PathTraversal(remote_file_name.to_string()));
-    }
-    let transfer_id = format!("smb:up:{}:{}/{}", host, remote_path, clean_name);
-
-    let (mut stream, tree_id, session_id, mut msg_id) = smb_connect_tree(host, port, remote_path)?;
-
-    // 打开或创建远端文件（0x03 = OPEN_IF 用于断点续传，0x05 = OVERWRITE_IF 用于全新写入）
-    let want_resume = load_resume_checkpoint(resume_state_path)
-        .filter(|cp| cp.transfer_id == transfer_id && cp.file_size == file_size && cp.offset_bytes < file_size);
-    let mut create_body = Vec::with_capacity(12 + clean_name.len());
-    create_body.extend_from_slice(&57u16.to_le_bytes());
-    create_body.push(if want_resume.is_some() { 1 } else { 0 }); // 1 表示续传打开，0 表示覆盖新建
-    create_body.push(1); // 写入模式
-    create_body.extend_from_slice(&(clean_name.len() as u32).to_le_bytes());
-    create_body.extend_from_slice(clean_name.as_bytes());
-    smb2_send(&mut stream, SMB2_CMD_CREATE, msg_id, tree_id, session_id, &create_body)?;
-    msg_id += 1;
-    let (st, _, _, cbody) = smb2_recv(&mut stream)?;
-    if st != 0 || cbody.len() < 24 {
-        return Err(CoreError::Io(format!("SMB2 CREATE failed: 0x{:08x}", st)));
-    }
-    let mut file_id = [0u8; 16];
-    file_id.copy_from_slice(&cbody[0..16]);
-    let remote_existing_size = u64::from_le_bytes(cbody[16..24].try_into().unwrap());
-    let resume_offset = want_resume
-        .map(|cp| cp.offset_bytes.min(remote_existing_size))
-        .unwrap_or(0);
-
-    let mut tracker = ProgressTracker::new(file_size, cancel_checker.clone(), callback);
-    if resume_offset > 0 {
-        tracker.advance(resume_offset)?;
-    }
-
-    let mut file = File::open(local_p)?;
-    if resume_offset > 0 {
-        file.seek(SeekFrom::Start(resume_offset))?;
-    }
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut offset = resume_offset;
-    let mut since_cp: u64 = 0;
-
-    while offset < file_size {
-        tracker.check_cancelled()?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        let mut wbody = Vec::with_capacity(28 + n);
-        wbody.extend_from_slice(&file_id);
-        wbody.extend_from_slice(&offset.to_le_bytes());
-        wbody.extend_from_slice(&(n as u32).to_le_bytes());
-        wbody.extend_from_slice(&buf[..n]);
-        smb2_send(&mut stream, SMB2_CMD_WRITE, msg_id, tree_id, session_id, &wbody)?;
-        msg_id += 1;
-        let (wst, _, _, _) = smb2_recv(&mut stream)?;
-        if wst != 0 {
-            return Err(CoreError::Io(format!("SMB2 WRITE failed: 0x{:08x}", wst)));
-        }
-        offset = offset.saturating_add(n as u64);
-        since_cp = since_cp.saturating_add(n as u64);
-        tracker.advance(n as u64)?;
-        if since_cp >= CHECKPOINT_FLUSH_BYTES {
-            since_cp = 0;
-            let _ = save_resume_checkpoint(
-                resume_state_path,
-                &ResumeCheckpoint {
-                    transfer_id: transfer_id.clone(),
-                    file_size,
-                    offset_bytes: offset,
-                    completed_stripes: Vec::new(),
-                    blake3_partial: String::new(),
-                },
-            );
-        }
-    }
-
-    let _ = smb2_send(&mut stream, SMB2_CMD_CLOSE, msg_id, tree_id, session_id, &file_id);
-    let _ = smb2_recv(&mut stream);
-
-    clear_resume_checkpoint(resume_state_path);
-    let blake3_hex = compute_file_blake3(local_p, &mut buf, &cancel_checker)?;
-    tracker.finish();
-    let elapsed_ms = tracker.elapsed_ms();
-    Ok(CloudTransferResult {
-        ok: true,
-        protocol: "smb".to_string(),
-        bytes_transferred: Some(file_size),
-        resumed_from_bytes: Some(resume_offset),
-        elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(file_size.saturating_sub(resume_offset), elapsed_ms)),
-        blake3: Some(blake3_hex),
-        remote_path: Some(format!("{}/{}", remote_path.trim_end_matches('/'), clean_name)),
-        local_path: None,
-        error: None,
-        cancelled: None,
-    })
-}
-
-/// 通过 SMB2 `CREATE -> READ(offset) -> CLOSE` 执行支持断点续传与原子落盘的文件下载。
-#[allow(clippy::too_many_arguments)]
-fn smb_download(
-    host: &str,
-    port: u16,
-    remote_path: &str,
-    remote_file_name: &str,
-    local_output_path: &str,
-    resume_state_path: &str,
-    cancel_flag_path: &str,
-    callback: &mut dyn ProgressCallback,
-) -> CoreResult<CloudTransferResult> {
-    if local_output_path.trim().is_empty() {
-        return Err(CoreError::InvalidArgument(
-            "local_output_path must not be empty".into(),
-        ));
-    }
-    let cancel_checker = CancelChecker::new(cancel_flag_path);
-    cancel_checker.check()?;
-
-    let clean_name = remote_file_name.trim();
-    if clean_name.is_empty() || clean_name.contains('/') || clean_name.contains('\\') || clean_name.contains("..") {
-        return Err(CoreError::PathTraversal(remote_file_name.to_string()));
-    }
-    let out_p = Path::new(local_output_path);
-    if let Some(parent) = out_p.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_p = PathBuf::from(format!("{}.tmp", local_output_path));
-    let transfer_id = format!("smb:down:{}:{}/{}", host, remote_path, clean_name);
-
-    let (mut stream, tree_id, session_id, mut msg_id) = smb_connect_tree(host, port, remote_path)?;
-
-    let mut create_body = Vec::with_capacity(12 + clean_name.len());
-    create_body.extend_from_slice(&57u16.to_le_bytes());
-    create_body.push(1); // open existing
-    create_body.push(0); // read mode
-    create_body.extend_from_slice(&(clean_name.len() as u32).to_le_bytes());
-    create_body.extend_from_slice(clean_name.as_bytes());
-    smb2_send(&mut stream, SMB2_CMD_CREATE, msg_id, tree_id, session_id, &create_body)?;
-    msg_id += 1;
-    let (st, _, _, cbody) = smb2_recv(&mut stream)?;
-    if st != 0 || cbody.len() < 24 {
-        return Err(CoreError::Io(format!("SMB2 CREATE for read failed: 0x{:08x}", st)));
-    }
-    let mut file_id = [0u8; 16];
-    file_id.copy_from_slice(&cbody[0..16]);
-    let total_size = u64::from_le_bytes(cbody[16..24].try_into().unwrap());
-
-    let mut resume_offset: u64 = 0;
-    if tmp_p.exists() {
-        let tmp_len = fs::metadata(&tmp_p)?.len();
-        if let Some(cp) = load_resume_checkpoint(resume_state_path) {
-            if cp.transfer_id == transfer_id
-                && cp.file_size == total_size
-                && tmp_len >= cp.offset_bytes
-                && cp.offset_bytes < total_size
-            {
-                resume_offset = cp.offset_bytes;
-            }
-        }
-    }
-
-    let mut out_file = if resume_offset > 0 {
-        let mut f = OpenOptions::new().write(true).open(&tmp_p)?;
-        f.set_len(resume_offset)?;
-        f.seek(SeekFrom::Start(resume_offset))?;
-        f
-    } else {
-        File::create(&tmp_p)?
-    };
-
-    let mut tracker = ProgressTracker::new(total_size, cancel_checker.clone(), callback);
-    if resume_offset > 0 {
-        tracker.advance(resume_offset)?;
-    }
-
-    let mut offset = resume_offset;
-    let mut since_cp: u64 = 0;
-    while offset < total_size {
-        tracker.check_cancelled()?;
-        let to_read = (total_size - offset).min(COPY_BUF_SIZE as u64) as u32;
-        let mut rbody = Vec::with_capacity(28);
-        rbody.extend_from_slice(&file_id);
-        rbody.extend_from_slice(&offset.to_le_bytes());
-        rbody.extend_from_slice(&to_read.to_be_bytes());
-        smb2_send(&mut stream, SMB2_CMD_READ, msg_id, tree_id, session_id, &rbody)?;
-        msg_id += 1;
-        let (rst, _, _, data) = smb2_recv(&mut stream)?;
-        if rst != 0 || data.is_empty() {
-            break;
-        }
-        out_file.write_all(&data)?;
-        offset = offset.saturating_add(data.len() as u64);
-        since_cp = since_cp.saturating_add(data.len() as u64);
-        tracker.advance(data.len() as u64)?;
-        if since_cp >= CHECKPOINT_FLUSH_BYTES {
-            since_cp = 0;
-            let _ = save_resume_checkpoint(
-                resume_state_path,
-                &ResumeCheckpoint {
-                    transfer_id: transfer_id.clone(),
-                    file_size: total_size,
-                    offset_bytes: offset,
-                    completed_stripes: Vec::new(),
-                    blake3_partial: String::new(),
-                },
-            );
-        }
-    }
-    out_file.flush()?;
-    out_file.sync_all()?;
-    drop(out_file);
-
-    let _ = smb2_send(&mut stream, SMB2_CMD_CLOSE, msg_id, tree_id, session_id, &file_id);
-    let _ = smb2_recv(&mut stream);
-
-    let mut hash_buf = vec![0u8; COPY_BUF_SIZE];
-    let blake3_hex = compute_file_blake3(&tmp_p, &mut hash_buf, &cancel_checker)?;
-    atomic_replace_file(&tmp_p, out_p)?;
-    clear_resume_checkpoint(resume_state_path);
-
-    tracker.finish();
-    let elapsed_ms = tracker.elapsed_ms();
-    Ok(CloudTransferResult {
-        ok: true,
-        protocol: "smb".to_string(),
-        bytes_transferred: Some(offset),
-        resumed_from_bytes: Some(resume_offset),
-        elapsed_ms: Some(elapsed_ms),
-        avg_speed_bytes_per_sec: Some(compute_avg_speed(offset.saturating_sub(resume_offset), elapsed_ms)),
-        blake3: Some(blake3_hex),
-        remote_path: None,
-        local_path: Some(local_output_path.to_string()),
-        error: None,
-        cancelled: None,
-    })
-}
-
-// ============================================================================
-// 四、单元测试专用回环服务端（WebDAV / SFTP v3 / SMB2）
+// 单元测试专用回环 WebDAV 服务端
 // ============================================================================
 
 #[cfg(test)]
 pub(crate) mod loopback_servers {
-    //! 单元测试专用进程内回环 WebDAV、SFTP v3 与 SMB2 服务端，验证真实断点续传协议帧。
+    //! 单元测试专用进程内回环 WebDAV 服务端，验证断点续传、chunked 解码与截断保护。
 
-    use std::collections::HashMap;
     use std::fs::{self, File, OpenOptions};
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1590,14 +1070,6 @@ pub(crate) mod loopback_servers {
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
-
-    use super::{
-        sftp_get_bytes, sftp_put_bytes, sftp_recv_packet, sftp_send_packet, smb2_recv, smb2_send,
-        SMB2_CMD_CLOSE, SMB2_CMD_CREATE, SMB2_CMD_NEGOTIATE, SMB2_CMD_READ,
-        SMB2_CMD_SESSION_SETUP, SMB2_CMD_TREE_CONNECT, SMB2_CMD_WRITE, SSH_FXP_ATTRS,
-        SSH_FXP_CLOSE, SSH_FXP_DATA, SSH_FXP_HANDLE, SSH_FXP_INIT, SSH_FXP_OPEN, SSH_FXP_READ,
-        SSH_FXP_STAT, SSH_FXP_STATUS, SSH_FXP_VERSION, SSH_FXP_WRITE,
-    };
 
     /// 进程内回环 WebDAV 服务端（支持 `OPTIONS/MKCOL/HEAD/PUT(Content-Range)/GET(Range)`）。
     pub(crate) struct LoopbackWebDavServer {
@@ -1741,15 +1213,24 @@ pub(crate) mod loopback_servers {
                     f.seek(SeekFrom::Start(start))?;
                     let mut data = Vec::new();
                     f.read_to_end(&mut data)?;
-                    let status = if range_start.is_some() {
-                        "206 Partial Content"
-                    } else {
-                        "200 OK"
-                    };
-                    writer.write_all(
-                        format!("HTTP/1.1 {}\r\nContent-Length: {}\r\n\r\n", status, data.len())
+                    if range_start.is_some() {
+                        let end = total.saturating_sub(1);
+                        writer.write_all(
+                            format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                                start,
+                                end,
+                                total,
+                                data.len()
+                            )
                             .as_bytes(),
-                    )?;
+                        )?;
+                    } else {
+                        writer.write_all(
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len())
+                                .as_bytes(),
+                        )?;
+                    }
                     writer.write_all(&data)?;
                 } else {
                     writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")?;
@@ -1761,289 +1242,163 @@ pub(crate) mod loopback_servers {
         }
         writer.flush()
     }
+}
 
-    /// 进程内回环 SFTP v3 服务端（验证偏移量断点续传读写帧）。
-    pub(crate) struct LoopbackSftpServer {
-        /// 监听端口。
-        pub(crate) port: u16,
-        /// 停止标志。
-        stop: Arc<AtomicBool>,
-        /// 后台线程句柄。
-        handle: Option<JoinHandle<()>>,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use crate::progress::NoopProgressCallback;
+
+    /// 验证 WebDAV CRLF/NUL/空白/`..` 注入防护与明文 SFTP/SMB2 的 fail-closed 错误返回。
+    #[test]
+    fn rejects_crlf_traversal_and_disabled_plaintext_protocols() {
+        assert!(join_remote_path("/CrateBackup", "a\r\nX-Inject: 1").is_err());
+        assert!(join_remote_path("/CrateBackup", "bad name.cbak").is_err());
+        assert!(validate_remote_dir("/CrateBackup/../secret").is_err());
+        assert!(validate_remote_dir("/CrateBackup\r\nHost: evil").is_err());
+
+        let sftp_err = cloud_test_connection("sftp", "127.0.0.1", 22, "u", "p", "/", false)
+            .expect_err("SFTP plaintext must fail closed");
+        assert!(sftp_err.to_string().contains("明文 SFTP"));
+
+        let smb_err = cloud_test_connection("smb", "127.0.0.1", 445, "u", "p", "/", false)
+            .expect_err("SMB plaintext must fail closed");
+        assert!(smb_err.to_string().contains("明文 SMB2"));
     }
 
-    impl LoopbackSftpServer {
-        /// 启动回环 SFTP v3 服务端。
-        pub(crate) fn start(root_dir: PathBuf) -> Self {
-            fs::create_dir_all(&root_dir).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            listener.set_nonblocking(true).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_c = Arc::clone(&stop);
-            let handle = thread::spawn(move || {
-                while !stop_c.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let root_c = root_dir.clone();
-                            let _ = stream.set_nonblocking(false);
-                            thread::spawn(move || {
-                                let _ = handle_sftp_conn(stream, root_c);
-                            });
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            Self {
-                port,
-                stop,
-                handle: Some(handle),
-            }
-        }
-    }
+    /// 验证截断下载会报错并保留 `.tmp` 与 `.resume.json`，绝不覆盖目标文件或返回成功。
+    #[test]
+    fn truncated_webdav_download_preserves_checkpoint_and_target() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out_file = temp.path().join("archive.cbak");
+        let resume_file = temp.path().join("archive.cbak.resume.json");
+        fs::write(&out_file, b"original-good-data").expect("seed target");
 
-    impl Drop for LoopbackSftpServer {
-        /// 停止并回收回环 SFTP 线程。
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    /// 处理单个回环 SFTP v3 会话。
-    fn handle_sftp_conn(mut stream: TcpStream, root: PathBuf) -> Result<(), crate::error::CoreError> {
-        let mut files: HashMap<Vec<u8>, File> = HashMap::new();
-        let mut next_h: u32 = 1;
-        while let Ok((ptype, body)) = sftp_recv_packet(&mut stream) {
-            match ptype {
-                SSH_FXP_INIT => {
-                    sftp_send_packet(&mut stream, SSH_FXP_VERSION, &3u32.to_be_bytes())?;
-                }
-                SSH_FXP_STAT => {
-                    let req_id = &body[0..4];
-                    let mut off = 4;
-                    let path_b = sftp_get_bytes(&body, &mut off)?;
-                    let rel = String::from_utf8_lossy(&path_b).trim_start_matches('/').to_string();
-                    let full = root.join(rel);
-                    if let Ok(meta) = fs::metadata(&full) {
-                        let mut resp = Vec::new();
-                        resp.extend_from_slice(req_id);
-                        resp.extend_from_slice(&0x01u32.to_be_bytes());
-                        resp.extend_from_slice(&meta.len().to_be_bytes());
-                        sftp_send_packet(&mut stream, SSH_FXP_ATTRS, &resp)?;
-                    } else {
-                        let mut resp = Vec::new();
-                        resp.extend_from_slice(req_id);
-                        resp.extend_from_slice(&2u32.to_be_bytes());
-                        sftp_send_packet(&mut stream, SSH_FXP_STATUS, &resp)?;
-                    }
-                }
-                SSH_FXP_OPEN => {
-                    let req_id = &body[0..4];
-                    let mut off = 4;
-                    let path_b = sftp_get_bytes(&body, &mut off)?;
-                    let pflags = u32::from_be_bytes(body[off..off + 4].try_into().unwrap());
-                    let rel = String::from_utf8_lossy(&path_b).trim_start_matches('/').to_string();
-                    let full = root.join(rel);
-                    if let Some(p) = full.parent() {
-                        let _ = fs::create_dir_all(p);
-                    }
-                    let f = if (pflags & 0x02) != 0 {
-                        OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate((pflags & 0x10) != 0)
-                            .open(&full)?
-                    } else {
-                        File::open(&full)?
-                    };
-                    let handle = next_h.to_be_bytes().to_vec();
-                    next_h += 1;
-                    files.insert(handle.clone(), f);
-                    let mut resp = Vec::new();
-                    resp.extend_from_slice(req_id);
-                    sftp_put_bytes(&mut resp, &handle);
-                    sftp_send_packet(&mut stream, SSH_FXP_HANDLE, &resp)?;
-                }
-                SSH_FXP_WRITE => {
-                    let req_id = &body[0..4];
-                    let mut off = 4;
-                    let handle = sftp_get_bytes(&body, &mut off)?;
-                    let file_off = u64::from_be_bytes(body[off..off + 8].try_into().unwrap());
-                    off += 8;
-                    let data = sftp_get_bytes(&body, &mut off)?;
-                    if let Some(f) = files.get_mut(&handle) {
-                        f.seek(SeekFrom::Start(file_off))?;
-                        f.write_all(&data)?;
-                        f.flush()?;
-                    }
-                    let mut resp = Vec::new();
-                    resp.extend_from_slice(req_id);
-                    resp.extend_from_slice(&0u32.to_be_bytes());
-                    sftp_send_packet(&mut stream, SSH_FXP_STATUS, &resp)?;
-                }
-                SSH_FXP_READ => {
-                    let req_id = &body[0..4];
-                    let mut off = 4;
-                    let handle = sftp_get_bytes(&body, &mut off)?;
-                    let file_off = u64::from_be_bytes(body[off..off + 8].try_into().unwrap());
-                    off += 8;
-                    let len = u32::from_be_bytes(body[off..off + 4].try_into().unwrap()) as usize;
-                    if let Some(f) = files.get_mut(&handle) {
-                        f.seek(SeekFrom::Start(file_off))?;
-                        let mut buf = vec![0u8; len];
-                        let n = f.read(&mut buf)?;
-                        if n == 0 {
-                            let mut resp = Vec::new();
-                            resp.extend_from_slice(req_id);
-                            resp.extend_from_slice(&1u32.to_be_bytes()); // EOF
-                            sftp_send_packet(&mut stream, SSH_FXP_STATUS, &resp)?;
-                        } else {
-                            let mut resp = Vec::new();
-                            resp.extend_from_slice(req_id);
-                            sftp_put_bytes(&mut resp, &buf[..n]);
-                            sftp_send_packet(&mut stream, SSH_FXP_DATA, &resp)?;
-                        }
-                    }
-                }
-                SSH_FXP_CLOSE => {
-                    let req_id = &body[0..4];
-                    let mut off = 4;
-                    let handle = sftp_get_bytes(&body, &mut off)?;
-                    files.remove(&handle);
-                    let mut resp = Vec::new();
-                    resp.extend_from_slice(req_id);
-                    resp.extend_from_slice(&0u32.to_be_bytes());
-                    sftp_send_packet(&mut stream, SSH_FXP_STATUS, &resp)?;
-                }
-                _ => break,
-            }
-        }
-        Ok(())
-    }
-
-    /// 进程内回环 SMB2 服务端（验证 SMB2 握手与偏移量断点续传读写帧）。
-    pub(crate) struct LoopbackSmbServer {
-        /// 监听端口。
-        pub(crate) port: u16,
-        /// 停止标志。
-        stop: Arc<AtomicBool>,
-        /// 后台线程句柄。
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl LoopbackSmbServer {
-        /// 启动回环 SMB2 服务端。
-        pub(crate) fn start(root_dir: PathBuf) -> Self {
-            fs::create_dir_all(&root_dir).unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            listener.set_nonblocking(true).unwrap();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_c = Arc::clone(&stop);
-            let handle = thread::spawn(move || {
-                while !stop_c.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let root_c = root_dir.clone();
-                            let _ = stream.set_nonblocking(false);
-                            thread::spawn(move || {
-                                let _ = handle_smb_conn(stream, root_c);
-                            });
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-            Self {
-                port,
-                stop,
-                handle: Some(handle),
-            }
-        }
-    }
-
-    impl Drop for LoopbackSmbServer {
-        /// 停止并回收回环 SMB2 线程。
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
-            }
-        }
-    }
-
-    /// 处理单个回环 SMB2 会话。
-    fn handle_smb_conn(mut stream: TcpStream, root: PathBuf) -> Result<(), crate::error::CoreError> {
-        let mut open_file: Option<File> = None;
-        let file_id: [u8; 16] = [1u8; 16];
-        let mut msg_id: u64 = 1;
-        while let Ok((_, _, _, body)) = smb2_recv(&mut stream) {
-            // 依据帧体结构路由命令（简化回环分发）
-            if body.len() >= 36 && u16::from_le_bytes(body[0..2].try_into().unwrap()) == 36 {
-                smb2_send(&mut stream, SMB2_CMD_NEGOTIATE, msg_id, 0, 0, &[0u8; 8])?;
-            } else if body.len() == 24 && u16::from_le_bytes(body[0..2].try_into().unwrap()) == 25 {
-                smb2_send(&mut stream, SMB2_CMD_SESSION_SETUP, msg_id, 0, 42, &[0u8; 8])?;
-            } else if body.len() >= 8 && u16::from_le_bytes(body[0..2].try_into().unwrap()) == 9 {
-                smb2_send(&mut stream, SMB2_CMD_TREE_CONNECT, msg_id, 7, 42, &[0u8; 8])?;
-            } else if body.len() >= 8 && u16::from_le_bytes(body[0..2].try_into().unwrap()) == 57 {
-                let open_if = body[2] == 1;
-                let write_mode = body[3] == 1;
-                let name_len = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
-                let name = String::from_utf8_lossy(&body[8..8 + name_len]).to_string();
-                let target = root.join(name);
-                let f = if write_mode {
-                    OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(!open_if)
-                        .open(&target)?
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().expect("accept");
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).expect("read req");
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
                 } else {
-                    File::open(&target)?
-                };
-                let sz = f.metadata()?.len();
-                open_file = Some(f);
-                let mut resp = Vec::with_capacity(24);
-                resp.extend_from_slice(&file_id);
-                resp.extend_from_slice(&sz.to_le_bytes());
-                smb2_send(&mut stream, SMB2_CMD_CREATE, msg_id, 7, 42, &resp)?;
-            } else if body.len() == 16 && body[..16] == file_id {
-                open_file = None;
-                smb2_send(&mut stream, SMB2_CMD_CLOSE, msg_id, 7, 42, &[0u8; 4])?;
-            } else if body.len() == 28 && body[..16] == file_id {
-                let off = u64::from_le_bytes(body[16..24].try_into().unwrap());
-                let len = u32::from_be_bytes(body[24..28].try_into().unwrap()) as usize;
-                let mut data = vec![0u8; len];
-                let n = if let Some(ref mut f) = open_file {
-                    f.seek(SeekFrom::Start(off))?;
-                    f.read(&mut data)?
-                } else {
-                    0
-                };
-                smb2_send(&mut stream, SMB2_CMD_READ, msg_id, 7, 42, &data[..n])?;
-            } else if body.len() > 28 && body[..16] == file_id {
-                let off = u64::from_le_bytes(body[16..24].try_into().unwrap());
-                let len = u32::from_le_bytes(body[24..28].try_into().unwrap()) as usize;
-                if let Some(ref mut f) = open_file {
-                    f.seek(SeekFrom::Start(off))?;
-                    f.write_all(&body[28..28 + len])?;
-                    f.flush()?;
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                    let _ = s.write_all(b"short-body");
                 }
-                smb2_send(&mut stream, SMB2_CMD_WRITE, msg_id, 7, 42, &[0u8; 4])?;
-            } else {
-                break;
+                let _ = s.flush();
             }
-            msg_id += 1;
-        }
-        Ok(())
+        });
+
+        let mut noop = NoopProgressCallback;
+        let err = cloud_download(
+            "webdav",
+            "127.0.0.1",
+            port,
+            "u",
+            "p",
+            "/dir",
+            false,
+            "archive.cbak",
+            &out_file.to_string_lossy(),
+            &resume_file.to_string_lossy(),
+            "",
+            &mut noop,
+        )
+        .expect_err("truncated download must fail");
+        assert!(err.to_string().contains("truncated"));
+        assert_eq!(fs::read(&out_file).unwrap(), b"original-good-data");
+        assert!(resume_file.exists(), "resume checkpoint must be preserved");
+        assert!(temp.path().join("archive.cbak.tmp").exists());
+        let _ = srv.join();
+    }
+
+    /// 验证 WebDAV `Transfer-Encoding: chunked` 正常解码落盘，且缺失终止块时返回失败。
+    #[test]
+    fn webdav_chunked_download_decodes_complete_and_rejects_truncated() {
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // 1. 完整 chunked 响应成功还原
+        let listener_ok = TcpListener::bind("127.0.0.1:0").expect("bind ok");
+        let port_ok = listener_ok.local_addr().unwrap().port();
+        let srv_ok = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener_ok.accept().expect("accept");
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).expect("read req");
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+        let out_ok = temp.path().join("chunked_ok.bin");
+        let mut noop = NoopProgressCallback;
+        let res = cloud_download(
+            "webdav",
+            "127.0.0.1",
+            port_ok,
+            "",
+            "",
+            "/dir",
+            false,
+            "chunked.bin",
+            &out_ok.to_string_lossy(),
+            "",
+            "",
+            &mut noop,
+        )
+        .expect("complete chunked download should succeed");
+        assert!(res.ok);
+        assert_eq!(fs::read(&out_ok).unwrap(), b"hello world");
+        let _ = srv_ok.join();
+
+        // 2. 缺失 `0\r\n\r\n` 终止块的 chunked 响应必须报错
+        let listener_bad = TcpListener::bind("127.0.0.1:0").expect("bind bad");
+        let port_bad = listener_bad.local_addr().unwrap().port();
+        let srv_bad = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener_bad.accept().expect("accept");
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).expect("read req");
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                if req_str.starts_with("HEAD ") {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                    );
+                }
+                let _ = s.flush();
+            }
+        });
+        let out_bad = temp.path().join("chunked_bad.bin");
+        let err = cloud_download(
+            "webdav",
+            "127.0.0.1",
+            port_bad,
+            "",
+            "",
+            "/dir",
+            false,
+            "chunked.bin",
+            &out_bad.to_string_lossy(),
+            "",
+            "",
+            &mut noop,
+        )
+        .expect_err("truncated chunked download must fail");
+        assert!(err.to_string().contains("truncated"));
+        assert!(!out_bad.exists());
+        let _ = srv_bad.join();
     }
 }

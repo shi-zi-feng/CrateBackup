@@ -6,11 +6,14 @@ import io.cratebackup.app.domain.MediaScanEngine
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /**
@@ -253,6 +256,118 @@ class MediaFolderScannerTest {
         assertEquals(MediaScanEngine.MEDIA_STORE, report.recommendedEngine)
         assertTrue(report.summary.contains("Rust="))
         assertTrue(report.summary.contains("MediaStore="))
+    }
+
+    /**
+     * 验证扫描路径在 `PREFER_RUST`、`AUTO` 与 `benchmarkEngines` 下均不会吞掉 [CancellationException]。
+     *
+     * 回归风险：`runCatching` 捕获取消异常后误触发降档或返回空结果，导致协程取消失效。
+     */
+    @Test
+    fun scanPathsPropagateCancellationException() = withTempDir { root ->
+        val cameraDir = File(root, "DCIM/Camera").apply { mkdirs() }
+        File(cameraDir, "a.jpg").writeBytes(ByteArray(128))
+
+        val cancellingRust = object : RustDirectoryStatBridge {
+            override val isAvailable: Boolean = true
+            override fun measureDirectoriesBytes(folderPathsByKey: Map<String, List<String>>): Map<String, Long> {
+                throw CancellationException("模拟取消 Rust")
+            }
+        }
+        val scannerRust = MediaFolderScanner(
+            environment = FakeScanEnvironment(
+                hasPhotoPerm = true,
+                hasVideoPerm = true,
+                canDirectRead = true,
+                storageRoot = root
+            ),
+            mediaStoreQuery = FakeMediaStoreQuery(emptyMap()),
+            rustBridge = cancellingRust
+        )
+
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                scannerRust.scanFolders(MediaKind.PHOTOS, MediaScanEnginePreference.PREFER_RUST, root)
+            }
+        }
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                scannerRust.scanFolders(MediaKind.PHOTOS, MediaScanEnginePreference.AUTO, root)
+            }
+        }
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                scannerRust.benchmarkEngines(MediaKind.PHOTOS, root)
+            }
+        }
+
+        val cancellingMediaStore = object : MediaStoreFolderQuery {
+            override fun queryFolders(kind: MediaKind): List<MediaFolderBucket> {
+                throw CancellationException("模拟取消 MediaStore")
+            }
+        }
+        val scannerMs = MediaFolderScanner(
+            environment = FakeScanEnvironment(
+                hasPhotoPerm = true,
+                hasVideoPerm = true,
+                canDirectRead = true,
+                storageRoot = root
+            ),
+            mediaStoreQuery = cancellingMediaStore,
+            rustBridge = object : RustDirectoryStatBridge {
+                override val isAvailable: Boolean = true
+                override fun measureDirectoriesBytes(folderPathsByKey: Map<String, List<String>>): Map<String, Long> =
+                    mapOf("DCIM/Camera" to 128L)
+            }
+        )
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                scannerMs.scanFolders(MediaKind.PHOTOS, MediaScanEnginePreference.AUTO, root)
+            }
+        }
+    }
+
+    /**
+     * 验证 Rust 原生扫描通道跳过符号链接目录，防止循环链接或统计外部存储以外的图片。
+     *
+     * 回归风险：仅依赖 `canonicalPath` 去重时仍会跟踪指向存储根目录外的符号链接目录。
+     */
+    @Test
+    fun rustChannelSkipsSymlinkDirectories() = withTempDir { root ->
+        val outside = Files.createTempDirectory("media-outside-").toFile()
+        try {
+            File(outside, "external.jpg").writeBytes(ByteArray(4096))
+            val realDir = File(root, "DCIM/Camera").apply { mkdirs() }
+            File(realDir, "inside.jpg").writeBytes(ByteArray(512))
+            val symlinkCreated = runCatching {
+                Files.createSymbolicLink(File(root, "DCIM/ExternalLink").toPath(), outside.toPath())
+                true
+            }.getOrDefault(false)
+            assumeTrue("当前环境不支持创建符号链接", symlinkCreated)
+
+            val scanner = MediaFolderScanner(
+                environment = FakeScanEnvironment(
+                    hasPhotoPerm = true,
+                    hasVideoPerm = true,
+                    canDirectRead = true,
+                    storageRoot = root
+                ),
+                mediaStoreQuery = FakeMediaStoreQuery(emptyMap()),
+                rustBridge = object : RustDirectoryStatBridge {
+                    override val isAvailable: Boolean = true
+                    override fun measureDirectoriesBytes(folderPathsByKey: Map<String, List<String>>): Map<String, Long>? = null
+                }
+            )
+            val result = runBlocking {
+                scanner.scanFolders(MediaKind.PHOTOS, MediaScanEnginePreference.PREFER_RUST, root)
+            }
+            assertEquals(1, result.folders.size)
+            assertEquals("DCIM/Camera", result.folders.single().relativePath)
+            assertEquals(1, result.totalFileCount)
+            assertEquals(512L, result.totalSizeBytes)
+        } finally {
+            outside.deleteRecursively()
+        }
     }
 
     /**

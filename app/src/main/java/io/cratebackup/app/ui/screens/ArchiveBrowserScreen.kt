@@ -1,6 +1,8 @@
 package io.cratebackup.app.ui.screens
 
 import android.os.Environment
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,7 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -54,6 +56,8 @@ import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +72,42 @@ private val ExtractPillShape = RoundedCornerShape(10.dp)
 
 /** 搜索过滤防抖间隔（毫秒），防止连续输入时在数千条目上高频重建列表。 */
 private const val SEARCH_DEBOUNCE_MS = 180L
+
+/** 归档浏览器主内容区的互斥展示状态，供 `AnimatedContent` 平滑切换。 */
+private enum class ArchiveBrowserContentState {
+    /** 正在读取归档目录。 */
+    LOADING,
+
+    /** 读取或校验失败。 */
+    ERROR,
+
+    /** 无匹配内部条目。 */
+    EMPTY,
+
+    /** 正常展示条目列表。 */
+    LIST
+}
+
+/**
+ * 校验并提取安全的单文件输出名称，拦截路径穿越字符与非法目录名。
+ *
+ * @param entryPath 归档内部原始相对路径。
+ * @return 安全的文件名；若包含反斜杠、空字节、`..` 或 `.` 等风险片段则返回 `null`。
+ */
+private fun sanitizeExtractFileName(entryPath: String): String? {
+    if (entryPath.contains('\\') || entryPath.contains('\u0000')) {
+        return null
+    }
+    val segments = entryPath.split('/')
+    if (segments.any { it == ".." || it == "." }) {
+        return null
+    }
+    val rawName = segments.lastOrNull()?.trim().orEmpty()
+    if (rawName.isEmpty() || rawName == "." || rawName == ".." || rawName.contains('/') || rawName.contains('\\')) {
+        return null
+    }
+    return rawName
+}
 
 /**
  * 归档内部内容浏览器与单文件提取界面。
@@ -89,9 +129,24 @@ fun ArchiveBrowserScreen(
     val browser = uiState.archiveBrowserState
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
 
-    var query by remember { mutableStateOf("") }
-    var filteredEntries by remember(browser.entries) { mutableStateOf(browser.entries) }
+    val targetArchiveKey = remember(browser.targetArchive?.id, browser.targetArchive?.archivePath) {
+        "${browser.targetArchive?.id.orEmpty()}|${browser.targetArchive?.archivePath.orEmpty()}"
+    }
+    var query by remember(targetArchiveKey) { mutableStateOf("") }
+    var filteredEntries by remember(targetArchiveKey) { mutableStateOf(browser.entries) }
+    var lastFilterQuery by remember(targetArchiveKey) { mutableStateOf("") }
+    var extractValidationError by remember(targetArchiveKey) { mutableStateOf<String?>(null) }
+    var displayedExtractedPath by remember(targetArchiveKey) { mutableStateOf("") }
+
+    LaunchedEffect(browser.lastExtractedPath) {
+        val latest = browser.lastExtractedPath
+        if (!latest.isNullOrBlank()) {
+            displayedExtractedPath = latest
+        }
+    }
+
     val defaultPassphrase = remember(uiState.settings.defaultPassphrase) {
         uiState.settings.defaultPassphrase.ifBlank { null }
     }
@@ -99,17 +154,29 @@ fun ArchiveBrowserScreen(
         context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
     }
 
-    // 搜索关键词防抖并切至后台默认线程池过滤，避免数千条归档文件在主线程阻塞掉帧。
+    // 搜索关键词变化时防抖，但条目列表刷新时保持当前关键词即时重滤，避免 180ms 内闪回未过滤列表。
     LaunchedEffect(browser.entries, query) {
         val trimmed = query.trim()
+        val queryChanged = trimmed != lastFilterQuery
         if (trimmed.isEmpty()) {
+            lastFilterQuery = ""
             filteredEntries = browser.entries
             return@LaunchedEffect
         }
-        delay(SEARCH_DEBOUNCE_MS)
+        if (queryChanged) {
+            delay(SEARCH_DEBOUNCE_MS)
+            lastFilterQuery = trimmed
+        }
         filteredEntries = withContext(Dispatchers.Default) {
             browser.entries.filter { it.path.contains(trimmed, ignoreCase = true) }
         }
+    }
+
+    val contentState = when {
+        browser.isLoading -> ArchiveBrowserContentState.LOADING
+        !browser.error.isNullOrBlank() -> ArchiveBrowserContentState.ERROR
+        filteredEntries.isEmpty() -> ArchiveBrowserContentState.EMPTY
+        else -> ArchiveBrowserContentState.LIST
     }
 
     Column(
@@ -163,19 +230,45 @@ fun ArchiveBrowserScreen(
             singleLine = true,
             placeholder = { Text("搜索内部文件路径...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-            trailingIcon = if (query.isNotEmpty()) {
-                {
+            trailingIcon = {
+                AnimatedVisibility(
+                    visible = query.isNotEmpty(),
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     IconButton(onClick = { query = "" }) {
                         Icon(Icons.Rounded.Close, contentDescription = "清除")
                     }
                 }
-            } else {
-                null
             },
             shape = RoundedCornerShape(14.dp)
         )
 
-        if (!browser.lastExtractedPath.isNullOrBlank()) {
+        AnimatedVisibility(
+            visible = !extractValidationError.isNullOrBlank(),
+            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+            exit = MotionTokens.expandCollapseExit(reducedMotion)
+        ) {
+            CartoonCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                containerColor = CrateColors.DangerRedLight,
+                contentPadding = PaddingValues(10.dp)
+            ) {
+                Text(
+                    text = extractValidationError.orEmpty(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onErrorContainer
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = !browser.lastExtractedPath.isNullOrBlank(),
+            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+            exit = MotionTokens.expandCollapseExit(reducedMotion)
+        ) {
             CartoonCard(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -184,7 +277,7 @@ fun ArchiveBrowserScreen(
                 contentPadding = PaddingValues(10.dp)
             ) {
                 Text(
-                    text = "已提取至：${browser.lastExtractedPath}",
+                    text = "已提取至：$displayedExtractedPath",
                     style = MaterialTheme.typography.labelMedium,
                     color = semantics.onSuccessContainer,
                     maxLines = 2,
@@ -193,76 +286,95 @@ fun ArchiveBrowserScreen(
             }
         }
 
-        Box(
+        AnimatedContent(
+            targetState = contentState,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-        ) {
-            when {
-                browser.isLoading -> {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 3.dp)
-                        Text("正在读取归档目录...", style = MaterialTheme.typography.bodyMedium)
+                .weight(1f),
+            label = "archiveBrowserContent"
+        ) { state ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (state) {
+                    ArchiveBrowserContentState.LOADING -> {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 3.dp)
+                            Text("正在读取归档目录...", style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
-                }
 
-                !browser.error.isNullOrBlank() -> {
-                    CartoonCard(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(20.dp),
-                        containerColor = CrateColors.DangerRedLight
-                    ) {
+                    ArchiveBrowserContentState.ERROR -> {
+                        CartoonCard(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(20.dp),
+                            containerColor = CrateColors.DangerRedLight
+                        ) {
+                            Text(
+                                text = browser.error.orEmpty(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onErrorContainer
+                            )
+                        }
+                    }
+
+                    ArchiveBrowserContentState.EMPTY -> {
                         Text(
-                            text = browser.error,
+                            text = "未找到匹配的内部文件",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onErrorContainer
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.Center)
                         )
                     }
-                }
 
-                filteredEntries.isEmpty() -> {
-                    Text(
-                        text = "未找到匹配的内部文件",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant,
-                        modifier = Modifier.align(Alignment.Center)
-                    )
-                }
-
-                else -> {
-                    val targetArchive = browser.targetArchive
-                    val extractingPath = browser.extractingPath
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(
-                            items = filteredEntries,
-                            key = { entry -> "${if (entry.isDir) 'D' else 'F'}:${entry.path}" },
-                            contentType = { entry -> if (entry.isDir) "dir_entry" else "file_entry" }
-                        ) { entry ->
-                            ArchiveEntryRow(
-                                entry = entry,
-                                isExtracting = extractingPath == entry.path,
-                                onExtractClick = {
-                                    val archive = targetArchive ?: return@ArchiveEntryRow
-                                    val outDir = File(extractBaseDir, "CrateBackup/Extracted").apply { mkdirs() }
-                                    val safeName = entry.path.substringAfterLast('/').ifBlank { "extracted_file" }
-                                    val outFile = File(outDir, safeName)
-                                    onExtractFile(
-                                        archive,
-                                        entry.path,
-                                        outFile.absolutePath,
-                                        defaultPassphrase
-                                    )
-                                }
-                            )
+                    ArchiveBrowserContentState.LIST -> {
+                        val targetArchive = browser.targetArchive
+                        val extractingPath = browser.extractingPath
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(
+                                items = filteredEntries,
+                                // 附加列表索引防止压缩包内存在重复条目路径时触发 LazyColumn key 冲突崩溃。
+                                key = { index, entry -> "${index}:${if (entry.isDir) 'D' else 'F'}:${entry.path}" },
+                                contentType = { _, entry -> if (entry.isDir) "dir_entry" else "file_entry" }
+                            ) { _, entry ->
+                                ArchiveEntryRow(
+                                    entry = entry,
+                                    isExtracting = extractingPath == entry.path,
+                                    reducedMotion = reducedMotion,
+                                    onExtractClick = {
+                                        val archive = targetArchive ?: return@ArchiveEntryRow
+                                        val safeName = sanitizeExtractFileName(entry.path)
+                                        if (safeName == null) {
+                                            extractValidationError = "已拒绝提取不安全的条目路径：${entry.path}"
+                                            return@ArchiveEntryRow
+                                        }
+                                        // 不在主线程执行 mkdirs()，交由 ViewModel 在 Dispatchers.IO 上创建目录。
+                                        val outDir = File(extractBaseDir, "CrateBackup/Extracted")
+                                        val outFile = File(outDir, safeName)
+                                        val normalizedBase = outDir.toPath().toAbsolutePath().normalize()
+                                        val normalizedTarget = outFile.toPath().toAbsolutePath().normalize()
+                                        if (!normalizedTarget.startsWith(normalizedBase)) {
+                                            extractValidationError = "已拒绝提取越界的目标路径：${entry.path}"
+                                            return@ArchiveEntryRow
+                                        }
+                                        extractValidationError = null
+                                        onExtractFile(
+                                            archive,
+                                            entry.path,
+                                            outFile.absolutePath,
+                                            defaultPassphrase
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -279,12 +391,14 @@ fun ArchiveBrowserScreen(
  *
  * @param entry 当前展示的归档内部文件或目录元数据。
  * @param isExtracting 该条目是否正处于提取中。
+ * @param reducedMotion 是否开启减弱动效。
  * @param onExtractClick 点击「提取」按钮回调。
  */
 @Composable
 private fun ArchiveEntryRow(
     entry: ArchiveFileEntry,
     isExtracting: Boolean,
+    reducedMotion: Boolean,
     onExtractClick: () -> Unit
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
@@ -357,13 +471,19 @@ private fun ArchiveEntryRow(
                     tint = semantics.onAccentContainer,
                     modifier = Modifier.size(13.dp)
                 )
-                Text(
-                    text = if (isExtracting) "提取中..." else "提取",
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = semantics.onAccentContainer,
-                        fontWeight = if (isMd3) FontWeight.SemiBold else FontWeight.Bold
+                AnimatedContent(
+                    targetState = isExtracting,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                    label = "archiveExtractPillLabel"
+                ) { extracting ->
+                    Text(
+                        text = if (extracting) "提取中..." else "提取",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = semantics.onAccentContainer,
+                            fontWeight = if (isMd3) FontWeight.SemiBold else FontWeight.Bold
+                        )
                     )
-                )
+                }
             }
         }
     }

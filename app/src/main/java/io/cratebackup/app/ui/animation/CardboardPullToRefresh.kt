@@ -1,8 +1,10 @@
 package io.cratebackup.app.ui.animation
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -41,6 +43,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -88,6 +92,7 @@ fun CardboardPullToRefreshContainer(
 ) {
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+    val reducedMotion = rememberReducedMotionEnabled()
 
     val triggerDistancePx = with(density) { 104.dp.toPx() }
     val maxPullDistancePx = with(density) { 148.dp.toPx() }
@@ -101,21 +106,31 @@ fun CardboardPullToRefreshContainer(
     val latestIsRefreshing by rememberUpdatedState(isRefreshing)
     val latestOnRefresh by rememberUpdatedState(onRefresh)
 
-    // 同步外部刷新状态，完成时执行“合盖眨眼 -> 平滑收起”收尾编排。
-    LaunchedEffect(isRefreshing) {
+    // 同步外部刷新状态，完成时执行“合盖眨眼 -> 平滑收起”收尾编排（减弱动效模式下改为即时收敛）。
+    LaunchedEffect(isRefreshing, reducedMotion) {
         if (isRefreshing) {
             wasRefreshing = true
             closingProgress = 0f
             phase = CardboardRefreshPhase.REFRESHING
             pullOffsetPx.animateTo(
                 targetValue = refreshingHoldPx,
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
+                animationSpec = if (reducedMotion) {
+                    snap()
+                } else {
+                    spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                }
             )
         } else if (wasRefreshing) {
             wasRefreshing = false
+            if (reducedMotion) {
+                closingProgress = 0f
+                pullOffsetPx.snapTo(0f)
+                phase = CardboardRefreshPhase.IDLE
+                return@LaunchedEffect
+            }
             phase = CardboardRefreshPhase.COMPLETING
             val closeAnim = Animatable(0f)
             closeAnim.animateTo(
@@ -261,6 +276,7 @@ private fun PullRefreshCardboardHeader(
     pullProgress: Float,
     closingProgress: Float
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
     val scratch = remember { IsoDrawScratch() }
     val previewCube = remember {
         AcrylicVoxelCubeState().apply {
@@ -273,9 +289,9 @@ private fun PullRefreshCardboardHeader(
 
     var elapsedSec by remember { mutableFloatStateOf(0f) }
 
-    // 仅在刷新中持续推进帧时钟，空闲/纯手势下拉时零后台帧循环开销。
-    LaunchedEffect(phase) {
-        if (phase == CardboardRefreshPhase.REFRESHING) {
+    // 仅在刷新中且未开启减弱动效时持续推进帧时钟，空闲、下拉或减弱动效态均零后台帧循环开销。
+    LaunchedEffect(phase, reducedMotion) {
+        if (phase == CardboardRefreshPhase.REFRESHING && !reducedMotion) {
             var lastNanos = 0L
             while (true) {
                 withFrameNanos { frameNanos ->
@@ -382,12 +398,20 @@ private fun PullRefreshCardboardHeader(
             CartoonCardboardBoxRenderer.drawBoxFrontLayer(this, pose, scratch)
         }
 
-        if (statusText.isNotEmpty()) {
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+        AnimatedContent(
+            targetState = statusText,
+            transitionSpec = {
+                MotionTokens.metricTickerSpec(forward = true, reducedMotion = reducedMotion)
+            },
+            label = "pullRefreshStatusText"
+        ) { text ->
+            if (text.isNotEmpty()) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }

@@ -1,5 +1,9 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -31,6 +35,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material3.Icon
@@ -69,6 +74,8 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
@@ -96,6 +103,7 @@ fun RestoreProgressStageScreen(
 ) {
     val restore = uiState.restoreState
     val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
+    val reducedMotion = rememberReducedMotionEnabled()
     val selectedArchives = remember(uiState.archives, uiState.selectedRestoreIds) {
         uiState.archives.filter { it.id in uiState.selectedRestoreIds }
     }
@@ -147,9 +155,17 @@ fun RestoreProgressStageScreen(
     var visualActiveId by remember { mutableStateOf<String?>(null) }
     var visualCompletedCount by remember { mutableIntStateOf(0) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var lastNonBlankMessage by remember { mutableStateOf(restore.message) }
 
     val carouselState = rememberLazyListState()
     val highlightId = visualActiveId ?: restore.currentArchive?.id
+
+    // 保留退场前最后一次有效状态文案，避免收起动画期间文本先被清空。
+    LaunchedEffect(restore.message) {
+        if (restore.message.isNotBlank()) {
+            lastNonBlankMessage = restore.message
+        }
+    }
 
     LaunchedEffect(highlightId, batchArchives.size) {
         val targetId = highlightId ?: return@LaunchedEffect
@@ -174,7 +190,10 @@ fun RestoreProgressStageScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 IconButton(onClick = onFinishBackToVault) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -182,21 +201,45 @@ fun RestoreProgressStageScreen(
                         tint = MaterialTheme.colorScheme.onBackground
                     )
                 }
-                Text(
-                    text = when {
-                        !isEngineFinished -> "正在拆箱恢复中"
-                        restore.stage == RestoreStage.SUCCESS -> "批量恢复已完成"
-                        restore.stage == RestoreStage.FAILED -> "恢复部分或全部失败"
-                        else -> "拆箱恢复舞台"
+                val titleText = when {
+                    !isEngineFinished -> "正在拆箱恢复中"
+                    restore.stage == RestoreStage.SUCCESS -> "批量恢复已完成"
+                    restore.stage == RestoreStage.FAILED -> "恢复部分或全部失败"
+                    else -> "拆箱恢复舞台"
+                }
+                AnimatedContent(
+                    targetState = titleText,
+                    // 关闭尺寸裁剪以防垂直滚动切换时裁剪文字上下边缘。
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(
+                            forward = true,
+                            reducedMotion = reducedMotion
+                        ).using(SizeTransform(clip = false))
                     },
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
+                    contentAlignment = Alignment.CenterStart,
+                    label = "restoreStageTitle"
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            val unboxedText = "已拆箱 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}"
+            AnimatedContent(
+                targetState = unboxedText,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                contentAlignment = Alignment.CenterEnd,
+                label = "restoreUnboxedChip"
+            ) { text ->
+                CartoonChip(
+                    text = text,
+                    containerColor = CrateColors.StampGreenLight,
+                    contentColor = CrateColors.StampGreen
                 )
             }
-            CartoonChip(
-                text = "已拆箱 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}",
-                containerColor = CrateColors.StampGreenLight,
-                contentColor = CrateColors.StampGreen
-            )
         }
 
         // 1. 顶部本次批量恢复的应用队列轮播。
@@ -253,16 +296,20 @@ fun RestoreProgressStageScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            if (isEngineFinished && !isVisuallyFinished && !skipAnimation) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation,
+                enter = stageSkipChipEnter(reducedMotion = reducedMotion),
+                exit = stageSkipChipExit(reducedMotion = reducedMotion),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+            ) {
                 CartoonChip(
                     text = "后台已全部恢复 · 跳过动画",
                     icon = Icons.Rounded.FastForward,
                     containerColor = CrateColors.AcrylicMint,
                     contentColor = CrateColors.InkOutline,
-                    onClick = { skipAnimation = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
+                    onClick = { skipAnimation = true }
                 )
             }
         }
@@ -303,53 +350,76 @@ fun RestoreProgressStageScreen(
                     )
                 }
 
-                if (restore.message.isNotBlank()) {
+                AnimatedVisibility(
+                    visible = restore.message.isNotBlank(),
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
+                ) {
                     val semantics = LocalCrateSemanticColors.current
-                    Text(
-                        text = restore.message,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = if (restore.stage == RestoreStage.SUCCESS) {
-                                semantics.onSuccessContainer
-                            } else if (restore.stage == RestoreStage.FAILED) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
-                        ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                    val displayMessage = restore.message.ifBlank { lastNonBlankMessage }
+                    val targetColor = if (restore.stage == RestoreStage.SUCCESS) {
+                        semantics.onSuccessContainer
+                    } else if (restore.stage == RestoreStage.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val messageColor by animateColorAsState(
+                        targetValue = targetColor,
+                        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                        label = "restoreStatusColor"
                     )
+                    AnimatedContent(
+                        targetState = displayMessage,
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                        label = "restoreStatusText"
+                    ) { text ->
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = messageColor,
+                                fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                if (!isEngineFinished) {
-                    CartoonButton(
-                        text = "取消剩余恢复",
-                        leadingIcon = Icons.Rounded.Close,
-                        containerColor = CrateColors.DangerRed,
-                        contentColor = Color.White,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onCancelRestore
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                AnimatedContent(
+                    targetState = isEngineFinished,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                    label = "restoreBottomActions"
+                ) { finished ->
+                    if (!finished) {
                         CartoonButton(
-                            text = "返回首页",
-                            leadingIcon = Icons.Rounded.Home,
-                            containerColor = CrateColors.KraftPaperSurface,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishGoHome
+                            text = "取消剩余恢复",
+                            leadingIcon = Icons.Rounded.Close,
+                            containerColor = CrateColors.DangerRed,
+                            contentColor = Color.White,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onCancelRestore
                         )
-                        CartoonButton(
-                            text = "返回仓库",
-                            leadingIcon = Icons.Rounded.Archive,
-                            containerColor = CrateColors.AcrylicMint,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishBackToVault
-                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CartoonButton(
+                                text = "返回首页",
+                                leadingIcon = Icons.Rounded.Home,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishGoHome
+                            )
+                            CartoonButton(
+                                text = "返回仓库",
+                                leadingIcon = Icons.Rounded.Archive,
+                                containerColor = CrateColors.AcrylicMint,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishBackToVault
+                            )
+                        }
                     }
                 }
             }
@@ -391,8 +461,11 @@ private fun RestoreQueueCard(
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
-    // 仅在当前拆箱高亮卡片上运行重建扫频动画，避免队列中其余静止卡片空耗帧调度。
-    val beamProgress = if (isCurrent) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+
+    // 仅在当前拆箱高亮卡片且未开启减弱动效时运行重建扫频，避免静止卡片或无障碍模式下空耗帧调度。
+    val beamProgress = if (isCurrent && !reducedMotion) {
         val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
         val value by scanTransition.animateFloat(
             initialValue = 0f,
@@ -409,19 +482,36 @@ private fun RestoreQueueCard(
     }
 
     val semantics = LocalCrateSemanticColors.current
-    val bg = when {
-        isCurrent -> CrateColors.StampGreenLight
-        isFailed -> CrateColors.DangerRedLight
-        isCompleted -> CrateColors.StampGreenLight
-        else -> CrateColors.CreamCard
+    val scheme = MaterialTheme.colorScheme
+    // 先解析为四态不透明语义色再做颜色插值，避免中间帧绕过 CartoonCard 的深浅色映射引发闪白。
+    val targetBg = when {
+        isCurrent -> semantics.successContainer
+        isFailed -> scheme.errorContainer
+        isCompleted -> semantics.successContainer
+        else -> scheme.surfaceContainerLow
     }
+    val targetBorderColor = when {
+        isCurrent -> CrateColors.StampGreen
+        isFailed -> scheme.error
+        else -> semantics.borderColor
+    }
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = colorSpec,
+        label = "restoreCardBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = colorSpec,
+        label = "restoreCardBorder"
+    )
 
     CartoonCard(
         modifier = Modifier
             .width(96.dp)
             .height(100.dp),
         containerColor = bg,
-        borderColor = if (isCurrent) CrateColors.StampGreen else semantics.borderColor,
+        borderColor = borderColor,
         cornerRadius = 15.dp,
         shadowOffset = 2.dp,
         contentPadding = PaddingValues(6.dp)
@@ -431,7 +521,7 @@ private fun RestoreQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent) {
+                    if (isCurrent && !reducedMotion) {
                         val beamY = size.height * (1f - beamProgress)
                         drawRect(
                             brush = Brush.verticalGradient(
@@ -498,10 +588,37 @@ private fun RestoreQueueCard(
                 )
             }
 
-            if (isCompleted) {
+            // 拆分为互斥可见性动画，并与打包舞台保持一致补齐失败错误角标。
+            AnimatedVisibility(
+                visible = isFailed,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.error)
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = "恢复失败",
+                        tint = MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = isCompleted && !isFailed,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
+                Box(
+                    modifier = Modifier
                         .size(18.dp)
                         .clip(CircleShape)
                         .background(CrateColors.StampGreen)
@@ -521,24 +638,40 @@ private fun RestoreQueueCard(
 }
 
 /**
- * 恢复舞台底部单列指标展示。
+ * 恢复舞台底部单列指标展示（数值变化采用垂直滚动过渡）。
+ *
+ * @param label 指标标题。
+ * @param value 指标数值。
  */
 @Composable
 private fun RestoreStatColumn(
     label: String,
     value: String
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.ExtraBold
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = {
+                MotionTokens.metricTickerSpec(
+                    forward = true,
+                    reducedMotion = reducedMotion
+                ).using(SizeTransform(clip = false))
+            },
+            contentAlignment = Alignment.Center,
+            label = "restoreStatValue"
+        ) { text ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.ExtraBold
+                )
             )
-        )
+        }
     }
 }

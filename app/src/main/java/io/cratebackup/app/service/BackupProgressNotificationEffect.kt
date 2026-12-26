@@ -102,11 +102,22 @@ fun BackupProgressNotificationEffect(viewModel: CrateBackupViewModel) {
                             }
                         }
                     }
+                } else {
+                    // 备份退出运行态时立即取消尚未触发的延迟刷新并重置状态，避免过期 99% 进度覆盖终态完成通知。
+                    flushJob?.cancel()
+                    flushJob = null
+                    pendingSnapshot = null
+                    notificationStarted = false
                 }
             }
     }
 }
 
+/**
+ * 沿 [ContextWrapper] 包装链向上查找宿主 [MainActivity]。
+ *
+ * @return 找到时返回 [MainActivity] 实例，否则返回 `null`。
+ */
 private fun Context.findMainActivity(): MainActivity? {
     var candidate: Context = this
     while (candidate is ContextWrapper) {
@@ -118,6 +129,14 @@ private fun Context.findMainActivity(): MainActivity? {
     return candidate as? MainActivity
 }
 
+/**
+ * 备份进度前台通知的不可变节流快照。
+ *
+ * @property isRunning 当前批量备份是否仍处于运行中。
+ * @property statusText 通知展示的进度摘要文案。
+ * @property progressFraction 归一化总进度比例（`0f..1f`）。
+ * @property themeStyle 当前界面主题风格，用于匹配通知大图配色。
+ */
 private data class BackupNotificationSnapshot(
     val isRunning: Boolean,
     val statusText: String,

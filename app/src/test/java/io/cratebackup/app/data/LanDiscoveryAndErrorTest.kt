@@ -4,6 +4,7 @@ import io.cratebackup.app.domain.LanPeer
 import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.ui.animation.formatSteadySpeed
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
+import java.security.SecureRandom
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -204,5 +205,83 @@ class LanDiscoveryAndErrorTest {
         assertEquals("0.0 MB/s", formatSteadySpeed(0L))
         assertEquals("42.5 MB/s", formatSteadySpeed((42.5 * 1024 * 1024).toLong()))
         assertEquals("120 MB/s", formatSteadySpeed((120.0 * 1024 * 1024).toLong()))
+    }
+
+    /**
+     * 验证 NSD 服务名去后缀提取与离线匹配逻辑能够正确处理 `#xxxx` 防冲突后缀。
+     *
+     * 回归风险：解析阶段剥离后缀后，`onServiceLost` 直接比对原名会导致离线设备无法移除。
+     */
+    @Test
+    fun nsdServiceNameHelpers_matchHashSuffixedNames() {
+        assertEquals("Xiaomi", LanDiscoveryManager.extractNsdDisplayName("Xiaomi#1234", "192.168.1.2"))
+        assertEquals("192.168.1.2", LanDiscoveryManager.extractNsdDisplayName("", "192.168.1.2"))
+        assertTrue(LanDiscoveryManager.matchesNsdServiceName("Xiaomi", "Xiaomi#1234"))
+        assertTrue(LanDiscoveryManager.matchesNsdServiceName("Xiaomi#1234", "Xiaomi#1234"))
+        assertFalse(LanDiscoveryManager.matchesNsdServiceName("Xiaomi", "Redmi#1234"))
+    }
+
+    /**
+     * 验证接收端 6 位配对码生成器使用 [SecureRandom] 且覆盖含上下界的完整 `100000..999999` 区间。
+     *
+     * 回归风险：旧版 `Random.nextInt(100_000, 999_999)` 既非密码学安全随机又漏掉 `999999`。
+     */
+    @Test
+    fun generatePairingCode_coversInclusiveSixDigitRange() {
+        val minRandom = object : SecureRandom() {
+            override fun nextInt(bound: Int): Int {
+                assertEquals(900_000, bound)
+                return 0
+            }
+        }
+        val maxRandom = object : SecureRandom() {
+            override fun nextInt(bound: Int): Int {
+                assertEquals(900_000, bound)
+                return 899_999
+            }
+        }
+        assertEquals("100000", LanPinStore.generatePairingCode(minRandom))
+        assertEquals("999999", LanPinStore.generatePairingCode(maxRandom))
+
+        repeat(100) {
+            val code = LanPinStore.generatePairingCode()
+            assertEquals(6, code.length)
+            assertTrue(code.all(Char::isDigit))
+            assertTrue(code.toInt() in 100_000..999_999)
+        }
+    }
+
+    /**
+     * 验证云端结果 JSON 解析器优先映射 Rust `serde` 输出字段 `serverInfo` 与 `resumedFromBytes`，
+     * 并在缺失时兼容旧字段 `serverBanner` 与 `resumedFromOffset`。
+     *
+     * 回归风险：前后端键名不一致会导致横幅始终为空、断点续传偏移始终显示 `0`。
+     */
+    @Test
+    fun parseCloudResults_prefersRustSerdeKeysWithLegacyFallback() {
+        val testFromRust = RustJsonResultParser.parseCloudTest(
+            """{"ok":true,"latencyMs":42,"serverInfo":"DAV/2","serverBanner":"legacy"}"""
+        )
+        assertEquals("DAV/2", testFromRust.serverBanner)
+
+        val testFallback = RustJsonResultParser.parseCloudTest(
+            """{"ok":true,"latencyMs":12,"serverBanner":"legacy-banner"}"""
+        )
+        assertEquals("legacy-banner", testFallback.serverBanner)
+
+        val transferFromRust = RustJsonResultParser.parseCloudTransfer(
+            """{"ok":true,"bytesTransferred":4096,"resumedFromBytes":2048,"resumedFromOffset":1024}"""
+        )
+        assertEquals(2048L, transferFromRust.resumedFromOffset)
+
+        val transferExplicitZero = RustJsonResultParser.parseCloudTransfer(
+            """{"ok":true,"bytesTransferred":4096,"resumedFromBytes":0,"resumedFromOffset":1024}"""
+        )
+        assertEquals(0L, transferExplicitZero.resumedFromOffset)
+
+        val transferFallback = RustJsonResultParser.parseCloudTransfer(
+            """{"ok":true,"bytesTransferred":4096,"resumedFromOffset":512}"""
+        )
+        assertEquals(512L, transferFallback.resumedFromOffset)
     }
 }

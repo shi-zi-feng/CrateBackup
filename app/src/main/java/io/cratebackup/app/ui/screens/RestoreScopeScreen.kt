@@ -1,5 +1,8 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +39,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +63,8 @@ import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 
 /**
  * 三步式专项恢复向导的顶部步骤指示条（供第 2 步「选择恢复范围」与第 3 步「细选恢复明细」复用）。
@@ -81,6 +87,7 @@ fun RestoreWizardStepBar(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val reducedMotion = rememberReducedMotionEnabled()
     val containerShape = RoundedCornerShape(if (isMd3) 16.dp else 14.dp)
 
     Surface(
@@ -107,22 +114,25 @@ fun RestoreWizardStepBar(
                 label = "选批次",
                 completed = currentStep > 1,
                 active = currentStep == 1,
+                reducedMotion = reducedMotion,
                 onClick = null
             )
-            WizardStepConnector(completed = currentStep > 1)
+            WizardStepConnector(completed = currentStep > 1, reducedMotion = reducedMotion)
             WizardStepNode(
                 stepNumber = 2,
                 label = "选范围",
                 completed = currentStep > 2,
                 active = currentStep == 2,
+                reducedMotion = reducedMotion,
                 onClick = if (currentStep == 3) onClickStep2 else null
             )
-            WizardStepConnector(completed = currentStep > 2)
+            WizardStepConnector(completed = currentStep > 2, reducedMotion = reducedMotion)
             WizardStepNode(
                 stepNumber = 3,
                 label = "选明细",
                 completed = currentStep > 3,
                 active = currentStep == 3,
+                reducedMotion = reducedMotion,
                 onClick = null
             )
         }
@@ -136,6 +146,7 @@ fun RestoreWizardStepBar(
  * @param label 步骤中文名称。
  * @param completed 是否已完成。
  * @param active 是否为当前激活步骤。
+ * @param reducedMotion 是否开启减弱动效。
  * @param onClick 可选点击回调（用于在第 3 步快速回到第 2 步重选范围）。
  */
 @Composable
@@ -144,25 +155,44 @@ private fun WizardStepNode(
     label: String,
     completed: Boolean,
     active: Boolean,
+    reducedMotion: Boolean,
     onClick: (() -> Unit)?
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
-    val badgeBg = when {
-        completed -> semantics.successContainer
-        active -> semantics.accentContainer
-        else -> scheme.surfaceContainerHigh
-    }
-    val badgeFg = when {
-        completed -> semantics.onSuccessContainer
-        active -> semantics.onAccentContainer
-        else -> scheme.onSurfaceVariant
-    }
-    val textColor = when {
-        active -> scheme.onSurface
-        completed -> scheme.onSurface
-        else -> scheme.onSurfaceVariant
-    }
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+    val badgeBg by animateColorAsState(
+        targetValue = when {
+            completed -> semantics.successContainer
+            active -> semantics.accentContainer
+            else -> scheme.surfaceContainerHigh
+        },
+        animationSpec = colorSpec,
+        label = "wizardStepBadgeBg"
+    )
+    val badgeFg by animateColorAsState(
+        targetValue = when {
+            completed -> semantics.onSuccessContainer
+            active -> semantics.onAccentContainer
+            else -> scheme.onSurfaceVariant
+        },
+        animationSpec = colorSpec,
+        label = "wizardStepBadgeFg"
+    )
+    val badgeBorder by animateColorAsState(
+        targetValue = if (active || completed) badgeFg.copy(alpha = 0.55f) else scheme.outlineVariant,
+        animationSpec = colorSpec,
+        label = "wizardStepBadgeBorder"
+    )
+    val textColor by animateColorAsState(
+        targetValue = when {
+            active -> scheme.onSurface
+            completed -> scheme.onSurface
+            else -> scheme.onSurfaceVariant
+        },
+        animationSpec = colorSpec,
+        label = "wizardStepLabelColor"
+    )
 
     Row(
         modifier = Modifier
@@ -179,26 +209,35 @@ private fun WizardStepNode(
                 .background(badgeBg)
                 .border(
                     width = 1.dp,
-                    color = if (active || completed) badgeFg.copy(alpha = 0.55f) else scheme.outlineVariant,
+                    color = badgeBorder,
                     shape = CircleShape
                 ),
             contentAlignment = Alignment.Center
         ) {
-            if (completed) {
-                Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "$label 已完成",
-                    tint = badgeFg,
-                    modifier = Modifier.size(13.dp)
-                )
-            } else {
-                Text(
-                    text = stepNumber.toString(),
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = badgeFg,
-                        fontWeight = FontWeight.Black
+            AnimatedContent(
+                targetState = completed,
+                transitionSpec = {
+                    MotionTokens.badgePopEnter(reducedMotion) togetherWith
+                        MotionTokens.badgePopExit(reducedMotion)
+                },
+                label = "wizardStepIconState"
+            ) { isCompleted ->
+                if (isCompleted) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "$label 已完成",
+                        tint = badgeFg,
+                        modifier = Modifier.size(13.dp)
                     )
-                )
+                } else {
+                    Text(
+                        text = stepNumber.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = badgeFg,
+                            fontWeight = FontWeight.Black
+                        )
+                    )
+                }
             }
         }
         Text(
@@ -216,18 +255,25 @@ private fun WizardStepNode(
  * 步骤节点之间的水平连接线。
  *
  * @param completed 左侧步骤是否已完成（已完成时采用强调色高亮）。
+ * @param reducedMotion 是否开启减弱动效。
  */
 @Composable
-private fun WizardStepConnector(completed: Boolean) {
+private fun WizardStepConnector(
+    completed: Boolean,
+    reducedMotion: Boolean
+) {
     val scheme = MaterialTheme.colorScheme
+    val lineColor by animateColorAsState(
+        targetValue = if (completed) scheme.primary.copy(alpha = 0.7f) else scheme.outlineVariant.copy(alpha = 0.5f),
+        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+        label = "wizardStepConnectorColor"
+    )
     Box(
         modifier = Modifier
             .width(18.dp)
             .height(2.dp)
             .clip(RoundedCornerShape(1.dp))
-            .background(
-                if (completed) scheme.primary.copy(alpha = 0.7f) else scheme.outlineVariant.copy(alpha = 0.5f)
-            )
+            .background(lineColor)
     )
 }
 
@@ -253,6 +299,7 @@ fun RestoreScopeScreen(
     onSelectScope: (RestoreScope) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotionEnabled()
     val archives = session?.archives.orEmpty()
     val summary = remember(archives) { archives.buildRestoreScopeSummary() }
     val scopeCards = remember(summary) {
@@ -307,56 +354,61 @@ fun RestoreScopeScreen(
         // 三步式进度条：1 选批次 ✓ -> 2 选范围 ● -> 3 选明细。
         RestoreWizardStepBar(currentStep = 2)
 
-        if (session == null || archives.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                CartoonCard(
-                    modifier = Modifier.padding(24.dp),
-                    containerColor = CrateColors.KraftPaperSurface
+        AnimatedContent(
+            targetState = session == null || archives.isEmpty(),
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            label = "restoreScopeContent"
+        ) { isEmpty ->
+            if (isEmpty) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = "该备份批次中暂无可恢复的归档记录，请返回选择其他批次。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant
-                    )
+                    CartoonCard(
+                        modifier = Modifier.padding(24.dp),
+                        containerColor = CrateColors.KraftPaperSurface
+                    ) {
+                        Text(
+                            text = "该备份批次中暂无可恢复的归档记录，请返回选择其他批次。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant
+                        )
+                    }
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item(key = "scope_intro", contentType = "intro") {
-                    Text(
-                        text = "请选择本次要恢复的内容类型，点击后可在下一步精细勾选具体条目：",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 2.dp)
-                    )
-                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item(key = "scope_intro", contentType = "intro") {
+                        Text(
+                            text = "请选择本次要恢复的内容类型，点击后可在下一步精细勾选具体条目：",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        )
+                    }
 
-                items(
-                    items = scopeCards,
-                    key = { (scope, _) -> scope.name },
-                    contentType = { "scope_card" }
-                ) { (scope, stats) ->
-                    RestoreScopeOptionCard(
-                        scope = scope,
-                        stats = stats,
-                        summary = summary,
-                        onClick = { onSelectScope(scope) }
-                    )
-                }
+                    items(
+                        items = scopeCards,
+                        key = { (scope, _) -> scope.name },
+                        contentType = { "scope_card" }
+                    ) { (scope, stats) ->
+                        RestoreScopeOptionCard(
+                            scope = scope,
+                            stats = stats,
+                            summary = summary,
+                            onClick = { onSelectScope(scope) }
+                        )
+                    }
 
-                item(key = "scope_bottom_spacer", contentType = "spacer") {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    item(key = "scope_bottom_spacer", contentType = "spacer") {
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                 }
             }
         }
@@ -429,11 +481,7 @@ private fun RestoreScopeOptionCard(
                     "${scope.title}，不可用，$detailHint"
                 }
             },
-        containerColor = if (stats.available) {
-            if (scope == RestoreScope.ALL) CrateColors.CreamCard else CrateColors.CreamCard
-        } else {
-            CrateColors.KraftPaperSurface
-        },
+        containerColor = if (stats.available) CrateColors.CreamCard else CrateColors.KraftPaperSurface,
         cornerRadius = 20.dp,
         shadowOffset = if (stats.available) 3.dp else 1.5.dp,
         contentPadding = PaddingValues(15.dp),

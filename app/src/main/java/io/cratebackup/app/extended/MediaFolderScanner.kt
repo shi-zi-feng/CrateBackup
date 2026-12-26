@@ -14,8 +14,13 @@ import io.cratebackup.app.domain.MediaKind
 import io.cratebackup.app.domain.MediaScanEngine
 import io.cratebackup.app.nativebridge.RustBackupBridge
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -217,10 +222,11 @@ class MediaFolderScanner internal constructor(
         }
 
         // 4. 若偏好优先 Rust，则直接执行 Rust 通道，失败或结果异常时安全降档至 MediaStore
+        val coroutineCtx = currentCoroutineContext()
         if (preference == MediaScanEnginePreference.PREFER_RUST) {
-            val rustOutcome = runCatching {
-                runRustChannel(kind, candidateRootOverride)
-            }.getOrNull()
+            val rustOutcome = runCatchingNonCancellation {
+                runRustChannel(kind, candidateRootOverride) { coroutineCtx.ensureActive() }
+            }
             if (rustOutcome != null) {
                 return@withContext rustOutcome
             }
@@ -241,9 +247,9 @@ class MediaFolderScanner internal constructor(
             )
         }
         if (cachedWinner == MediaScanEngine.RUST_NATIVE) {
-            val rustOutcome = runCatching {
-                runRustChannel(kind, candidateRootOverride)
-            }.getOrNull()
+            val rustOutcome = runCatchingNonCancellation {
+                runRustChannel(kind, candidateRootOverride) { coroutineCtx.ensureActive() }
+            }
             if (rustOutcome != null) {
                 return@withContext rustOutcome
             }
@@ -257,15 +263,17 @@ class MediaFolderScanner internal constructor(
 
         // 首次 AUTO 扫描：对比双通道耗时并自动选优（同时兼容无 MediaStore 权限但具备直读能力的场景）
         val hasMediaStorePerm = environment.hasMediaStoreReadPermission(kind)
-        val rustResult = runCatching { runRustChannel(kind, candidateRootOverride) }.getOrNull()
+        val rustResult = runCatchingNonCancellation {
+            runRustChannel(kind, candidateRootOverride) { coroutineCtx.ensureActive() }
+        }
         val mediaStoreResult = if (hasMediaStorePerm) {
-            runCatching {
+            runCatchingNonCancellation {
                 runMediaStoreChannel(
                     kind = kind,
                     engineTag = MediaScanEngine.MEDIA_STORE,
                     fallbackReason = null
                 )
-            }.getOrNull()
+            }
         } else {
             null
         }
@@ -296,20 +304,23 @@ class MediaFolderScanner internal constructor(
         kind: MediaKind,
         candidateRootOverride: File? = null
     ): MediaScanBenchmarkReport = withContext(Dispatchers.IO) {
+        val coroutineCtx = currentCoroutineContext()
         val rustReason = checkRustChannelUnavailableReason(candidateRootOverride)
         val rustResult = if (rustReason == null && !environment.isPartialVisualPermissionOnly(kind)) {
-            runCatching { runRustChannel(kind, candidateRootOverride) }.getOrNull()
+            runCatchingNonCancellation {
+                runRustChannel(kind, candidateRootOverride) { coroutineCtx.ensureActive() }
+            }
         } else {
             null
         }
         val mediaStoreResult = if (environment.hasMediaStoreReadPermission(kind)) {
-            runCatching {
+            runCatchingNonCancellation {
                 runMediaStoreChannel(
                     kind = kind,
                     engineTag = MediaScanEngine.MEDIA_STORE,
                     fallbackReason = null
                 )
-            }.getOrNull()
+            }
         } else {
             null
         }
@@ -430,11 +441,13 @@ class MediaFolderScanner internal constructor(
      *
      * @param kind 目标媒体分类。
      * @param candidateRootOverride 可选的扫描根目录覆盖。
+     * @param checkActive 遍历目录期间调用的协程取消检查回调。
      * @return 媒体文件夹扫描结果。
      */
     private fun runRustChannel(
         kind: MediaKind,
-        candidateRootOverride: File?
+        candidateRootOverride: File?,
+        checkActive: () -> Unit = {}
     ): MediaFolderScanResult {
         val startNs = clockNanos()
         val root = candidateRootOverride ?: environment.externalStorageRoot()
@@ -447,20 +460,29 @@ class MediaFolderScanner internal constructor(
         val visitedDirs = HashSet<String>()
         val stack = ArrayDeque<File>()
         scanRoots.forEach { dir ->
-            if (dir.exists() && dir.isDirectory && dir.canRead()) {
+            val dirPath = dir.toPath()
+            // 允许根目录本身为系统挂载软链（如 /sdcard），其下子目录一律跳过符号链接防止循环或越界。
+            val isAllowedRoot = dir == root || !Files.isSymbolicLink(dirPath)
+            if (isAllowedRoot && dir.exists() && dir.isDirectory && dir.canRead()) {
                 stack.addLast(dir)
             }
         }
 
         while (stack.isNotEmpty()) {
+            checkActive()
             val currentDir = stack.removeLast()
+            if (currentDir != root && Files.isSymbolicLink(currentDir.toPath())) continue
             val canonicalKey = runCatching { currentDir.canonicalPath }.getOrDefault(currentDir.absolutePath)
             if (!visitedDirs.add(canonicalKey)) continue
             if (isSkippedDirectory(currentDir)) continue
 
             val children = currentDir.listFiles() ?: continue
             // 若目录中存在 .nomedia 标记，遵循 Android 相册约定跳过该目录及其子目录
-            if (children.any { it.isFile && it.name.equals(".nomedia", ignoreCase = true) }) {
+            if (children.any {
+                    Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        it.name.equals(".nomedia", ignoreCase = true)
+                }
+            ) {
                 continue
             }
 
@@ -470,12 +492,15 @@ class MediaFolderScanner internal constructor(
             var hasSubDirs = false
 
             for (child in children) {
-                if (child.isDirectory) {
+                val childPath = child.toPath()
+                // 跳过符号链接目录与文件，避免重复统计或越界遍历外部存储之外的路径。
+                if (Files.isSymbolicLink(childPath)) continue
+                if (Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)) {
                     if (!isSkippedDirectory(child)) {
                         hasSubDirs = true
                         stack.addLast(child)
                     }
-                } else if (child.isFile) {
+                } else if (Files.isRegularFile(childPath, LinkOption.NOFOLLOW_LINKS)) {
                     if (ExtendedFileOperations.matchesMediaKind(child.name, kind)) {
                         matchedCount++
                         matchedBytes += child.length().coerceAtLeast(0L)
@@ -612,8 +637,25 @@ class MediaFolderScanner internal constructor(
      */
     private fun resolveCandidateMediaRoots(root: File, useFullRoot: Boolean): List<File> {
         if (useFullRoot) return listOf(root)
-        val candidates = COMMON_MEDIA_SUBDIRS.map { File(root, it) }.filter { it.exists() && it.isDirectory }
+        val candidates = COMMON_MEDIA_SUBDIRS
+            .map { File(root, it) }
+            .filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
         return if (candidates.isNotEmpty()) candidates else listOf(root)
+    }
+
+    /**
+     * 执行可降级扫描块并在发生业务异常时返回 `null`，同时始终重新抛出 [CancellationException]。
+     *
+     * @param block 待执行的单通道扫描逻辑。
+     * @return 成功时返回扫描结果；非取消异常返回 `null`。
+     * @throws CancellationException 当协程取消时原样向上传播。
+     */
+    private inline fun <T> runCatchingNonCancellation(block: () -> T): T? = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     /**

@@ -94,55 +94,62 @@ internal object CrossBrandNoteRestore {
         val work = File(directory, "note-restore-$token").canonicalFile
         val snapshot = File(work, "before")
         val output = File(work, "output")
-        if (!snapshot.mkdirs() || !output.mkdirs()) throw NoteMigrationException("无法创建笔记迁移暂存目录")
+        try {
+            if (!snapshot.mkdirs() || !output.mkdirs()) throw NoteMigrationException("无法创建笔记迁移暂存目录")
 
-        checkActive()
-        val snapshotResult = root.execSu(snapshotCommand(targetApp, targetDb, snapshot), 90_000L)
-        if (!snapshotResult.isSuccess) {
-            if (snapshotResult.exitCode == 42) {
-                throw NoteMigrationException("检测到上次异常中断留下的回滚目录，请确认原厂笔记正常后清理回滚目录再重试")
-            }
-            throw NoteMigrationException("无法读取目标笔记数据库，请先在目标设备打开一次原厂笔记")
-        }
-        // 写副本前保留未经 SQLite 打开的原始文件，用于检测真机是否发生了并发修改。
-        for (suffix in sidecars) {
-            val name = target.databaseName + suffix
-            val saved = File(snapshot, name)
-            if (saved.isFile) saved.copyTo(File(output, name))
-        }
-        val converted = File(output, target.databaseName)
-        val result = try {
-            NoteDatabaseWriter.append(converted, target, sourceNotes, output, ::checkActive)
-        } catch (_: SQLiteException) {
-            throw NoteMigrationException("目标笔记数据库结构不兼容或转换校验失败")
-        }
-        if (result.active + result.trash == 0) return@withLock result
-        if (sidecars.drop(1).any { File(output, target.databaseName + it).let { f -> f.isFile && f.length() > 0 } }) {
-            throw NoteMigrationException("无法独立发布包含活动 SQLite 日志的笔记库")
-        }
-
-        val manifest = File(work, "media.tsv")
-        manifest.bufferedWriter(Charsets.UTF_8).use { writer ->
-            for (media in result.files) {
-                checkActive()
-                val cleanPath = media.path.split('/').all { it.matches(Regex("[A-Za-z0-9_.()-]+")) && it != "." && it != ".." }
-                if (!cleanPath || media.source.path.any { it == '\t' || it == '\r' || it == '\n' }) {
-                    throw NoteMigrationException("笔记媒体暂存路径无效")
+            checkActive()
+            val snapshotResult = root.execSu(snapshotCommand(targetApp, targetDb, snapshot), 90_000L)
+            if (!snapshotResult.isSuccess) {
+                if (snapshotResult.exitCode == 42) {
+                    throw NoteMigrationException("检测到上次异常中断留下的回滚目录，请确认原厂笔记正常后清理回滚目录再重试")
                 }
-                writer.append(media.source.path).append('\t').append(media.path).append('\n')
+                throw NoteMigrationException("无法读取目标笔记数据库，请先在目标设备打开一次原厂笔记")
+            }
+            // 写副本前保留未经 SQLite 打开的原始文件，用于检测真机是否发生了并发修改。
+            for (suffix in sidecars) {
+                val name = target.databaseName + suffix
+                val saved = File(snapshot, name)
+                if (saved.isFile) saved.copyTo(File(output, name))
+            }
+            val converted = File(output, target.databaseName)
+            val result = try {
+                NoteDatabaseWriter.append(converted, target, sourceNotes, output, ::checkActive)
+            } catch (_: SQLiteException) {
+                throw NoteMigrationException("目标笔记数据库结构不兼容或转换校验失败")
+            }
+            if (result.active + result.trash == 0) return@withLock result
+            if (sidecars.drop(1).any { File(output, target.databaseName + it).let { f -> f.isFile && f.length() > 0 } }) {
+                throw NoteMigrationException("无法独立发布包含活动 SQLite 日志的笔记库")
+            }
+
+            val manifest = File(work, "media.tsv")
+            manifest.bufferedWriter(Charsets.UTF_8).use { writer ->
+                for (media in result.files) {
+                    checkActive()
+                    val cleanPath = media.path.split('/').all { it.matches(Regex("[A-Za-z0-9_.()-]+")) && it != "." && it != ".." }
+                    if (!cleanPath || media.source.path.any { it == '\t' || it == '\r' || it == '\n' }) {
+                        throw NoteMigrationException("笔记媒体暂存路径无效")
+                    }
+                    writer.append(media.source.path).append('\t').append(media.path).append('\n')
+                }
+            }
+
+            checkActive()
+            // 开始发布后由 Root 脚本在同一临界区恢复原文件，取消留到完整发布之后。
+            val published = withContext(NonCancellable) {
+                root.execSu(
+                    publishCommand(target, targetDb, snapshot, converted, manifest, token),
+                    300_000L
+                )
+            }
+            if (!published.isSuccess) throw NoteMigrationException("目标笔记在迁移期间发生变化，或数据库和图片写入失败")
+            result
+        } finally {
+            // 无论成功、失败或取消均在不可取消上下文清理暂存目录，避免直接调用或测试时残留敏感副本。
+            withContext(NonCancellable) {
+                work.deleteRecursively()
             }
         }
-
-        checkActive()
-        // 开始发布后由 Root 脚本在同一临界区恢复原文件，取消留到完整发布之后。
-        val published = withContext(NonCancellable) {
-            root.execSu(
-                publishCommand(target, targetDb, snapshot, converted, manifest, token),
-                300_000L
-            )
-        }
-        if (!published.isSuccess) throw NoteMigrationException("目标笔记在迁移期间发生变化，或数据库和图片写入失败")
-        result
     }
 
     /**

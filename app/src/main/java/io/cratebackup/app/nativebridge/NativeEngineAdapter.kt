@@ -1060,10 +1060,13 @@ object RustJsonResultParser {
     fun parseCloudTest(rawJson: String): CloudTestResult {
         return try {
             val json = JSONObject(rawJson)
+            // 优先映射 Rust serde 输出的 serverInfo，缺失或为空时兼容旧字段 serverBanner。
+            val serverBanner = json.optNullableString("serverInfo")
+                ?: json.optString("serverBanner", "")
             CloudTestResult(
                 ok = json.optBoolean("ok", false),
                 latencyMs = json.optLong("latencyMs", 0L),
-                serverBanner = json.optString("serverBanner", ""),
+                serverBanner = serverBanner,
                 error = json.optNullableString("error")
             )
         } catch (e: JSONException) {
@@ -1080,11 +1083,17 @@ object RustJsonResultParser {
     fun parseCloudTransfer(rawJson: String): CloudTransferResult {
         return try {
             val json = JSONObject(rawJson)
+            // 优先映射 Rust serde 输出的 resumedFromBytes，缺失时兼容旧字段 resumedFromOffset。
+            val resumedOffset = if (json.has("resumedFromBytes") && !json.isNull("resumedFromBytes")) {
+                json.optLong("resumedFromBytes", 0L)
+            } else {
+                json.optLong("resumedFromOffset", 0L)
+            }
             CloudTransferResult(
                 ok = json.optBoolean("ok", false),
                 cancelled = json.optBoolean("cancelled", false),
                 bytesTransferred = json.optLong("bytesTransferred", 0L),
-                resumedFromOffset = json.optLong("resumedFromOffset", 0L),
+                resumedFromOffset = resumedOffset,
                 elapsedMs = json.optLong("elapsedMs", 0L),
                 avgSpeedBytesPerSec = json.optLong("avgSpeedBytesPerSec", 0L),
                 blake3 = json.optString("blake3", ""),
@@ -1162,7 +1171,7 @@ object RustJsonResultParser {
 /**
  * 基于 [RustBackupBridge] 的默认原生引擎适配器实现。
  *
- * 在所有 14 个 JNI 调用边界均设置异常保护，确保未加载原生库或底层抛错时不会导致宿主进程崩溃。
+ * 在所有 26 个 JNI 调用边界均设置异常保护，确保未加载原生库或底层抛错时不会导致宿主进程崩溃。
  */
 class DefaultRustNativeEngine : BackupNativeEngine {
 

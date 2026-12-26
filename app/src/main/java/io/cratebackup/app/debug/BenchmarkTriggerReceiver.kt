@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
+import io.cratebackup.app.BuildConfig
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.SystemAppStatsProvider
@@ -19,12 +20,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 预埋 `adb` 自动化性能压测广播接收器（Debug 与 Release 构建均保留）。
+ * 预埋 `adb` 自动化性能压测广播接收器（仅 Debug 构建注册，Release 由 `app/src/release/AndroidManifest.xml` 移除）。
  *
  * 触发命令示例：
  * `adb shell am broadcast -n io.cratebackup.app/.debug.BenchmarkTriggerReceiver -a io.cratebackup.app.DEBUG_BENCHMARK --es suite all --es workload all --es scale quick`
  *
- * 收到广播后通过 `goAsync()` 切换至 `Dispatchers.IO` 调用 Rust 原生引擎执行 4 套件合成数据集压测，
+ * 收到广播后通过 `goAsync()` 切换至 `Dispatchers.IO` 调用 Rust 原生引擎执行 4 套件合成数据集压测
+ * （`quick` 规模适用于 `goAsync()` 时间窗；`standard` 全量套件耗时较长，建议后续改为前台服务/WorkManager 触发），
  * 将显式 UTF-8 编码的 JSON 报告落盘至 `cacheDir/cratebackup_bench_report.json`，
  * 并在 Logcat `CrateBackup.Bench` 标签下输出 `[BENCH_RESULT]` 与 `[BENCH_DONE]` 结构化日志。
  */
@@ -37,6 +39,7 @@ class BenchmarkTriggerReceiver : BroadcastReceiver() {
      * @param intent 携带 `suite`、`workload`、`scale` 可选参数的意图对象。
      */
     override fun onReceive(context: Context, intent: Intent) {
+        if (!BuildConfig.DEBUG) return
         if (intent.action != ACTION_DEBUG_BENCHMARK) return
 
         val suite = intent.getStringExtra(EXTRA_SUITE)?.takeIf { it.isNotBlank() } ?: "all"
@@ -47,78 +50,86 @@ class BenchmarkTriggerReceiver : BroadcastReceiver() {
 
         val pendingResult = goAsync()
         val appContext = context.applicationContext
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val broadcastJob = SupervisorJob()
+        val scope = CoroutineScope(broadcastJob + Dispatchers.IO)
 
         scope.launch {
-            if (suite == "app_stats") {
-                try {
-                    runAppStatsBenchmark(appContext, targetPkg)
-                } catch (t: Throwable) {
-                    Log.e(
-                        TAG,
-                        "[APP_STATS_BENCH_DONE] ok=false error=${t.message ?: t.javaClass.simpleName}",
-                        t
-                    )
-                } finally {
-                    pendingResult.finish()
-                }
-                return@launch
-            }
-            val workDir = File(appContext.cacheDir, "cratebackup_bench_work").apply { mkdirs() }
-            val cancelFlag = File(workDir, "bench_cancel_${System.currentTimeMillis()}.flag")
-            val reportFile = File(appContext.cacheDir, REPORT_FILE_NAME)
-
             try {
-                Log.i(
-                    TAG,
-                    "[BENCH_START] suite=$suite workload=$workload scale=$scale"
-                )
-                val engine = DefaultRustNativeEngine()
-                val report = engine.runBenchmarkSuite(
-                    workDir = workDir.absolutePath,
-                    suite = suite,
-                    workload = workload,
-                    scale = scale,
-                    cancelFlagPath = cancelFlag.absolutePath,
-                    callback = object : BackupProgressCallback {
-                        override fun onProgress(
-                            chunkIndex: Int,
-                            totalChunks: Int,
-                            bytesProcessed: Long,
-                            totalBytes: Long,
-                            speedBytesPerSec: Long
-                        ) = Unit
+                if (suite == "app_stats") {
+                    try {
+                        runAppStatsBenchmark(appContext, targetPkg)
+                    } catch (t: Throwable) {
+                        Log.e(
+                            TAG,
+                            "[APP_STATS_BENCH_DONE] ok=false error=${t.message ?: t.javaClass.simpleName}",
+                            t
+                        )
                     }
-                )
-
-                val outputJson = report.rawJson.ifBlank {
-                    """{"ok":${report.ok},"error":"${report.error ?: "empty"}"}"""
+                    return@launch
                 }
-                reportFile.writeText(outputJson, Charsets.UTF_8)
+                val workDir = File(appContext.cacheDir, "cratebackup_bench_work").apply { mkdirs() }
+                val cancelFlag = File(workDir, "bench_cancel_${System.currentTimeMillis()}.flag")
+                val reportFile = File(appContext.cacheDir, REPORT_FILE_NAME)
 
-                for (entry in report.results) {
+                try {
                     Log.i(
                         TAG,
-                        "[BENCH_RESULT] suite=${entry.suite} workload=${entry.workload} " +
-                            "files=${entry.filesCount} totalBytes=${entry.totalBytes} " +
-                            "outputBytes=${entry.outputBytes} elapsedMs=${entry.elapsedMs} " +
-                            "throughputMBps=${"%.2f".format(entry.throughputMBps)} " +
-                            "ratio=${"%.3f".format(entry.compressionRatio)} " +
-                            "skipped=${entry.skippedFiles} blake3=${entry.blake3Verified}"
+                        "[BENCH_START] suite=$suite workload=$workload scale=$scale"
                     )
-                }
+                    val engine = DefaultRustNativeEngine()
+                    val report = engine.runBenchmarkSuite(
+                        workDir = workDir.absolutePath,
+                        suite = suite,
+                        workload = workload,
+                        scale = scale,
+                        cancelFlagPath = cancelFlag.absolutePath,
+                        callback = object : BackupProgressCallback {
+                            override fun onProgress(
+                                chunkIndex: Int,
+                                totalChunks: Int,
+                                bytesProcessed: Long,
+                                totalBytes: Long,
+                                speedBytesPerSec: Long
+                            ) = Unit
+                        }
+                    )
 
-                Log.i(
-                    TAG,
-                    "[BENCH_DONE] ok=${report.ok} scale=${report.scale} " +
-                        "entries=${report.results.size} totalElapsedMs=${report.totalElapsedMs} " +
-                        "report=${reportFile.absolutePath} error=${report.error ?: "none"}"
-                )
-            } catch (t: Throwable) {
-                Log.e(TAG, "[BENCH_DONE] ok=false error=${t.message ?: t.javaClass.simpleName}", t)
+                    // 使用 JSONObject 构建兜底错误载荷，确保特殊字符被正确转义。
+                    val outputJson = report.rawJson.ifBlank {
+                        JSONObject()
+                            .put("ok", report.ok)
+                            .put("error", report.error ?: "empty")
+                            .toString()
+                    }
+                    reportFile.writeText(outputJson, Charsets.UTF_8)
+
+                    for (entry in report.results) {
+                        Log.i(
+                            TAG,
+                            "[BENCH_RESULT] suite=${entry.suite} workload=${entry.workload} " +
+                                "files=${entry.filesCount} totalBytes=${entry.totalBytes} " +
+                                "outputBytes=${entry.outputBytes} elapsedMs=${entry.elapsedMs} " +
+                                "throughputMBps=${"%.2f".format(entry.throughputMBps)} " +
+                                "ratio=${"%.3f".format(entry.compressionRatio)} " +
+                                "skipped=${entry.skippedFiles} blake3=${entry.blake3Verified}"
+                        )
+                    }
+
+                    Log.i(
+                        TAG,
+                        "[BENCH_DONE] ok=${report.ok} scale=${report.scale} " +
+                            "entries=${report.results.size} totalElapsedMs=${report.totalElapsedMs} " +
+                            "report=${reportFile.absolutePath} error=${report.error ?: "none"}"
+                    )
+                } catch (t: Throwable) {
+                    Log.e(TAG, "[BENCH_DONE] ok=false error=${t.message ?: t.javaClass.simpleName}", t)
+                } finally {
+                    cancelFlag.delete()
+                }
             } finally {
-                cancelFlag.delete()
+                // 收尾释放广播句柄并取消本次临时协程作用域，避免残留子任务。
                 pendingResult.finish()
+                broadcastJob.cancel()
             }
         }
     }

@@ -1,5 +1,15 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -30,7 +40,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,13 +50,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.ui.animation.CardboardPullToRefreshContainer
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.BackupFailureDetailDialog
 import io.cratebackup.app.ui.components.CartoonButton
@@ -54,10 +69,15 @@ import io.cratebackup.app.ui.components.PassphraseDialog
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.components.formatTimestamp
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
+import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 /** 预览条溢出角标复用圆角形状，避免列表滚动重组时反复分配。 */
 private val OverflowBadgeShape = RoundedCornerShape(10.dp)
@@ -157,6 +177,18 @@ fun ArchiveVaultScreen(
     var pendingVerifySession by remember { mutableStateOf<BackupSession?>(null) }
     var deleteConfirmSession by remember { mutableStateOf<BackupSession?>(null) }
     var failureDetailSession by remember { mutableStateOf<BackupSession?>(null) }
+    var refreshTriggerToken by remember { mutableIntStateOf(0) }
+    var isVaultRefreshing by remember { mutableStateOf(false) }
+    val reducedMotion = rememberReducedMotionEnabled()
+
+    // 保留最短刷新展示时长，避免极速扫描时刷新图标与下拉纸箱一闪而过。
+    LaunchedEffect(refreshTriggerToken) {
+        if (refreshTriggerToken > 0) {
+            isVaultRefreshing = true
+            delay(750L)
+            isVaultRefreshing = false
+        }
+    }
 
     // 批次失败应用明细弹窗，无需进入恢复选择页即可直接查看未备份成功的软件与原因。
     val failureTarget = failureDetailSession
@@ -206,6 +238,7 @@ fun ArchiveVaultScreen(
                 )
             },
             confirmButton = {
+                // 保持传入 DangerRed 标记以触发 CartoonButton 内置的高对比 scheme.error / scheme.onError 危险态配色。
                 CartoonButton(
                     text = "确认删除",
                     containerColor = CrateColors.DangerRed,
@@ -248,99 +281,149 @@ fun ArchiveVaultScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground
                 )
-                CartoonChip(
-                    text = "${uiState.backupSessions.size} 个批次",
-                    containerColor = CrateColors.KraftPaperSurface
-                )
+                AnimatedContent(
+                    targetState = uiState.backupSessions.size,
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(
+                            forward = targetState >= initialState,
+                            reducedMotion = reducedMotion
+                        )
+                    },
+                    label = "vaultSessionCountTicker"
+                ) { count ->
+                    CartoonChip(
+                        text = "$count 个批次",
+                        containerColor = CrateColors.KraftPaperSurface
+                    )
+                }
             }
-            IconButton(onClick = onRefreshArchives) {
+            // 仅在主动刷新期间启动旋转动画，空闲时完全停止以消除后台帧开销。
+            val refreshRotation = if (isVaultRefreshing && !reducedMotion) {
+                val spinTransition = rememberInfiniteTransition(label = "vaultRefreshSpin")
+                spinTransition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = 360f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(durationMillis = 800, easing = LinearEasing),
+                        repeatMode = RepeatMode.Restart
+                    ),
+                    label = "vaultRefreshRotation"
+                ).value
+            } else {
+                0f
+            }
+            IconButton(
+                onClick = {
+                    refreshTriggerToken += 1
+                    onRefreshArchives()
+                }
+            ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = "刷新仓库",
-                    tint = MaterialTheme.colorScheme.onBackground
+                    tint = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.graphicsLayer { rotationZ = refreshRotation }
                 )
             }
         }
 
         // 备份批次列表或空状态卡片。
-        if (uiState.backupSessions.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                CartoonCard(
-                    containerColor = CrateColors.KraftPaperSurface,
-                    contentPadding = PaddingValues(24.dp)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+        CardboardPullToRefreshContainer(
+            isRefreshing = isVaultRefreshing,
+            onRefresh = {
+                refreshTriggerToken += 1
+                onRefreshArchives()
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        ) {
+            AnimatedContent(
+                targetState = uiState.backupSessions.isEmpty(),
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                modifier = Modifier.fillMaxSize(),
+                label = "vaultContentState"
+            ) { isEmpty ->
+                if (isEmpty) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Inventory2,
-                            contentDescription = null,
-                            tint = CrateColors.CardboardDark,
-                            modifier = Modifier.size(48.dp)
-                        )
-                        Text(
-                            text = "纸箱仓库空空如也",
-                            style = MaterialTheme.typography.titleLarge
-                        )
-                        Text(
-                            text = "前往「首页」点击「开始备份」挑选应用并打包，归档批次会自动入库到这里。",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                        CartoonCard(
+                            containerColor = CrateColors.KraftPaperSurface,
+                            contentPadding = PaddingValues(24.dp)
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Inventory2,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(48.dp)
+                                )
+                                Text(
+                                    text = "纸箱仓库空空如也",
+                                    style = MaterialTheme.typography.titleLarge
+                                )
+                                Text(
+                                    text = "前往「首页」点击「开始备份」挑选应用并打包，归档批次会自动入库到这里。",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
                     }
-                }
-            }
-        } else {
-            // 仅捕获是否配置了默认口令的布尔值，避免 LazyColumn 项闭包捕获整个 uiState 引发无谓重组。
-            val hasDefaultPassphrase = uiState.settings.defaultPassphrase.isNotBlank()
-            val sessionsByDate = remember(uiState.backupSessions) {
-                val todayStr = DateSectionFormatterCache.get().format(Date())
-                uiState.backupSessions.groupBy { formatDateSectionHeader(it.createdAtEpochMs, todayStr) }
-            }
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 12.dp)
-            ) {
-                sessionsByDate.forEach { (dateHeader, daySessions) ->
-                    item(
-                        key = "date_hdr_$dateHeader",
-                        contentType = "date_header"
+                } else {
+                    // 仅捕获是否配置了默认口令的布尔值，避免 LazyColumn 项闭包捕获整个 uiState 引发无谓重组。
+                    val hasDefaultPassphrase = uiState.settings.defaultPassphrase.isNotBlank()
+                    val sessionsByDate = remember(uiState.backupSessions) {
+                        val todayStr = DateSectionFormatterCache.get().format(Date())
+                        uiState.backupSessions.groupBy { formatDateSectionHeader(it.createdAtEpochMs, todayStr) }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 12.dp)
                     ) {
-                        Text(
-                            text = dateHeader,
-                            style = MaterialTheme.typography.titleMedium.copy(
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.ExtraBold
-                            ),
-                            modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
-                        )
-                    }
-                    items(
-                        items = daySessions,
-                        key = { it.sessionId },
-                        contentType = { "session_card" }
-                    ) { session ->
-                        BackupSessionCard(
-                            session = session,
-                            onOpenClick = { onOpenSession(session.sessionId) },
-                            onVerifyClick = {
-                                if (session.encryptedCount > 0 && !hasDefaultPassphrase) {
-                                    pendingVerifySession = session
-                                } else {
-                                    onVerifySession(session.sessionId, null)
-                                }
-                            },
-                            onViewFailuresClick = { failureDetailSession = session },
-                            onDeleteClick = { deleteConfirmSession = session }
-                        )
+                        sessionsByDate.forEach { (dateHeader, daySessions) ->
+                            item(
+                                key = "date_hdr_$dateHeader",
+                                contentType = "date_header"
+                            ) {
+                                Text(
+                                    text = dateHeader,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.ExtraBold
+                                    ),
+                                    modifier = Modifier
+                                        .animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                        .padding(top = 4.dp, bottom = 2.dp)
+                                )
+                            }
+                            items(
+                                items = daySessions,
+                                key = { it.sessionId },
+                                contentType = { "session_card" }
+                            ) { session ->
+                                BackupSessionCard(
+                                    session = session,
+                                    reducedMotion = reducedMotion,
+                                    modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring),
+                                    onOpenClick = { onOpenSession(session.sessionId) },
+                                    onVerifyClick = {
+                                        if (session.encryptedCount > 0 && !hasDefaultPassphrase) {
+                                            pendingVerifySession = session
+                                        } else {
+                                            onVerifySession(session.sessionId, null)
+                                        }
+                                    },
+                                    onViewFailuresClick = { failureDetailSession = session },
+                                    onDeleteClick = { deleteConfirmSession = session }
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -352,6 +435,8 @@ fun ArchiveVaultScreen(
  * 单个备份批次展示与操作卡片。
  *
  * @param session 备份批次聚合模型。
+ * @param reducedMotion 是否开启减弱动效。
+ * @param modifier 外部布局修饰符（供列表项重排动画透传）。
  * @param onOpenClick 点击打开批次进入恢复应用选择页回调。
  * @param onVerifyClick 点击批量 BLAKE3 校验回调。
  * @param onViewFailuresClick 点击查看该批次失败应用明细弹窗回调。
@@ -361,11 +446,17 @@ fun ArchiveVaultScreen(
 @Composable
 private fun BackupSessionCard(
     session: BackupSession,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
     onOpenClick: () -> Unit,
     onVerifyClick: () -> Unit,
     onViewFailuresClick: () -> Unit,
     onDeleteClick: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+
     // 单次遍历完成所有统计指标、预览切片与时间/容量文本格式化，彻底消除滑动重组期间的重复计算。
     val summary = remember(session) {
         var validCount = 0
@@ -401,14 +492,26 @@ private fun BackupSessionCard(
             overflowCount = (session.archives.size - preview.size).coerceAtLeast(0)
         )
     }
+    val allVerified = summary.verifiedValidCount == session.archives.size &&
+        session.archives.isNotEmpty() &&
+        session.failedApps.isEmpty()
 
     CartoonCard(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         containerColor = CrateColors.CreamCard,
         onClick = onOpenClick,
         contentPadding = PaddingValues(14.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier.animateContentSize(
+                animationSpec = if (reducedMotion) {
+                    snap()
+                } else {
+                    tween(durationMillis = MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing)
+                }
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             // 头部：批次标题、时间与删除按钮。
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -436,7 +539,7 @@ private fun BackupSessionCard(
                     Icon(
                         imageVector = if (summary.hasLockedArchive) Icons.Rounded.Lock else Icons.Rounded.DeleteOutline,
                         contentDescription = if (summary.hasLockedArchive) "包含已锁定快照，不可删除" else "删除此备份批次",
-                        tint = if (summary.hasLockedArchive) MaterialTheme.colorScheme.primary else CrateColors.DangerRed
+                        tint = if (summary.hasLockedArchive) scheme.primary else scheme.error
                     )
                 }
             }
@@ -445,7 +548,7 @@ private fun BackupSessionCard(
                 Text(
                     text = "备注：${summary.firstNote}",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = scheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -468,14 +571,20 @@ private fun BackupSessionCard(
                         modifier = Modifier
                             .size(38.dp)
                             .clip(OverflowBadgeShape)
-                            .background(CrateColors.KraftPaperDeep)
-                            .border(1.5.dp, CrateColors.InkOutline, OverflowBadgeShape),
+                            .background(scheme.surfaceContainerHigh)
+                            .then(
+                                if (isMd3) {
+                                    Modifier
+                                } else {
+                                    Modifier.border(1.5.dp, semantics.borderColor, OverflowBadgeShape)
+                                }
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = "+${summary.overflowCount}",
                             style = MaterialTheme.typography.labelMedium.copy(
-                                color = CrateColors.InkOutline,
+                                color = scheme.onSurface,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         )
@@ -485,7 +594,7 @@ private fun BackupSessionCard(
                     Text(
                         text = "${session.failedApps.size} 个应用备份失败",
                         style = MaterialTheme.typography.labelMedium.copy(
-                            color = MaterialTheme.colorScheme.error,
+                            color = scheme.error,
                             fontWeight = FontWeight.Bold
                         )
                     )
@@ -506,28 +615,43 @@ private fun BackupSessionCard(
                         CrateColors.TapeAmber.copy(alpha = 0.4f)
                     }
                 )
-                if (summary.hasLockedArchive) {
+                AnimatedVisibility(
+                    visible = summary.hasLockedArchive,
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     CartoonChip(
                         text = "已锁定防误删",
                         icon = Icons.Rounded.Lock,
                         containerColor = CrateColors.TapeAmber
                     )
                 }
-                if (session.encryptedCount > 0) {
+                AnimatedVisibility(
+                    visible = session.encryptedCount > 0,
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     CartoonChip(
                         text = "含加密 (${session.encryptedCount})",
                         icon = Icons.Rounded.Lock,
                         containerColor = CrateColors.AcrylicCyan.copy(alpha = 0.32f)
                     )
                 }
-                if (summary.incrementalCount > 0) {
+                AnimatedVisibility(
+                    visible = summary.incrementalCount > 0,
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     CartoonChip(
                         text = if (summary.totalSkipped > 0) "增量 · 跳过 ${summary.totalSkipped} 项" else "增量",
                         containerColor = CrateColors.TapeAmber
                     )
                 }
-                if (session.failedApps.isNotEmpty()) {
-                    val scheme = MaterialTheme.colorScheme
+                AnimatedVisibility(
+                    visible = session.failedApps.isNotEmpty(),
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     CartoonChip(
                         text = "失败 ${session.failedApps.size} 个 · 查看明细",
                         icon = Icons.Rounded.ErrorOutline,
@@ -536,7 +660,11 @@ private fun BackupSessionCard(
                         onClick = onViewFailuresClick
                     )
                 }
-                if (summary.verifiedValidCount == session.archives.size && session.archives.isNotEmpty() && session.failedApps.isEmpty()) {
+                AnimatedVisibility(
+                    visible = allVerified,
+                    enter = MotionTokens.badgePopEnter(reducedMotion),
+                    exit = MotionTokens.badgePopExit(reducedMotion)
+                ) {
                     CartoonChip(
                         text = "全部文件完好",
                         icon = Icons.Rounded.Verified,
@@ -551,14 +679,21 @@ private fun BackupSessionCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                CartoonButton(
-                    text = if (summary.verifyingAny) "校验中..." else "完整性校验",
-                    leadingIcon = Icons.Rounded.Verified,
-                    enabled = !summary.verifyingAny && session.archives.isNotEmpty(),
-                    containerColor = CrateColors.KraftPaperSurface,
+                AnimatedContent(
+                    targetState = summary.verifyingAny,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
                     modifier = Modifier.weight(1f),
-                    onClick = onVerifyClick
-                )
+                    label = "vaultVerifyButtonState"
+                ) { verifying ->
+                    CartoonButton(
+                        text = if (verifying) "校验中..." else "完整性校验",
+                        leadingIcon = Icons.Rounded.Verified,
+                        enabled = !verifying && session.archives.isNotEmpty(),
+                        containerColor = CrateColors.KraftPaperSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onVerifyClick
+                    )
+                }
                 CartoonButton(
                     text = "查看并恢复",
                     leadingIcon = Icons.Rounded.Restore,

@@ -1,11 +1,24 @@
 package io.cratebackup.app.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -66,6 +79,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +108,8 @@ import io.cratebackup.app.ui.components.formatSpeed
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import kotlinx.coroutines.delay
 
@@ -146,6 +162,7 @@ fun BackupProgressStageScreen(
 ) {
     val active = uiState.activeBackup
     val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
+    val reducedMotion = rememberReducedMotionEnabled()
 
     // 合并本次选中的应用与展开后的扩展数据队列；严禁将 active.currentApp 放入 remember 键，
     // 防止并发工作线程切换活跃项时高频重建列表并打断顶部 LazyRow 的平滑滚动。
@@ -280,12 +297,26 @@ fun BackupProgressStageScreen(
     var visualCompletedCount by remember { mutableIntStateOf(0) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
     var showFailureDetailsDialog by remember { mutableStateOf(false) }
+    var lastNonZeroFailedCount by remember { mutableIntStateOf(0) }
+    var lastNonBlankStatusMessage by remember { mutableStateOf(active.statusMessage) }
 
     val carouselState = rememberLazyListState()
     val highlightKey = visualActiveKey ?: uiState.activeBackupMainKey ?: active.currentApp?.appKey
     val totalCount = batchEntries.size.coerceAtLeast(active.totalApps)
     val failedCount = active.failedPackages.size
     val backendSucceededCount = active.completedPackages.size
+
+    // 保留退场前最后一次有效失败数与状态文案，避免收起动画期间闪现 0 或空白。
+    LaunchedEffect(failedCount) {
+        if (failedCount > 0) {
+            lastNonZeroFailedCount = failedCount
+        }
+    }
+    LaunchedEffect(active.statusMessage) {
+        if (active.statusMessage.isNotBlank()) {
+            lastNonBlankStatusMessage = active.statusMessage
+        }
+    }
 
     // 将当前批次失败映射组装为完整明细列表（优先复用已持久化记录以保留准确时间戳与空间信息）。
     val activeFailureRecords = remember(
@@ -341,7 +372,10 @@ fun BackupProgressStageScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier.weight(1f, fill = false),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 IconButton(onClick = onFinishGoHome) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -349,16 +383,32 @@ fun BackupProgressStageScreen(
                         tint = MaterialTheme.colorScheme.onBackground
                     )
                 }
-                Text(
-                    text = when {
-                        !isEngineFinished -> "正在打包"
-                        active.stage == BackupStage.COMPLETED -> "打包已完成"
-                        active.stage == BackupStage.CANCELLED -> "打包已取消"
-                        active.stage == BackupStage.FAILED -> "打包失败"
-                        else -> "打包进度"
+                val titleText = when {
+                    !isEngineFinished -> "正在打包"
+                    active.stage == BackupStage.COMPLETED -> "打包已完成"
+                    active.stage == BackupStage.CANCELLED -> "打包已取消"
+                    active.stage == BackupStage.FAILED -> "打包失败"
+                    else -> "打包进度"
+                }
+                AnimatedContent(
+                    targetState = titleText,
+                    // 关闭尺寸裁剪以防垂直滚动切换时裁剪文字上下边缘。
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(
+                            forward = true,
+                            reducedMotion = reducedMotion
+                        ).using(SizeTransform(clip = false))
                     },
-                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black)
-                )
+                    contentAlignment = Alignment.CenterStart,
+                    label = "backupStageTitle"
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             // 统一计数口径：「已封箱」仅统计成功项，存在失败时明确标注「失败 N」并支持点击查看明细。
             val sealedText = if (failedCount > 0) {
@@ -366,21 +416,28 @@ fun BackupProgressStageScreen(
             } else {
                 "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount"
             }
-            CartoonChip(
-                text = sealedText,
-                icon = if (failedCount > 0) Icons.Rounded.ErrorOutline else null,
-                containerColor = if (failedCount > 0) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    CrateColors.KraftPaperSurface
-                },
-                contentColor = if (failedCount > 0) {
-                    MaterialTheme.colorScheme.onErrorContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                onClick = if (failedCount > 0) ({ showFailureDetailsDialog = true }) else null
-            )
+            AnimatedContent(
+                targetState = sealedText,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                contentAlignment = Alignment.CenterEnd,
+                label = "backupSealedChip"
+            ) { text ->
+                CartoonChip(
+                    text = text,
+                    icon = if (failedCount > 0) Icons.Rounded.ErrorOutline else null,
+                    containerColor = if (failedCount > 0) {
+                        MaterialTheme.colorScheme.errorContainer
+                    } else {
+                        CrateColors.KraftPaperSurface
+                    },
+                    contentColor = if (failedCount > 0) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    onClick = if (failedCount > 0) ({ showFailureDetailsDialog = true }) else null
+                )
+            }
         }
 
         // 1. 顶部本次打包队列的横向卡片轮播（含普通应用与扩展数据，同时高亮主线与快车道活跃卡片）。
@@ -443,16 +500,20 @@ fun BackupProgressStageScreen(
             )
 
             // 后台已全部完成但视觉队列仍在收尾时，提供优雅的一键跳过动画按钮。
-            if (isEngineFinished && !isVisuallyFinished && !skipAnimation) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation,
+                enter = stageSkipChipEnter(reducedMotion = reducedMotion),
+                exit = stageSkipChipExit(reducedMotion = reducedMotion),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+            ) {
                 CartoonChip(
                     text = "后台已全部完成 · 跳过动画",
                     icon = Icons.Rounded.FastForward,
                     containerColor = CrateColors.TapeAmber,
                     contentColor = CrateColors.InkOutline,
-                    onClick = { skipAnimation = true },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
+                    onClick = { skipAnimation = true }
                 )
             }
         }
@@ -507,31 +568,53 @@ fun BackupProgressStageScreen(
                     )
                 }
 
-                if (active.statusMessage.isNotBlank()) {
+                AnimatedVisibility(
+                    visible = active.statusMessage.isNotBlank(),
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
+                ) {
                     val semantics = LocalCrateSemanticColors.current
-                    Text(
-                        text = active.statusMessage,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = if (active.stage == BackupStage.COMPLETED) {
-                                semantics.onSuccessContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            fontWeight = if (active.stage == BackupStage.COMPLETED) {
-                                FontWeight.Bold
-                            } else {
-                                FontWeight.Normal
-                            }
-                        ),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                    val displayStatusMessage = active.statusMessage.ifBlank { lastNonBlankStatusMessage }
+                    val targetStatusColor = if (active.stage == BackupStage.COMPLETED) {
+                        semantics.onSuccessContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val statusColor by animateColorAsState(
+                        targetValue = targetStatusColor,
+                        animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
+                        label = "backupStatusColor"
                     )
+                    AnimatedContent(
+                        targetState = displayStatusMessage,
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                        label = "backupStatusText"
+                    ) { message ->
+                        Text(
+                            text = message,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = statusColor,
+                                fontWeight = if (active.stage == BackupStage.COMPLETED) {
+                                    FontWeight.Bold
+                                } else {
+                                    FontWeight.Normal
+                                }
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
-                if (failedCount > 0) {
+                AnimatedVisibility(
+                    visible = failedCount > 0,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
+                ) {
                     val scheme = MaterialTheme.colorScheme
+                    val displayFailedCount = if (failedCount > 0) failedCount else lastNonZeroFailedCount
                     CartoonButton(
-                        text = "查看失败应用明细 ($failedCount)",
+                        text = "查看失败应用明细 ($displayFailedCount)",
                         leadingIcon = Icons.Rounded.ErrorOutline,
                         containerColor = scheme.errorContainer,
                         contentColor = scheme.onErrorContainer,
@@ -540,34 +623,40 @@ fun BackupProgressStageScreen(
                     )
                 }
 
-                if (!isEngineFinished) {
-                    CartoonButton(
-                        text = "取消当前打包",
-                        leadingIcon = Icons.Rounded.Close,
-                        containerColor = CrateColors.DangerRed,
-                        contentColor = Color.White,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onCancelBackup
-                    )
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+                AnimatedContent(
+                    targetState = isEngineFinished,
+                    transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+                    label = "backupBottomActions"
+                ) { finished ->
+                    if (!finished) {
                         CartoonButton(
-                            text = "返回首页",
-                            leadingIcon = Icons.Rounded.Home,
-                            containerColor = CrateColors.KraftPaperSurface,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishGoHome
+                            text = "取消当前打包",
+                            leadingIcon = Icons.Rounded.Close,
+                            containerColor = CrateColors.DangerRed,
+                            contentColor = Color.White,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = onCancelBackup
                         )
-                        CartoonButton(
-                            text = "查看仓库",
-                            leadingIcon = Icons.Rounded.Archive,
-                            containerColor = CrateColors.TapeAmber,
-                            modifier = Modifier.weight(1f),
-                            onClick = onFinishOpenVault
-                        )
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CartoonButton(
+                                text = "返回首页",
+                                leadingIcon = Icons.Rounded.Home,
+                                containerColor = CrateColors.KraftPaperSurface,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishGoHome
+                            )
+                            CartoonButton(
+                                text = "查看仓库",
+                                leadingIcon = Icons.Rounded.Archive,
+                                containerColor = CrateColors.TapeAmber,
+                                modifier = Modifier.weight(1f),
+                                onClick = onFinishOpenVault
+                            )
+                        }
                     }
                 }
             }
@@ -596,8 +685,11 @@ private fun StageQueueAppCard(
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
-    // 仅在当前扫描高亮卡片上运行激光扫频动画，避免队列中其余静止卡片空耗帧调度。
-    val laserProgress = if (isLaserScanning) {
+    val reducedMotion = rememberReducedMotionEnabled()
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+
+    // 仅在当前扫描高亮卡片且未开启减弱动效时运行激光扫频，避免静止卡片或无障碍模式下空耗帧调度。
+    val laserProgress = if (isLaserScanning && !reducedMotion) {
         val scanTransition = rememberInfiniteTransition(label = "stageLaserScan")
         val value by scanTransition.animateFloat(
             initialValue = 0f,
@@ -614,12 +706,34 @@ private fun StageQueueAppCard(
     }
 
     val semantics = LocalCrateSemanticColors.current
-    val bg = when {
-        isCurrent -> semantics.cyanContainer
-        isFailed -> CrateColors.DangerRedLight
-        isCompleted -> CrateColors.StampGreenLight
-        else -> CrateColors.CreamCard
+    val scheme = MaterialTheme.colorScheme
+    // 先解析为四态不透明语义色再做颜色插值，避免中间帧绕过 CartoonCard 的深浅色映射引发闪白。
+    val currentCardBg = if (semantics.cyanContainer.alpha < 0.9f) {
+        scheme.primaryContainer.copy(alpha = 0.52f).compositeOver(scheme.surfaceContainerLow)
+    } else {
+        semantics.cyanContainer
     }
+    val targetBg = when {
+        isCurrent -> currentCardBg
+        isFailed -> scheme.errorContainer
+        isCompleted -> semantics.successContainer
+        else -> scheme.surfaceContainerLow
+    }
+    val targetBorderColor = when {
+        isLaserScanning -> CrateColors.LaserCyan
+        isFailed -> scheme.error
+        else -> semantics.borderColor
+    }
+    val bg by animateColorAsState(
+        targetValue = targetBg,
+        animationSpec = colorSpec,
+        label = "stageCardBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorderColor,
+        animationSpec = colorSpec,
+        label = "stageCardBorder"
+    )
     val accent = remember(entry.accentColors) {
         entry.accentColors.firstOrNull()?.let { Color(it) } ?: CrateColors.CardboardLight
     }
@@ -629,7 +743,7 @@ private fun StageQueueAppCard(
             .width(96.dp)
             .height(100.dp),
         containerColor = bg,
-        borderColor = if (isLaserScanning) CrateColors.LaserCyan else semantics.borderColor,
+        borderColor = borderColor,
         cornerRadius = 15.dp,
         shadowOffset = 2.dp,
         contentPadding = PaddingValues(6.dp)
@@ -639,7 +753,7 @@ private fun StageQueueAppCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isLaserScanning) {
+                    if (isLaserScanning && !reducedMotion) {
                         val beamY = size.height * laserProgress
                         val band = 18f
                         drawRect(
@@ -704,10 +818,15 @@ private fun StageQueueAppCard(
                 )
             }
 
-            if (isFailed) {
+            // 拆分为互斥可见性动画，避免完成态切换至失败态退场时徽章颜色闪烁。
+            AnimatedVisibility(
+                visible = isFailed,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
                         .size(18.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.error)
@@ -721,10 +840,15 @@ private fun StageQueueAppCard(
                         modifier = Modifier.size(11.dp)
                     )
                 }
-            } else if (isCompleted) {
+            }
+            AnimatedVisibility(
+                visible = isCompleted && !isFailed,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
                         .size(18.dp)
                         .clip(CircleShape)
                         .background(CrateColors.StampGreen)
@@ -807,6 +931,7 @@ internal fun ExtendedQueueVisualAvatar(
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val semantics = LocalCrateSemanticColors.current
     val colorScheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotionEnabled()
     val avatarShape = RoundedCornerShape(12.dp)
     val borderColor = if (isMd3) colorScheme.outlineVariant else semantics.borderColor
     val borderWidth = if (isMd3) 1.dp else 1.5.dp
@@ -820,8 +945,9 @@ internal fun ExtendedQueueVisualAvatar(
     }
 
     var activeFrameIdx by remember(bitmapFrames.size) { mutableIntStateOf(0) }
-    LaunchedEffect(animateRotation, bitmapFrames.size) {
-        if (!animateRotation || bitmapFrames.size <= 1) {
+    LaunchedEffect(animateRotation, reducedMotion, bitmapFrames.size) {
+        // 减弱动效时停用多帧自动轮换，仅展示首帧以减少视觉干扰。
+        if (!animateRotation || reducedMotion || bitmapFrames.size <= 1) {
             activeFrameIdx = 0
             return@LaunchedEffect
         }
@@ -835,80 +961,71 @@ internal fun ExtendedQueueVisualAvatar(
     val activeBitmap = activeFrame?.imageBitmap
     val isVideo = extendedDataType == ExtendedDataType.VIDEOS || activeFrame?.isVideo == true
 
-    if (activeBitmap != null) {
-        Box(
-            modifier = Modifier
-                .size(size)
-                .clip(avatarShape)
-                .border(borderWidth, borderColor, avatarShape)
-        ) {
-            Image(
-                bitmap = activeBitmap,
-                contentDescription = contentDescription,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-            if (isVideo) {
-                // 视频缩略图右下角叠加高对比度圆形播放角标。
+    // 保持外层容器、描边与视频角标持续挂载，仅在内部对缩略图帧与占位图标执行平滑淡入淡出。
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(avatarShape)
+            .border(borderWidth, borderColor, avatarShape)
+    ) {
+        Crossfade(
+            targetState = activeBitmap,
+            animationSpec = MotionTokens.floatSpec(durationMillis = 260, reducedMotion = reducedMotion),
+            label = "extQueueAvatarFrame"
+        ) { bitmap ->
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                val spec = remember(extendedDataType) { ExtendedAnimationVisualProvider.visualSpec(extendedDataType) }
+                val primary = Color(spec.primaryColor)
+                val secondary = Color(spec.secondaryColor)
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(2.dp)
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xD91A1C22))
-                        .border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                        .fillMaxSize()
+                        .background(
+                            brush = Brush.linearGradient(
+                                colors = listOf(primary, secondary)
+                            )
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "视频",
+                        imageVector = extendedDataRoundedIcon(extendedDataType),
+                        contentDescription = contentDescription,
                         tint = Color.White,
-                        modifier = Modifier.size(11.dp)
+                        modifier = Modifier.size(size * 0.56f)
                     )
                 }
             }
         }
-    } else {
-        val spec = remember(extendedDataType) { ExtendedAnimationVisualProvider.visualSpec(extendedDataType) }
-        val primary = Color(spec.primaryColor)
-        val secondary = Color(spec.secondaryColor)
-        Box(
+        AnimatedVisibility(
+            visible = isVideo,
+            enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+            exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
             modifier = Modifier
-                .size(size)
-                .clip(avatarShape)
-                .background(
-                    brush = Brush.linearGradient(
-                        colors = listOf(primary, secondary)
-                    )
-                )
-                .border(borderWidth, borderColor, avatarShape),
-            contentAlignment = Alignment.Center
+                .align(Alignment.BottomEnd)
+                .padding(2.dp)
         ) {
-            Icon(
-                imageVector = extendedDataRoundedIcon(extendedDataType),
-                contentDescription = contentDescription,
-                tint = Color.White,
-                modifier = Modifier.size(size * 0.56f)
-            )
-            if (isVideo) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(2.dp)
-                        .size(14.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCC1A1C22))
-                        .border(1.dp, Color.White.copy(alpha = 0.85f), CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = "视频",
-                        tint = Color.White,
-                        modifier = Modifier.size(10.dp)
-                    )
-                }
+            // 视频缩略图与图标右下角统一叠加高对比度圆形播放角标。
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xD91A1C22))
+                    .border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "视频",
+                    tint = Color.White,
+                    modifier = Modifier.size(11.dp)
+                )
             }
         }
     }
@@ -936,7 +1053,41 @@ internal fun extendedDataRoundedIcon(type: ExtendedDataType): ImageVector = when
 }
 
 /**
- * 舞台底部实时统计单列文本。
+ * 构造三大进度舞台右下角「跳过动画」悬浮胶囊的统一进场转场（淡入 + 轻微弹入 + 底部上滑）。
+ *
+ * @param reducedMotion 是否开启减弱动效；开启时直接跳过动画。
+ * @return 悬浮胶囊使用的 [EnterTransition]。
+ */
+internal fun stageSkipChipEnter(reducedMotion: Boolean): EnterTransition = if (reducedMotion) {
+    EnterTransition.None
+} else {
+    fadeIn(tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing)) +
+        scaleIn(animationSpec = MotionTokens.BouncyBadgeSpring, initialScale = 0.85f) +
+        slideInVertically(
+            animationSpec = tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.EmphasizedEasing),
+            initialOffsetY = { it / 2 }
+        )
+}
+
+/**
+ * 构造三大进度舞台右下角「跳过动画」悬浮胶囊的统一退场转场（淡出 + 轻微缩小 + 向下滑出）。
+ *
+ * @param reducedMotion 是否开启减弱动效；开启时直接跳过动画。
+ * @return 悬浮胶囊使用的 [ExitTransition]。
+ */
+internal fun stageSkipChipExit(reducedMotion: Boolean): ExitTransition = if (reducedMotion) {
+    ExitTransition.None
+} else {
+    fadeOut(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing)) +
+        scaleOut(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing), targetScale = 0.9f) +
+        slideOutVertically(
+            animationSpec = tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing),
+            targetOffsetY = { it / 2 }
+        )
+}
+
+/**
+ * 舞台底部实时统计单列文本（标题淡入淡出，数值垂直滚动过渡）。
  *
  * @param label 指标标题。
  * @param value 指标数值。
@@ -946,17 +1097,37 @@ private fun StageMetricColumn(
     label: String,
     value: String
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.ExtraBold
+        AnimatedContent(
+            targetState = label,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
+            contentAlignment = Alignment.Center,
+            label = "stageMetricLabel"
+        ) { text ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
             )
-        )
+        }
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = {
+                MotionTokens.metricTickerSpec(
+                    forward = true,
+                    reducedMotion = reducedMotion
+                ).using(SizeTransform(clip = false))
+            },
+            contentAlignment = Alignment.Center,
+            label = "stageMetricValue"
+        ) { text ->
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            )
+        }
     }
 }

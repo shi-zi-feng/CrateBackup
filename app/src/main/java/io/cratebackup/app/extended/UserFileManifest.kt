@@ -1,6 +1,9 @@
 package io.cratebackup.app.extended
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -57,8 +60,9 @@ internal data class UserFileManifest(
                 val data = File(directory, "data")
                 manifest.entries.filterNot { it.isDirectory }.forEach { entry ->
                     checkCancelled()
-                    val source = File(data, entry.path)
-                    require(source.isFile && source.length() == entry.byteCount)
+                    val sourcePath = resolveRegularFileNoFollow(data, entry.path)
+                    // 仅允许普通非链接文件，避免载荷目录中的符号链接读取归档外的宿主文件。
+                    require(sourcePath != null && Files.size(sourcePath) == entry.byteCount)
                 }
                 manifest to data
             }
@@ -113,6 +117,31 @@ internal data class UserFileManifest(
          */
         fun isValidName(name: String): Boolean =
             name.isNotEmpty() && name != "." && name != ".." && name.none { it == '/' || it == '\\' || it == '\u0000' }
+
+        /**
+         * 逐层校验相对路径下的目录与目标文件均非符号链接，防止通过载荷内链接逃逸出 `data/`。
+         *
+         * @param root 已解包来源的 `data` 根目录。
+         * @param relativePath 已通过 [decode] 验证的相对路径。
+         * @return 校验通过时返回目标 [Path]；任一层为符号链接或文件类型不符时返回 `null`。
+         */
+        private fun resolveRegularFileNoFollow(root: File, relativePath: String): Path? {
+            val rootPath = root.toPath()
+            if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) return null
+            val parts = relativePath.split('/')
+            var current = rootPath
+            for (index in parts.indices) {
+                current = current.resolve(parts[index])
+                val isLeaf = index == parts.lastIndex
+                val valid = if (isLeaf) {
+                    Files.isRegularFile(current, LinkOption.NOFOLLOW_LINKS)
+                } else {
+                    Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)
+                }
+                if (!valid) return null
+            }
+            return current
+        }
     }
 }
 

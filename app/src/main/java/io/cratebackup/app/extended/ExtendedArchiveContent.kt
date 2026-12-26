@@ -18,8 +18,10 @@ import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -592,7 +594,7 @@ internal object ExtendedArchiveContent {
         val manifestFile = File(galleryDir, GALLERY_MANIFEST_FILE_NAME)
         val existingManifest = readGalleryManifest(extendedDir)
         val mergedManifest = existingManifest?.mergeKind(kind, incomingManifest) ?: incomingManifest
-        manifestFile.writeText(mergedManifest.toJsonString(), Charsets.UTF_8)
+        writeTextAtomicallyUtf8(manifestFile, mergedManifest.toJsonString())
 
         val unit = if (kind == MediaKind.PHOTOS) "张" else "个"
         return ExtendedContentResult(
@@ -705,11 +707,7 @@ internal object ExtendedArchiveContent {
             }
             lastEmitNanos = nowNanos
             val elapsedNanos = (nowNanos - startedNanos).coerceAtLeast(1_000_000L)
-            val speed = if (totalBytes > 0L) {
-                (totalBytes * 1_000_000_000L) / elapsedNanos
-            } else {
-                0L
-            }
+            val speed = computeTransferSpeedBytesPerSec(totalBytes, elapsedNanos)
             val dynamicTotal = effectiveTotalBytes.coerceAtLeast(totalBytes).coerceAtLeast(1L)
             callback.onProgress(
                 bytesProcessed = totalBytes,
@@ -978,7 +976,10 @@ internal object ExtendedArchiveContent {
         shouldCancel: () -> Boolean,
         explicitFiles: List<File>? = null
     ): Int {
-        val files = explicitFiles ?: sourceDirectory.walkTopDown().filter { it.isFile }.toList()
+        val files = explicitFiles ?: sourceDirectory.walkTopDown()
+            .onEnter { !Files.isSymbolicLink(it.toPath()) }
+            .filter { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+            .toList()
         var count = 0
         for (file in files) {
             checkCancelled(shouldCancel)
@@ -1160,6 +1161,50 @@ internal object ExtendedArchiveContent {
         ExtendedDataType.NOTES -> "notes"
         ExtendedDataType.RECORDINGS -> "recordings"
         else -> error("类型 $type 不对应用户自定义文件夹")
+    }
+
+    /**
+     * 使用浮点秒数计算吞吐速率（字节/秒），避免 `totalBytes > 9.22 GB` 时 `Long` 乘法溢出。
+     *
+     * @param totalBytes 已累计处理的字节数。
+     * @param elapsedNanos 已经过的时间（纳秒）。
+     * @return 非负速率值；字节数或耗时非正时返回 `0L`。
+     */
+    internal fun computeTransferSpeedBytesPerSec(totalBytes: Long, elapsedNanos: Long): Long {
+        if (totalBytes <= 0L || elapsedNanos <= 0L) return 0L
+        return (totalBytes / (elapsedNanos / 1_000_000_000.0)).toLong().coerceAtLeast(0L)
+    }
+
+    /**
+     * 以 `.tmp` 临时文件 + 原子替换策略显式按 UTF-8 写入文本，避免中断或重命名失败破坏既有文件。
+     *
+     * @param targetFile 最终落盘目标文件。
+     * @param content 待写入的 UTF-8 文本内容。
+     * @throws IOException 当写入或替换目标文件失败时抛出，并尽力清理临时文件。
+     */
+    internal fun writeTextAtomicallyUtf8(targetFile: File, content: String) {
+        targetFile.parentFile?.mkdirs()
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        try {
+            tmpFile.writeText(content, Charsets.UTF_8)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmpFile.toPath(),
+                    targetFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } catch (failure: Exception) {
+            runCatching { tmpFile.delete() }
+            throw failure
+        }
     }
 
     /**

@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.RootShellHelper
@@ -56,6 +57,7 @@ internal object RootMediaRestore {
      * @param kind 待恢复的媒体分类。
      * @param files 应用根据文件夹选项筛选出的源文件。
      * @param shouldCancel 取消状态回调，可由进程轮询线程调用。
+     * @param elapsedRealtimeMs 单调时钟函数（毫秒），默认使用 [SystemClock.elapsedRealtime]；供测试注入替身。
      * @return Rust 已发布的文件数；返回前等待系统媒体库完成扫描，超时时仍保留已恢复文件并记录诊断。
      * @throws IOException 当无法启动 CLI、恢复失败或结果不完整时抛出，不重试已发布文件。
      * @throws CancellationException 当任务取消时抛出，已发布文件仍会提交扫描。
@@ -67,7 +69,8 @@ internal object RootMediaRestore {
         source: File,
         kind: MediaKind,
         files: List<File>,
-        shouldCancel: () -> Boolean
+        shouldCancel: () -> Boolean,
+        elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() }
     ): Int {
         val cli = File(context.applicationInfo.nativeLibraryDir, BackupPipelineRepository.ROOT_CLI_BIN_NAME)
         if (!cli.isFile || !cli.canExecute()) throw IOException("Rust 相册恢复组件不可用")
@@ -78,7 +81,8 @@ internal object RootMediaRestore {
         val scanCompletions = ArrayList<Deferred<Boolean>>()
         val published = AtomicInteger(0)
         val status = AtomicReference<JSONObject?>(null)
-        val cancelFlagCreatedAtMs = AtomicLong(0L)
+        // 使用 -1L 作为尚未写入取消标志的哨兵，避免单调时钟为 0ms 时重复重置宽限起点。
+        val cancelFlagCreatedAtMs = AtomicLong(-1L)
         try {
             // 优先直接解析源目录并核验标准后缀，避免写死父级层数导致布局变化时错位。
             val sourcePath = source.canonicalFile
@@ -111,8 +115,8 @@ internal object RootMediaRestore {
                             if (!created) {
                                 true
                             } else {
-                                val now = System.currentTimeMillis()
-                                val first = cancelFlagCreatedAtMs.compareAndSet(0L, now)
+                                val now = elapsedRealtimeMs()
+                                val first = cancelFlagCreatedAtMs.compareAndSet(-1L, now)
                                 !first && (now - cancelFlagCreatedAtMs.get() >= CANCEL_GRACE_MS)
                             }
                         }
@@ -123,7 +127,7 @@ internal object RootMediaRestore {
                                 val relative = runCatching {
                                     JSONTokener(line.removePrefix(MEDIA_PREFIX)).nextValue() as? String
                                 }.getOrNull()
-                                if (relative != null && relative.split('/').all { it.isNotEmpty() && it != "." && it != ".." }) {
+                                if (relative != null && isValidRelativeMediaPath(relative)) {
                                     val batchToScan = synchronized(pendingScan) {
                                         pendingScan.add(File(storageRoot, relative).absolutePath)
                                         published.incrementAndGet()
@@ -201,6 +205,20 @@ internal object RootMediaRestore {
         }
         return completed == true
     }
+
+    /**
+     * 校验特权进程回传的媒体相对路径是否安全，拒绝空段、越界段、反斜杠与空字符。
+     *
+     * @param relative 特权 CLI 回传的斜杠分隔相对路径。
+     * @return 全部路径段均合法时返回 `true`。
+     */
+    internal fun isValidRelativeMediaPath(relative: String): Boolean =
+        relative.isNotEmpty() && relative.split('/').all { segment ->
+            segment.isNotEmpty() &&
+                segment != "." &&
+                segment != ".." &&
+                segment.none { ch -> ch == '\\' || ch == '\u0000' }
+        }
 
     /**
      * 在媒体恢复过程中提交单批媒体路径，异步等待由恢复收尾阶段统一处理。

@@ -253,4 +253,45 @@ class ArchiveManifestAndCatalogTest {
         assertEquals(2, sessions.first().archives.size)
         assertEquals(5120L, sessions.first().totalSizeBytes)
     }
+
+    /**
+     * 验证索引 JSON 损坏时会先隔离备份至 `.corrupt-*` 文件保留现场，后续写入新记录不会静默抹除损坏原件。
+     *
+     * 回归风险：防止读取异常静默返回空列表后被下一次 `upsertRecord` 彻底覆盖丢失全部历史索引。
+     */
+    @Test
+    fun catalogStore_corruptJson_quarantinesFileInsteadOfSilentlyOverwriting() = runTest {
+        val indexFile = File(tempFolder.root, "catalog_corrupt.json")
+        val corruptPayload = "{not-valid-json-truncated"
+        indexFile.writeText(corruptPayload, Charsets.UTF_8)
+        val archiveFile = tempFolder.newFile("fresh_app.cbak")
+        val store = ArchiveCatalogStore(indexFile)
+
+        val newRecord = ArchiveRecord(
+            id = "u0_pkg.fresh_3000",
+            packageName = "pkg.fresh",
+            appName = "新归档",
+            versionName = "1.0",
+            backupMode = BackupMode.NON_ROOT,
+            archivePath = archiveFile.absolutePath,
+            archiveSizeBytes = 512L,
+            blake3Hash = "fresh-hash",
+            encrypted = false,
+            createdAtEpochMs = 3000L,
+            compressionLevel = CompressionLevel.BALANCED
+        )
+
+        val updated = store.upsertRecord(newRecord)
+        assertEquals(1, updated.size)
+        assertEquals(newRecord.id, updated.single().id)
+
+        val quarantinedFiles = tempFolder.root.listFiles().orEmpty()
+            .filter { it.name.startsWith("catalog_corrupt.json.corrupt-") }
+        assertEquals("损坏索引必须被隔离保留且不与新索引混淆", 1, quarantinedFiles.size)
+        assertEquals(corruptPayload, quarantinedFiles.single().readText(Charsets.UTF_8))
+
+        val reloaded = store.loadRecords(pruneMissing = true)
+        assertEquals(1, reloaded.size)
+        assertEquals(newRecord.id, reloaded.single().id)
+    }
 }

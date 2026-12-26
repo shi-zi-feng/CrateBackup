@@ -1,5 +1,8 @@
 package io.cratebackup.app.ui.animation
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -51,6 +54,8 @@ import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -186,6 +191,11 @@ fun BackupStageCanvas(
     modifier: Modifier = Modifier,
     liveActiveFastKeys: Set<String> = emptySet()
 ) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val colorScheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+
     val latestItems by rememberUpdatedState(items)
     val latestCompleted by rememberUpdatedState(completedKeys)
     val latestFailed by rememberUpdatedState(failedKeys)
@@ -203,6 +213,69 @@ fun BackupStageCanvas(
     val playBadgePath = remember { Path() }
     var frameTick by remember { mutableIntStateOf(0) }
     var activeExtendedBadge by remember { mutableStateOf<String?>(null) }
+    var displayExtendedBadge by remember { mutableStateOf("") }
+    var displayExtendedDotColor by remember { mutableStateOf(CrateColors.LaserCyan) }
+
+    // 减弱动效模式下停用无限 withFrameNanos 帧循环，仅随真实进度快照刷新静态画面与精确计数。
+    LaunchedEffect(
+        reducedMotion,
+        direction,
+        items.size,
+        liveChunkIndex,
+        liveActiveKey,
+        completedKeys.size,
+        failedKeys.size,
+        isEngineFinished,
+        skipAnimation
+    ) {
+        if (!reducedMotion) return@LaunchedEffect
+
+        val shouldFinish = latestSkip || latestEngineDone
+        queue.step(
+            dtSec = 0f,
+            items = latestItems,
+            completedKeys = latestCompleted,
+            failedKeys = latestFailed,
+            liveChunkIndex = latestChunk,
+            liveActiveKey = latestLiveKey,
+            isEngineFinished = latestEngineDone,
+            skipRequested = shouldFinish,
+            liveActiveFastKeys = latestLiveFastKeys
+        )
+        if (!shouldFinish && latestItems.isNotEmpty()) {
+            syncReducedMotionStageSnapshot(
+                queue = queue,
+                direction = direction,
+                liveChunkIndex = latestChunk
+            )
+        }
+
+        val reportedCount = if (queue.phase == ChoreographyPhase.ALL_DONE) {
+            if (direction == ChoreographyDirection.BACKUP) {
+                queue.visuallySucceededCount
+            } else {
+                queue.visuallyCompletedCount
+            }
+        } else {
+            val succeeded = latestItems.count { it.key in latestCompleted && it.key !in latestFailed }
+            val failed = latestItems.count { it.key in latestFailed }
+            if (direction == ChoreographyDirection.BACKUP) succeeded else (succeeded + failed)
+        }
+        val activeKey = if (queue.phase == ChoreographyPhase.ALL_DONE) {
+            null
+        } else {
+            latestLiveKey ?: queue.currentVisualKey(latestItems)
+        }
+        latestCallback(activeKey, reportedCount, queue.phase == ChoreographyPhase.ALL_DONE)
+
+        val nextBadge = buildExtendedStageBadge(queue)
+        if (nextBadge != null) {
+            displayExtendedBadge = nextBadge
+            displayExtendedDotColor = resolveExtendedDotColor(queue.currentExtendedType)
+        }
+        activeExtendedBadge = nextBadge
+        frameTick++
+    }
 
     // 仅在方向、批次规模、引擎终态或跳过动画切换时启动/唤醒帧循环；
     // 严禁把 liveChunkIndex / completedKeys.size / failedKeys.size 放入键中，避免进度回调反复取消 withFrameNanos 造成卡顿。
@@ -210,8 +283,11 @@ fun BackupStageCanvas(
         direction,
         items.size,
         isEngineFinished,
-        skipAnimation
+        skipAnimation,
+        reducedMotion
     ) {
+        if (reducedMotion) return@LaunchedEffect
+
         queue.step(
             dtSec = 0f,
             items = latestItems,
@@ -233,7 +309,12 @@ fun BackupStageCanvas(
             initialCount,
             queue.phase == ChoreographyPhase.ALL_DONE
         )
-        activeExtendedBadge = buildExtendedStageBadge(queue)
+        val initialBadge = buildExtendedStageBadge(queue)
+        if (initialBadge != null) {
+            displayExtendedBadge = initialBadge
+            displayExtendedDotColor = resolveExtendedDotColor(queue.currentExtendedType)
+        }
+        activeExtendedBadge = initialBadge
         frameTick++
 
         if (queue.isSettled()) return@LaunchedEffect
@@ -242,7 +323,7 @@ fun BackupStageCanvas(
         var lastReportedKey: String? = null
         var lastReportedCount = -1
         var lastReportedDone = false
-        var lastReportedBadge = activeExtendedBadge
+        var lastReportedBadge = initialBadge
 
         while (true) {
             withFrameNanos { frameNanos ->
@@ -279,6 +360,10 @@ fun BackupStageCanvas(
                     val nextBadge = buildExtendedStageBadge(queue)
                     if (nextBadge != lastReportedBadge) {
                         lastReportedBadge = nextBadge
+                        if (nextBadge != null) {
+                            displayExtendedBadge = nextBadge
+                            displayExtendedDotColor = resolveExtendedDotColor(queue.currentExtendedType)
+                        }
                         activeExtendedBadge = nextBadge
                     }
                 }
@@ -287,10 +372,6 @@ fun BackupStageCanvas(
             if (queue.isSettled()) break
         }
     }
-
-    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
-    val colorScheme = MaterialTheme.colorScheme
-    val semantics = LocalCrateSemanticColors.current
 
     // 全面适配 卡通浅/卡通深/MD3浅/MD3深 四态主题表面色与对比度。
     val wallTop = colorScheme.surfaceContainerLow
@@ -336,8 +417,8 @@ fun BackupStageCanvas(
             val isPureFastLaneBatch = direction == ChoreographyDirection.BACKUP && !queue.hasMainItems()
             val showMainStageBox = !isPureFastLaneBatch || phase == ChoreographyPhase.ALL_DONE
 
-            // 1. 活跃阶段漂浮暖光星尘或质检青光粒子。
-            if (phase != ChoreographyPhase.ALL_DONE && (phase != ChoreographyPhase.IDLE || queue.activeFastLaneCount() > 0)) {
+            // 1. 活跃阶段漂浮暖光星尘或质检青光粒子（减弱动效模式下省略循环漂浮装饰）。
+            if (!reducedMotion && phase != ChoreographyPhase.ALL_DONE && (phase != ChoreographyPhase.IDLE || queue.activeFastLaneCount() > 0)) {
                 drawFloatingSparkles(
                     drawScope = this,
                     elapsedSec = queue.elapsedSec,
@@ -372,8 +453,10 @@ fun BackupStageCanvas(
                     cellColors = queue.iconCellColors,
                     cellAlpha = queue.iconCellAlpha,
                     elapsedSec = queue.elapsedSec,
-                    isLaserActive = phase == ChoreographyPhase.BACKUP_SLICE ||
-                        phase == ChoreographyPhase.RESTORE_RECONSTRUCT,
+                    isLaserActive = !reducedMotion && (
+                        phase == ChoreographyPhase.BACKUP_SLICE ||
+                            phase == ChoreographyPhase.RESTORE_RECONSTRUCT
+                        ),
                     cardBg = iconCardBg,
                     cardBorder = iconCardBorder,
                     visualBitmap = queue.currentVisualBitmap,
@@ -437,7 +520,8 @@ fun BackupStageCanvas(
                 scaleY = scaleY,
                 elapsedSec = queue.elapsedSec,
                 isCorrupted = queue.currentItemCorrupted,
-                xrayScanProgress = queue.xrayScanProgress
+                xrayScanProgress = queue.xrayScanProgress,
+                reducedMotion = reducedMotion
             )
 
             if (showMainStageBox) {
@@ -555,9 +639,10 @@ fun BackupStageCanvas(
                     beltY = floorY,
                     boxUnit = boxUnit,
                     isScanning = phase == ChoreographyPhase.VERIFY_XRAY_SCAN,
-                    scanProgress = queue.xrayScanProgress,
+                    scanProgress = if (reducedMotion) (liveChunkIndex / 64f).coerceIn(0f, 1f) else queue.xrayScanProgress,
                     elapsedSec = queue.elapsedSec,
-                    isCorruptedAlert = phase == ChoreographyPhase.VERIFY_STAMP_DISPATCH && queue.currentItemCorrupted
+                    isCorruptedAlert = phase == ChoreographyPhase.VERIFY_STAMP_DISPATCH && queue.currentItemCorrupted,
+                    reducedMotion = reducedMotion
                 )
             }
 
@@ -611,13 +696,22 @@ fun BackupStageCanvas(
             )
         }
 
-        // 扩展数据活跃期间在舞台左上角叠加轻量类别徽标（含模糊缩略图轮换序号，适配四态主题）。
-        val badgeText = activeExtendedBadge
-        if (badgeText != null) {
+        // 扩展数据活跃期间在舞台左上角叠加轻量类别徽标（含模糊缩略图轮换序号，适配四态主题与连续弹出动画）。
+        val badgeDotColor by animateColorAsState(
+            targetValue = displayExtendedDotColor,
+            animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+            label = "extendedBadgeDotColor"
+        )
+        AnimatedVisibility(
+            visible = activeExtendedBadge != null,
+            enter = MotionTokens.badgePopEnter(reducedMotion),
+            exit = MotionTokens.badgePopExit(reducedMotion),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(10.dp)
+        ) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(10.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(colorScheme.surfaceContainerHigh.copy(alpha = 0.90f))
                     .border(
@@ -629,23 +723,91 @@ fun BackupStageCanvas(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                val badgeDotColor = queue.currentExtendedType?.let { type ->
-                    Color(ExtendedAnimationVisualProvider.visualSpec(type).primaryColor)
-                } ?: CrateColors.LaserCyan
                 Box(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
                         .background(badgeDotColor)
                 )
-                Text(
-                    text = badgeText,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        color = colorScheme.onSurface,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontSize = 11.sp
+                AnimatedContent(
+                    targetState = displayExtendedBadge,
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(forward = true, reducedMotion = reducedMotion)
+                    },
+                    label = "extendedBadgeText"
+                ) { text ->
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            color = colorScheme.onSurface,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 11.sp
+                        )
                     )
-                )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 解析扩展数据角标圆点对应的语义强调色。
+ *
+ * @param type 当前舞台展示的扩展数据类型；为空时回退至默认激光青色。
+ * @return 对应主题色板中的圆点颜色。
+ */
+private fun resolveExtendedDotColor(type: ExtendedDataType?): Color = type?.let { extType ->
+    Color(ExtendedAnimationVisualProvider.visualSpec(extType).primaryColor)
+} ?: CrateColors.LaserCyan
+
+/**
+ * 在减弱动效模式下将编排机的体素立方体与图标切片数组同步至精确的静态进度帧，
+ * 同时清理飞行粒子避免画面出现悬空冻结的碎片。
+ *
+ * @param queue 2.5D 流水线编排状态机。
+ * @param direction 舞台运行方向。
+ * @param liveChunkIndex 后端实时切片进度（`0..64`）。
+ */
+private fun syncReducedMotionStageSnapshot(
+    queue: ChoreographyQueueState,
+    direction: ChoreographyDirection,
+    liveChunkIndex: Int
+) {
+    queue.sliceSystem.reset()
+    val clampedChunks = liveChunkIndex.coerceIn(0, AcrylicVoxelCubeState.TOTAL_VOXELS)
+    queue.cubeState.reset()
+    when (direction) {
+        ChoreographyDirection.BACKUP -> {
+            // 静态展示已完成的切片体素，popProgress 置 1f 确保无需补间即可完整呈现。
+            for (i in 0 until clampedChunks) {
+                queue.cubeState.landVoxel(i, queue.iconCellColors[i % 16])
+                queue.cubeState.popProgress[i] = 1f
+            }
+            val filledRatio = clampedChunks / AcrylicVoxelCubeState.TOTAL_VOXELS.toFloat()
+            for (cell in 0 until 16) {
+                val threshold = (cell + 1) / 16f
+                queue.iconCellAlpha[cell] = if (filledRatio >= threshold) 0.25f else 1f
+            }
+        }
+
+        ChoreographyDirection.RESTORE -> {
+            val remaining = (AcrylicVoxelCubeState.TOTAL_VOXELS - clampedChunks)
+                .coerceIn(0, AcrylicVoxelCubeState.TOTAL_VOXELS)
+            for (i in 0 until remaining) {
+                queue.cubeState.landVoxel(i, queue.iconCellColors[i % 16])
+                queue.cubeState.popProgress[i] = 1f
+            }
+            val restoredRatio = clampedChunks / AcrylicVoxelCubeState.TOTAL_VOXELS.toFloat()
+            for (cell in 0 until 16) {
+                val threshold = (cell + 1) / 16f
+                queue.iconCellAlpha[cell] = if (restoredRatio >= threshold) 1f else 0.35f
+            }
+        }
+
+        ChoreographyDirection.VERIFY -> {
+            for (i in 0 until AcrylicVoxelCubeState.TOTAL_VOXELS) {
+                queue.cubeState.landVoxel(i, queue.iconCellColors[i % 16])
+                queue.cubeState.popProgress[i] = 1f
             }
         }
     }
@@ -837,7 +999,8 @@ private fun drawXrayPortalFront(
     isScanning: Boolean,
     scanProgress: Float,
     elapsedSec: Float,
-    isCorruptedAlert: Boolean
+    isCorruptedAlert: Boolean,
+    reducedMotion: Boolean = false
 ) {
     val halfSpan = boxUnit * 2.15f
     val archTop = beltY - boxUnit * 3.65f
@@ -895,9 +1058,9 @@ private fun drawXrayPortalFront(
         )
     }
 
-    // 动态水平 BLAKE3 X 光激光扫描线（从箱底向上逐层扫过）。
+    // 动态水平 BLAKE3 X 光激光扫描线（减弱动效模式下停在精确进度位置，不做正弦摆动）。
     if (isScanning) {
-        val wave = if (scanProgress >= 0.77f && scanProgress < 0.80f) {
+        val wave = if (!reducedMotion && scanProgress >= 0.77f && scanProgress < 0.80f) {
             0.5f + 0.35f * sin(elapsedSec * 6.5f)
         } else {
             scanProgress.coerceIn(0f, 1f)
@@ -1173,9 +1336,10 @@ private fun computeMainBoxPose(
     scaleY: Float,
     elapsedSec: Float,
     isCorrupted: Boolean,
-    xrayScanProgress: Float
+    xrayScanProgress: Float,
+    reducedMotion: Boolean = false
 ): CardboardBoxPose {
-    val blink = if (phase != ChoreographyPhase.ALL_DONE && elapsedSec % 3.8f > 3.65f) 1f else 0f
+    val blink = if (!reducedMotion && phase != ChoreographyPhase.ALL_DONE && elapsedSec % 3.8f > 3.65f) 1f else 0f
 
     return when (phase) {
         ChoreographyPhase.BACKUP_SLICE -> CardboardBoxPose(
@@ -1239,6 +1403,15 @@ private fun computeMainBoxPose(
         }
 
         ChoreographyPhase.RESTORE_ARRIVE_UNSEAL -> {
+            // 减弱动效模式下直接居中停靠在主工位，避免静止帧把纸箱卡在画布右缘。
+            if (reducedMotion) {
+                return CardboardBoxPose(
+                    originX = baseBoxX,
+                    originY = baseBoxY,
+                    boxUnit = boxUnit,
+                    mood = BoxMood.EXCITED_WATCHING
+                )
+            }
             // 单箱舞台：每只待恢复封箱自画布右缘平滑滑入主工位，随即撕胶弹开四片折耳。
             val arriveEase = IsometricMath.easeInOutCubic((phaseT / 0.40f).coerceIn(0f, 1f))
             val unsealT = ((phaseT - 0.40f) / 0.60f).coerceIn(0f, 1f)
@@ -1286,6 +1459,19 @@ private fun computeMainBoxPose(
         }
 
         ChoreographyPhase.VERIFY_ARRIVE -> {
+            // 减弱动效模式下直接居中停靠于扫描门架内，呈现清晰静态质检构图。
+            if (reducedMotion) {
+                return CardboardBoxPose(
+                    originX = baseBoxX,
+                    originY = baseBoxY,
+                    boxUnit = boxUnit,
+                    backFlapsClose = 1f,
+                    frontFlapsClose = 1f,
+                    tapeProgress = 1f,
+                    mood = BoxMood.XRAY_INSPECT,
+                    xrayAlpha = 0.72f
+                )
+            }
             // 单箱舞台：每只待质检封箱自画布右缘平滑向左滑入 X 光门架。
             val ease = IsometricMath.easeInOutCubic(phaseT.coerceIn(0f, 1f))
             CardboardBoxPose(

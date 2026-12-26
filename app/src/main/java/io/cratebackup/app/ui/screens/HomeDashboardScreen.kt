@@ -1,6 +1,9 @@
 package io.cratebackup.app.ui.screens
 
 import android.content.Context
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +63,8 @@ import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +124,8 @@ fun HomeDashboardScreen(
     onRefreshStats: () -> Unit
 ) {
     val context = LocalContext.current
+    val scheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotionEnabled()
     var usableSpaceBytes by remember { mutableLongStateOf(0L) }
     var refreshTriggerToken by remember { mutableIntStateOf(0) }
     var isPullRefreshing by remember { mutableStateOf(false) }
@@ -214,7 +221,11 @@ fun HomeDashboardScreen(
                             },
                             contentColor = CrateColors.InkOutline
                         )
-                        if (uiState.settings.encryptionEnabled) {
+                        AnimatedVisibility(
+                            visible = uiState.settings.encryptionEnabled,
+                            enter = MotionTokens.badgePopEnter(reducedMotion),
+                            exit = MotionTokens.badgePopExit(reducedMotion)
+                        ) {
                             CartoonChip(
                                 text = "已加密",
                                 icon = Icons.Rounded.Lock,
@@ -230,7 +241,17 @@ fun HomeDashboardScreen(
         }
 
         // 若有正在运行中的打包任务，提供一键回到 2.5D 打包舞台的快捷横幅。
-        if (uiState.activeBackup.isRunning) {
+        AnimatedVisibility(
+            visible = uiState.activeBackup.isRunning,
+            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+            exit = MotionTokens.expandCollapseExit(reducedMotion)
+        ) {
+            val activeAppName = uiState.activeBackup.currentApp?.appName
+            val bannerText = if (!activeAppName.isNullOrBlank()) {
+                "打包进行中：$activeAppName（点击查看动画）"
+            } else {
+                "打包进行中（点击查看动画）"
+            }
             CartoonCard(
                 modifier = Modifier.fillMaxWidth(),
                 containerColor = CrateColors.AcrylicCyan.copy(alpha = 0.25f),
@@ -247,14 +268,16 @@ fun HomeDashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.weight(1f)
                     ) {
+                        // 横幅底色经 CartoonCard 映射到 primaryContainer，图标与文字统一使用 onPrimaryContainer 保证四态对比度。
                         Icon(
                             imageVector = Icons.Rounded.PlayCircle,
                             contentDescription = null,
-                            tint = CrateColors.InkOutline
+                            tint = scheme.onPrimaryContainer
                         )
                         Text(
-                            text = "打包进行中：${uiState.activeBackup.currentApp?.appName ?: ""}（点击查看动画）",
+                            text = bannerText,
                             style = MaterialTheme.typography.titleMedium,
+                            color = scheme.onPrimaryContainer,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -262,7 +285,7 @@ fun HomeDashboardScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                         contentDescription = null,
-                        tint = CrateColors.InkOutline
+                        tint = scheme.onPrimaryContainer
                     )
                 }
             }
@@ -407,6 +430,7 @@ private fun StorageStatsCard(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val reducedMotion = rememberReducedMotionEnabled()
     val totalPool = (totalBackedUpBytes + usableSpaceBytes).coerceAtLeast(1L)
     val usedFraction = (totalBackedUpBytes.toFloat() / totalPool.toFloat()).coerceIn(0f, 1f)
 
@@ -441,7 +465,11 @@ private fun StorageStatsCard(
                 }
             }
 
-            if (isMeasuringAppData) {
+            AnimatedVisibility(
+                visible = isMeasuringAppData,
+                enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                exit = MotionTokens.expandCollapseExit(reducedMotion)
+            ) {
                 Text(
                     text = "正在后台统计应用数据大小...",
                     style = MaterialTheme.typography.labelMedium,
@@ -482,13 +510,19 @@ private fun StorageStatsCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = scheme.onSurfaceVariant
                     )
-                    Text(
-                        text = if (usableSpaceBytes > 0L) formatBytes(usableSpaceBytes) else "--",
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            color = semantics.onSuccessContainer,
-                            fontWeight = FontWeight.ExtraBold
+                    AnimatedContent(
+                        targetState = if (usableSpaceBytes > 0L) formatBytes(usableSpaceBytes) else "--",
+                        transitionSpec = { MotionTokens.metricTickerSpec(reducedMotion = reducedMotion) },
+                        label = "usableSpaceValue"
+                    ) { formattedSpace ->
+                        Text(
+                            text = formattedSpace,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = semantics.onSuccessContainer,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         )
-                    )
+                    }
                 }
 
                 Box(
@@ -506,10 +540,16 @@ private fun StorageStatsCard(
                     } else {
                         0f
                     }
-                    if (visualFraction > 0f) {
+                    val animatedFraction by animateFloatAsState(
+                        targetValue = visualFraction,
+                        animationSpec = MotionTokens.floatSpec(MotionTokens.DURATION_EMPHASIZED, reducedMotion),
+                        label = "storageUsedFraction"
+                    )
+                    // 仅在动画宽度可见时绘制进度填充，保证归零与起涨都能平滑过渡而不闪断。
+                    if (animatedFraction > 0.001f) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth(visualFraction)
+                                .fillMaxWidth(animatedFraction.coerceIn(0f, 1f))
                                 .fillMaxHeight()
                                 .background(scheme.primary)
                         )
@@ -538,13 +578,15 @@ private fun SizeMetricTile(
     modifier: Modifier = Modifier
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
     val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .clip(shape)
             .background(if (isMd3) MaterialTheme.colorScheme.surfaceContainerHigh else bg)
             .then(
-                if (isMd3) Modifier else Modifier.border(1.5.dp, CrateColors.InkOutline.copy(alpha = 0.8f), shape)
+                if (isMd3) Modifier else Modifier.border(1.5.dp, semantics.borderColor, shape)
             )
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -556,22 +598,34 @@ private fun SizeMetricTile(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleLarge.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.Black
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Text(
-            text = footnote,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        AnimatedContent(
+            targetState = value,
+            transitionSpec = { MotionTokens.metricTickerSpec(reducedMotion = reducedMotion) },
+            label = "sizeMetricValue"
+        ) { animatedValue ->
+            Text(
+                text = animatedValue,
+                style = MaterialTheme.typography.titleLarge.copy(
+                    color = MaterialTheme.colorScheme.onSurface,
+                    fontWeight = FontWeight.Black
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        AnimatedContent(
+            targetState = footnote,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+            label = "sizeMetricFootnote"
+        ) { animatedFootnote ->
+            Text(
+                text = animatedFootnote,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -599,6 +653,7 @@ private fun HeroActionCard(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val reducedMotion = rememberReducedMotionEnabled()
     CartoonCard(
         modifier = Modifier.fillMaxWidth(),
         containerColor = containerColor,
@@ -635,13 +690,19 @@ private fun HeroActionCard(
                         )
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    AnimatedContent(
+                        targetState = subtitle,
+                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                        label = "heroActionSubtitle"
+                    ) { animatedSubtitle ->
+                        Text(
+                            text = animatedSubtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 

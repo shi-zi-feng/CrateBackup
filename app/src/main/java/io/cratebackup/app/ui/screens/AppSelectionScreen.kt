@@ -2,19 +2,21 @@ package io.cratebackup.app.ui.screens
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.togetherWith
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -41,6 +44,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -63,11 +68,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.cratebackup.app.domain.AppCategory
@@ -85,6 +96,8 @@ import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
@@ -157,6 +170,7 @@ fun AppSelectionScreen(
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isRootMode = uiState.settings.mode == BackupMode.ROOT
+    val reducedMotion = rememberReducedMotionEnabled()
 
     var searchExpanded by remember { mutableStateOf(uiState.searchQuery.isNotEmpty()) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -399,22 +413,26 @@ fun AppSelectionScreen(
             }
             IconButton(
                 modifier = Modifier.semantics {
-                    contentDescription = if (allVisibleSelected) "取消全选当前列表" else "全选当前列表"
+                    // onClearSelection 会清空含筛选条件之外应用在内的全部已选记录，文案须与实际行为一致。
+                    contentDescription = if (allVisibleSelected) "清空全部已选" else "全选当前列表"
                 },
                 enabled = filteredAndSortedApps.isNotEmpty() && !uiState.isLoadingApps,
                 onClick = {
                     if (allVisibleSelected) onClearSelection() else onSelectAllVisible()
                 }
             ) {
-                AppSelectionCheckbox(checked = allVisibleSelected)
+                AppSelectionCheckbox(
+                    checked = allVisibleSelected,
+                    reducedMotion = reducedMotion
+                )
             }
         }
 
         // 2. 平滑展开/收起搜索输入框。
         AnimatedVisibility(
             visible = searchExpanded,
-            enter = fadeIn(tween(200)) + expandVertically(spring(dampingRatio = 0.85f)),
-            exit = fadeOut(tween(150)) + shrinkVertically(spring())
+            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+            exit = MotionTokens.expandCollapseExit(reducedMotion)
         ) {
             OutlinedTextField(
                 value = uiState.searchQuery,
@@ -441,8 +459,8 @@ fun AppSelectionScreen(
                 trailingIcon = {
                     AnimatedVisibility(
                         visible = uiState.searchQuery.isNotEmpty(),
-                        enter = scaleIn() + fadeIn(),
-                        exit = scaleOut() + fadeOut()
+                        enter = MotionTokens.badgePopEnter(reducedMotion),
+                        exit = MotionTokens.badgePopExit(reducedMotion)
                     ) {
                         IconButton(onClick = { onSearchQueryChange("") }) {
                             Icon(
@@ -491,84 +509,106 @@ fun AppSelectionScreen(
             }
         }
 
-        // 4. 千级应用高性能竖版列表区域（带排序平滑动画）。
+        // 4. 千级应用高性能竖版列表区域（带状态淡入淡出与排序平滑位移）。
+        val listDisplayState = when {
+            uiState.isLoadingApps -> 0
+            filteredAndSortedApps.isEmpty() -> 1
+            else -> 2
+        }
+        val itemFadeSpec = if (reducedMotion) {
+            snap<Float>()
+        } else {
+            tween<Float>(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing)
+        }
+        val itemPlacementSpec = if (reducedMotion) snap() else MotionTokens.SmoothPlacementSpring
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            when {
-                uiState.isLoadingApps -> {
-                    Row(
-                        modifier = Modifier.align(Alignment.Center),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            color = scheme.primary,
-                            strokeWidth = 3.dp,
-                            modifier = Modifier.size(22.dp)
-                        )
-                        Text(
-                            text = "正在扫描设备应用...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                filteredAndSortedApps.isEmpty() -> {
-                    CartoonCard(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 24.dp),
-                        containerColor = CrateColors.KraftPaperSurface
-                    ) {
-                        Text(
-                            text = "当前分类或关键词下暂无匹配应用",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = scheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                else -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(
-                            items = filteredAndSortedApps,
-                            key = { it.appKey },
-                            contentType = { "app_row" }
-                        ) { app ->
-                            val scope = uiState.scopeFor(app.appKey)
-                            AppSelectionRow(
-                                modifier = Modifier.animateItem(),
-                                appKey = app.appKey,
-                                appName = app.appName,
-                                packageName = app.packageName,
-                                versionName = app.versionName,
-                                userLabel = app.userLabel,
-                                isCloned = app.isClonedApp,
-                                isSystem = app.isSystemApp,
-                                apkSizeBytes = app.apkSizeBytes,
-                                dataSizeBytes = app.dataSizeBytes,
-                                isSelected = app.appKey in uiState.selectedPackages,
-                                includeApk = scope.includeApk,
-                                includeData = scope.includeData,
-                                onToggleSelect = onToggleApp,
-                                onToggleApk = onToggleAppApk,
-                                onToggleData = onToggleAppData
+            AnimatedContent(
+                targetState = listDisplayState,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.fillMaxSize(),
+                label = "appListDisplayState"
+            ) { paneState ->
+                when (paneState) {
+                    0 -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = scheme.primary,
+                                strokeWidth = 3.dp,
+                                modifier = Modifier.size(22.dp)
                             )
+                            Text(
+                                text = "正在扫描设备应用...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    1 -> {
+                        CartoonCard(
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                            containerColor = CrateColors.KraftPaperSurface
+                        ) {
+                            Text(
+                                text = "当前分类或关键词下暂无匹配应用",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(
+                                items = filteredAndSortedApps,
+                                key = { it.appKey },
+                                contentType = { "app_row" }
+                            ) { app ->
+                                val scope = uiState.scopeFor(app.appKey)
+                                AppSelectionRow(
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = itemFadeSpec,
+                                        placementSpec = itemPlacementSpec,
+                                        fadeOutSpec = itemFadeSpec
+                                    ),
+                                    appKey = app.appKey,
+                                    appName = app.appName,
+                                    packageName = app.packageName,
+                                    versionName = app.versionName,
+                                    userLabel = app.userLabel,
+                                    isCloned = app.isClonedApp,
+                                    isSystem = app.isSystemApp,
+                                    apkSizeBytes = app.apkSizeBytes,
+                                    dataSizeBytes = app.dataSizeBytes,
+                                    isSelected = app.appKey in uiState.selectedPackages,
+                                    includeApk = scope.includeApk,
+                                    includeData = scope.includeData,
+                                    reducedMotion = reducedMotion,
+                                    onToggleSelect = onToggleApp,
+                                    onToggleApk = onToggleAppApk,
+                                    onToggleData = onToggleAppData
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 5. 底部常驻汇总（带平滑数字过渡）与开始打包行动栏。
+        // 5. 底部常驻汇总（带平滑数字过渡）与下一步行动栏。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -578,14 +618,20 @@ fun AppSelectionScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val selectedCount = uiState.selectedPackages.size
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AnimatedContent(
-                        targetState = uiState.selectedPackages.size,
-                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        targetState = selectedCount,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
                         label = "selectedCountAnim"
                     ) { count ->
                         Text(
@@ -597,12 +643,17 @@ fun AppSelectionScreen(
                         )
                     }
                     AnimatedContent(
-                        targetState = formatBytes(selectedEstimatedBytes),
-                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        targetState = selectedEstimatedBytes,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
                         label = "selectedSizeAnim"
-                    ) { sizeText ->
+                    ) { bytes ->
                         Text(
-                            text = "预估总大小 $sizeText",
+                            text = "预估总大小 ${formatBytes(bytes)}",
                             style = MaterialTheme.typography.labelLarge.copy(
                                 color = scheme.primary,
                                 fontWeight = FontWeight.ExtraBold
@@ -611,11 +662,10 @@ fun AppSelectionScreen(
                     }
                 }
 
-                val selectedCount = uiState.selectedPackages.size
-                CartoonButton(
-                    text = if (selectedCount > 0) "下一步 · 扩展数据（已选 $selectedCount 个应用）" else "下一步 · 扩展数据",
+                AnimatedLabelPrimaryButton(
+                    label = if (selectedCount > 0) "下一步 · 扩展数据（已选 $selectedCount 个应用）" else "下一步 · 扩展数据",
                     leadingIcon = Icons.AutoMirrored.Rounded.ArrowForward,
-                    containerColor = CrateColors.TapeAmber,
+                    reducedMotion = reducedMotion,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = onNextStepToExtended
                 )
@@ -629,6 +679,25 @@ fun AppSelectionScreen(
  *
  * 版本号、本体体积开关与数据体积开关统一以胶囊形式排布在 [FlowRow] 中，
  * 避免超长版本号截断或挤占本体与数据大小展示。
+ * 选中态仅做轻量颜色插值，不在列表行上挂载按压位移或阴影动画，以保证千级列表滑动帧率。
+ *
+ * @param modifier 外部布局修饰符（包含 `animateItem`）。
+ * @param appKey 多用户唯一应用标识。
+ * @param appName 应用显示名。
+ * @param packageName 应用包名。
+ * @param versionName 应用版本号。
+ * @param userLabel 所属分身或用户空间标签。
+ * @param isCloned 是否为分身应用。
+ * @param isSystem 是否为系统应用。
+ * @param apkSizeBytes 安装包本体字节数。
+ * @param dataSizeBytes 应用数据字节数（小于 0 表示后台统计中）。
+ * @param isSelected 当前应用是否被勾选。
+ * @param includeApk 是否包含应用本体。
+ * @param includeData 是否包含应用数据。
+ * @param reducedMotion 是否启用减弱动效。
+ * @param onToggleSelect 切换整行勾选状态回调。
+ * @param onToggleApk 切换本体范围回调。
+ * @param onToggleData 切换数据范围回调。
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -646,6 +715,7 @@ private fun AppSelectionRow(
     isSelected: Boolean,
     includeApk: Boolean,
     includeData: Boolean,
+    reducedMotion: Boolean,
     onToggleSelect: (String) -> Unit,
     onToggleApk: (String) -> Unit,
     onToggleData: (String) -> Unit
@@ -658,11 +728,29 @@ private fun AppSelectionRow(
         (if (includeData && dataSizeBytes > 0L) dataSizeBytes else 0L)
     val dataSizeText = if (dataSizeBytes < 0L) "统计中..." else formatBytes(dataSizeBytes)
 
-    val rowBg = if (isSelected) {
-        scheme.primaryContainer.copy(alpha = if (isMd3) 0.55f else 0.42f)
-    } else {
-        scheme.surfaceContainerLow
-    }
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_FAST,
+        reducedMotion = reducedMotion
+    )
+    val rowBg by animateColorAsState(
+        targetValue = if (isSelected) {
+            scheme.primaryContainer.copy(alpha = if (isMd3) 0.55f else 0.42f)
+        } else {
+            scheme.surfaceContainerLow
+        },
+        animationSpec = colorSpec,
+        label = "appRowBg"
+    )
+    // MD3 下未选中态保持透明描边，避免切换边框宽度引发内容轻微抖动。
+    val rowBorderColor by animateColorAsState(
+        targetValue = if (isMd3) {
+            if (isSelected) scheme.primary.copy(alpha = 0.6f) else Color.Transparent
+        } else {
+            semantics.borderColor
+        },
+        animationSpec = colorSpec,
+        label = "appRowBorder"
+    )
     val shape = RoundedCornerShape(if (isMd3) 18.dp else 15.dp)
 
     Surface(
@@ -672,11 +760,7 @@ private fun AppSelectionRow(
             .clickable { onToggleSelect(appKey) },
         shape = shape,
         color = rowBg,
-        border = if (isMd3) {
-            if (isSelected) BorderStroke(1.2.dp, scheme.primary.copy(alpha = 0.6f)) else null
-        } else {
-            BorderStroke(1.5.dp, semantics.borderColor)
-        }
+        border = BorderStroke(if (isMd3) 1.2.dp else 1.5.dp, rowBorderColor)
     ) {
         Row(
             modifier = Modifier
@@ -733,11 +817,13 @@ private fun AppSelectionRow(
                     ScopeTogglePill(
                         label = "本体 ${formatBytes(apkSizeBytes)}",
                         checked = includeApk,
+                        reducedMotion = reducedMotion,
                         onClick = { onToggleApk(appKey) }
                     )
                     ScopeTogglePill(
                         label = "数据 $dataSizeText",
                         checked = includeData,
+                        reducedMotion = reducedMotion,
                         onClick = { onToggleData(appKey) }
                     )
                 }
@@ -756,34 +842,61 @@ private fun AppSelectionRow(
                         fontWeight = FontWeight.ExtraBold
                     )
                 )
-                AppSelectionCheckbox(checked = isSelected)
+                AppSelectionCheckbox(
+                    checked = isSelected,
+                    reducedMotion = reducedMotion
+                )
             }
         }
     }
 }
 
-/** 应用行与页面全选入口共用同款勾选方框。 */
+/**
+ * 应用行与页面全选入口共用同款轻量勾选方框，选中态支持颜色渐变与印章式勾选弹入。
+ *
+ * @param checked 当前是否勾选。
+ * @param reducedMotion 是否启用减弱动效。
+ */
 @Composable
 private fun AppSelectionCheckbox(
-    checked: Boolean
+    checked: Boolean,
+    reducedMotion: Boolean
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_FAST,
+        reducedMotion = reducedMotion
+    )
+    val checkBg by animateColorAsState(
+        targetValue = if (checked) semantics.accentContainer else scheme.background,
+        animationSpec = colorSpec,
+        label = "appCheckBg"
+    )
+    val checkBorder by animateColorAsState(
+        targetValue = if (checked) scheme.primary else semantics.borderColor,
+        animationSpec = colorSpec,
+        label = "appCheckBorder"
+    )
     val checkShape = RoundedCornerShape(8.dp)
     Box(
         modifier = Modifier
             .size(24.dp)
             .clip(checkShape)
-            .background(if (checked) semantics.accentContainer else scheme.background)
+            .background(checkBg)
             .border(
                 width = if (isMd3) 1.5.dp else 2.dp,
-                color = if (checked) scheme.primary else semantics.borderColor,
+                color = checkBorder,
                 shape = checkShape
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (checked) {
+        AnimatedVisibility(
+            visible = checked,
+            enter = MotionTokens.badgePopEnter(reducedMotion),
+            exit = MotionTokens.badgePopExit(reducedMotion)
+        ) {
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = "已勾选",
@@ -795,40 +908,73 @@ private fun AppSelectionCheckbox(
 }
 
 /**
- * 行内独立「本体 / 数据」微开关胶囊。
+ * 行内独立「本体 / 数据」微开关胶囊，切换时执行轻量配色插值与勾选图标展开过渡。
+ *
+ * @param label 胶囊显示文案。
+ * @param checked 当前开关是否开启。
+ * @param reducedMotion 是否启用减弱动效。
+ * @param onClick 点击切换回调。
  */
 @Composable
 private fun ScopeTogglePill(
     label: String,
     checked: Boolean,
+    reducedMotion: Boolean,
     onClick: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val shape = RoundedCornerShape(7.dp)
-    val bg = if (checked) semantics.successContainer else scheme.surfaceContainerHigh
-    val fg = if (checked) semantics.onSuccessContainer else scheme.onSurfaceVariant
+    val colorSpec = MotionTokens.colorSpec(
+        durationMillis = MotionTokens.DURATION_FAST,
+        reducedMotion = reducedMotion
+    )
+    val targetFg = if (checked) semantics.onSuccessContainer else scheme.onSurfaceVariant
+    val bg by animateColorAsState(
+        targetValue = if (checked) semantics.successContainer else scheme.surfaceContainerHigh,
+        animationSpec = colorSpec,
+        label = "scopePillBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = targetFg,
+        animationSpec = colorSpec,
+        label = "scopePillFg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (checked) targetFg.copy(alpha = 0.55f) else scheme.outlineVariant,
+        animationSpec = colorSpec,
+        label = "scopePillBorder"
+    )
 
     Row(
         modifier = Modifier
             .clip(shape)
             .background(bg)
-            .border(
-                width = 1.dp,
-                color = if (checked) fg.copy(alpha = 0.55f) else scheme.outlineVariant,
-                shape = shape
-            )
+            .border(width = 1.dp, color = borderColor, shape = shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 2.5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        if (checked) {
+        AnimatedVisibility(
+            visible = checked,
+            enter = MotionTokens.badgePopEnter(reducedMotion) + if (reducedMotion) {
+                EnterTransition.None
+            } else {
+                expandHorizontally(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing))
+            },
+            exit = MotionTokens.badgePopExit(reducedMotion) + if (reducedMotion) {
+                ExitTransition.None
+            } else {
+                shrinkHorizontally(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing))
+            }
+        ) {
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = null,
                 tint = fg,
-                modifier = Modifier.size(11.dp)
+                modifier = Modifier
+                    .padding(end = 3.dp)
+                    .size(11.dp)
             )
         }
         Text(
@@ -839,6 +985,134 @@ private fun ScopeTogglePill(
                 fontWeight = FontWeight.Bold
             )
         )
+    }
+}
+
+/**
+ * 底部主行动按钮，保持外框、描边与按压手感常驻不闪烁，仅对文案执行平滑交叉淡入过渡。
+ *
+ * @param label 当前按钮文案。
+ * @param leadingIcon 前置引导图标。
+ * @param reducedMotion 是否启用减弱动效。
+ * @param modifier 外部布局修饰符。
+ * @param shadowOffset 卡通模式硬投影偏移量。
+ * @param onClick 点击触发回调。
+ */
+@Composable
+private fun AnimatedLabelPrimaryButton(
+    label: String,
+    leadingIcon: ImageVector,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+    shadowOffset: Dp = 3.dp,
+    onClick: () -> Unit
+) {
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+
+    if (isMd3) {
+        Button(
+            onClick = onClick,
+            modifier = modifier,
+            shape = RoundedCornerShape(16.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = scheme.primary,
+                contentColor = scheme.onPrimary
+            ),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Icon(imageVector = leadingIcon, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            AnimatedContent(
+                targetState = label,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                contentAlignment = Alignment.Center,
+                label = "md3NextStepLabel"
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+        }
+        return
+    }
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressShift by animateDpAsState(
+        targetValue = if (isPressed) shadowOffset else 0.dp,
+        animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressDpSpring,
+        label = "nextStepButtonShift"
+    )
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.97f else 1f,
+        animationSpec = if (reducedMotion) snap() else MotionTokens.TactilePressSpring,
+        label = "nextStepButtonScale"
+    )
+    val cornerRadius = 16.dp
+    val shape = RoundedCornerShape(cornerRadius)
+    val resolvedBg = semantics.accentContainer
+    val resolvedContent = semantics.onAccentContainer
+    val borderColor = semantics.borderColor
+    val shadowColor = semantics.shadowColor
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .padding(end = shadowOffset, bottom = shadowOffset)
+            .drawBehind {
+                val offsetPx = shadowOffset.toPx()
+                val radiusPx = cornerRadius.toPx()
+                drawRoundRect(
+                    color = shadowColor,
+                    topLeft = Offset(offsetPx, offsetPx),
+                    size = size,
+                    cornerRadius = CornerRadius(radiusPx, radiusPx)
+                )
+            }
+            .offset(x = pressShift, y = pressShift)
+            .clip(shape)
+            .background(resolvedBg, shape)
+            .border(2.dp, borderColor, shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = resolvedContent,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            AnimatedContent(
+                targetState = label,
+                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                contentAlignment = Alignment.Center,
+                label = "cartoonNextStepLabel"
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        color = resolvedContent,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                )
+            }
+        }
     }
 }
 

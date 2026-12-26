@@ -55,7 +55,7 @@
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -85,7 +85,7 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!-- 预埋 adb 自动化性能压测广播接收器（Debug 与 Release 均保留） -->
+        <!-- 预埋 adb 自动化性能压测广播接收器（仅 Debug 保留；Release 由 app/src/release/AndroidManifest.xml 移除） -->
         <receiver
             android:name="io.cratebackup.app.debug.BenchmarkTriggerReceiver"
             android:exported="true"
@@ -101,19 +101,29 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- 桌面快捷增量备份小组件 -->
+        <!-- 为 WorkManager 长时后台自动备份声明 dataSync 前台服务类型（Android 14+ 必需） -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
+
+        <!-- 桌面快捷增量备份小组件（仅响应系统 APPWIDGET_UPDATE） -->
         <receiver
             android:name="io.cratebackup.app.widget.CrateBackupWidgetProvider"
             android:exported="true"
             android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="io.cratebackup.app.widget.ACTION_QUICK_BACKUP" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/cratebackup_widget_info" />
         </receiver>
+
+        <!-- 小组件内部控制接收器，隔离一键备份与状态刷新动作，防止外部应用伪造广播 -->
+        <receiver
+            android:name="io.cratebackup.app.widget.CrateBackupWidgetProvider$InternalActionReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

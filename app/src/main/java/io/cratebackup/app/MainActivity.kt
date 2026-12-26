@@ -25,11 +25,17 @@ class MainActivity : ComponentActivity() {
     /** 通知与 ROM 应用列表权限首次授权完成后的刷新回调（由顶层 Compose 注册）。 */
     private var onInstalledAppsPermissionChanged: (() -> Unit)? = null
 
-    /** 本地网络权限请求结果一次性回调，避免持有过期 Compose 闭包导致泄漏。 */
-    private var pendingLocalNetworkCallback: ((Boolean) -> Unit)? = null
+    /** 本地网络权限请求结果回调队列，合并并发请求避免覆盖丢失。 */
+    private val pendingLocalNetworkCallbacks = mutableListOf<(Boolean) -> Unit>()
 
-    /** 可选 Wi-Fi Direct 权限请求结果一次性回调。 */
-    private var pendingWifiDirectCallback: ((Boolean) -> Unit)? = null
+    /** 标记当前是否已有本地网络权限弹窗在途中，防止重复弹窗。 */
+    private var isLocalNetworkRequestInFlight = false
+
+    /** 可选 Wi-Fi Direct 权限请求结果回调队列，合并并发请求避免覆盖丢失。 */
+    private val pendingWifiDirectCallbacks = mutableListOf<(Boolean) -> Unit>()
+
+    /** 标记当前是否已有 Wi-Fi Direct 权限弹窗在途中，防止重复弹窗。 */
+    private var isWifiDirectRequestInFlight = false
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -52,9 +58,10 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         Log.d(TAG, "ACCESS_LOCAL_NETWORK 授权结果: $granted")
-        val callback = pendingLocalNetworkCallback
-        pendingLocalNetworkCallback = null
-        callback?.invoke(granted)
+        isLocalNetworkRequestInFlight = false
+        val callbacks = pendingLocalNetworkCallbacks.toList()
+        pendingLocalNetworkCallbacks.clear()
+        callbacks.forEach { it(granted) }
     }
 
     private val wifiDirectPermissionLauncher = registerForActivityResult(
@@ -62,9 +69,10 @@ class MainActivity : ComponentActivity() {
     ) { results ->
         val allGranted = results.values.all { it }
         Log.d(TAG, "Wi-Fi Direct 权限授权结果: $results")
-        val callback = pendingWifiDirectCallback
-        pendingWifiDirectCallback = null
-        callback?.invoke(allGranted)
+        isWifiDirectRequestInFlight = false
+        val callbacks = pendingWifiDirectCallbacks.toList()
+        pendingWifiDirectCallbacks.clear()
+        callbacks.forEach { it(allGranted) }
     }
 
     /**
@@ -99,8 +107,10 @@ class MainActivity : ComponentActivity() {
      */
     override fun onDestroy() {
         onInstalledAppsPermissionChanged = null
-        pendingLocalNetworkCallback = null
-        pendingWifiDirectCallback = null
+        pendingLocalNetworkCallbacks.clear()
+        isLocalNetworkRequestInFlight = false
+        pendingWifiDirectCallbacks.clear()
+        isWifiDirectRequestInFlight = false
         super.onDestroy()
     }
 
@@ -123,26 +133,28 @@ class MainActivity : ComponentActivity() {
         }
         if (toRequest.isEmpty()) return
 
-        val editor = preferences.edit()
-        toRequest.forEach { perm ->
-            when (perm) {
-                Manifest.permission.POST_NOTIFICATIONS ->
-                    editor.putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
-                RuntimePermissionHelper.PERMISSION_GET_INSTALLED_APPS ->
-                    editor.putBoolean(KEY_INSTALLED_APPS_PERMISSION_REQUESTED, true)
-            }
-        }
-        // 使用 apply 异步落盘，避免在主线程首帧回调中触发同步磁盘 I/O。
-        editor.apply()
+        // 仅在系统启动器成功拉起权限弹窗后才持久化已请求标记，避免 launch() 异常导致永久跳过弹窗。
         runCatching {
             startupPermissionsLauncher.launch(toRequest.toTypedArray())
+        }.onSuccess {
+            val editor = preferences.edit()
+            toRequest.forEach { perm ->
+                when (perm) {
+                    Manifest.permission.POST_NOTIFICATIONS ->
+                        editor.putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                    RuntimePermissionHelper.PERMISSION_GET_INSTALLED_APPS ->
+                        editor.putBoolean(KEY_INSTALLED_APPS_PERMISSION_REQUESTED, true)
+                }
+            }
+            // 使用 apply 异步落盘，避免在主线程首帧回调中触发同步磁盘 I/O。
+            editor.apply()
         }.onFailure { err ->
             Log.w(TAG, "发起启动权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
         }
     }
 
     /**
-     * 在首次启动备份时请求一次 Android 13+ 通知权限。
+     * 在首次启动备份时请求一次 Android 13+ 通知权限（仅在 `launch()` 成功后记录已请求标记）。
      */
     fun requestNotificationPermissionOnceForBackup() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -151,9 +163,10 @@ class MainActivity : ComponentActivity() {
         val preferences = getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
         if (preferences.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)) return
 
-        preferences.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).apply()
         runCatching {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }.onSuccess {
+            preferences.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).apply()
         }.onFailure { err ->
             Log.w(TAG, "发起通知权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
         }
@@ -163,7 +176,7 @@ class MainActivity : ComponentActivity() {
      * 在进入局域网互传或执行发现/接收/发送前检查并申请 Android 17+ 本地网络权限。
      *
      * 若当前系统无需该权限或已授予，则立即以 `true` 回调 [onResult]；
-     * 否则拉起系统运行时授权弹窗并在用户选择后回调结果。
+     * 并发请求自动并入等待队列，在用户选择后统一分发结果。
      *
      * @param onResult 权限检测或弹窗完成后的回调，`true` 表示允许访问本地网络。
      */
@@ -172,20 +185,25 @@ class MainActivity : ComponentActivity() {
             onResult(true)
             return
         }
-        pendingLocalNetworkCallback = onResult
+        pendingLocalNetworkCallbacks.add(onResult)
+        if (isLocalNetworkRequestInFlight) return
+
+        isLocalNetworkRequestInFlight = true
         runCatching {
             localNetworkPermissionLauncher.launch(RuntimePermissionHelper.PERMISSION_ACCESS_LOCAL_NETWORK)
         }.onFailure { err ->
             Log.w(TAG, "发起本地网络权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
-            pendingLocalNetworkCallback = null
-            onResult(false)
+            isLocalNetworkRequestInFlight = false
+            val callbacks = pendingLocalNetworkCallbacks.toList()
+            pendingLocalNetworkCallbacks.clear()
+            callbacks.forEach { it(false) }
         }
     }
 
     /**
      * 在用户显式开启可选 Wi-Fi Direct 直连通道时按需申请 `NEARBY_WIFI_DEVICES`（及 Android 17 本地网络）权限。
      *
-     * 默认不开启直连时绝不主动弹窗；授权后立即通过 [onResult] 回调继续建链。
+     * 默认不开启直连时绝不主动弹窗；并发请求自动合并排队并在授权后统一回调。
      *
      * @param onResult 授权检测完成回调，`true` 表示可继续启动 Wi-Fi Direct。
      */
@@ -195,13 +213,18 @@ class MainActivity : ComponentActivity() {
             onResult(true)
             return
         }
-        pendingWifiDirectCallback = onResult
+        pendingWifiDirectCallbacks.add(onResult)
+        if (isWifiDirectRequestInFlight) return
+
+        isWifiDirectRequestInFlight = true
         runCatching {
             wifiDirectPermissionLauncher.launch(missing.toTypedArray())
         }.onFailure { err ->
             Log.w(TAG, "发起 Wi-Fi Direct 权限请求失败: ${err.javaClass.simpleName}: ${err.message}")
-            pendingWifiDirectCallback = null
-            onResult(false)
+            isWifiDirectRequestInFlight = false
+            val callbacks = pendingWifiDirectCallbacks.toList()
+            pendingWifiDirectCallbacks.clear()
+            callbacks.forEach { it(false) }
         }
     }
 

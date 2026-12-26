@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Process
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
@@ -15,9 +16,15 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -28,6 +35,9 @@ import org.json.JSONTokener
 internal object UserFileBackup {
     /** 保存当前勾选项与历史原目录标识的私有配置名称。 */
     private const val PREFERENCES = "user_file_backup"
+
+    /** 与 Rust `root_files.rs` 对齐的应用包名，用于判定 `payloadDir` 是否落在私有数据边界内。 */
+    private const val APP_PACKAGE_NAME = "io.cratebackup.app"
 
     /**
      * 描述目录树中的一个 SAF 文档，文档标识仅用于当前提供方。
@@ -173,7 +183,12 @@ internal object UserFileBackup {
         return resolver.query(children, columns, null, null, null)?.use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
-                    add(SourceDocument(cursor.getString(0), cursor.getString(1), cursor.getString(2), cursor.getLong(3)))
+                    // 部分文档提供方可能对名称、MIME 或大小返回空值，按安全默认值兜底或跳过异常行。
+                    val id = cursor.getString(0)?.takeIf { it.isNotEmpty() } ?: continue
+                    val name = cursor.getString(1)?.takeIf { it.isNotBlank() } ?: continue
+                    val mime = cursor.getString(2)?.takeIf { it.isNotBlank() } ?: "application/octet-stream"
+                    val size = if (cursor.isNull(3)) 0L else cursor.getLong(3).coerceAtLeast(0L)
+                    add(SourceDocument(id, name, mime, size))
                 }
             }
         } ?: throw IOException("无法列出文件夹内容")
@@ -247,21 +262,21 @@ internal object UserFileBackup {
                 val originId = prefs.getString(sourceKey, null)
                     ?.takeIf(UserFileManifest::isValidOriginId) ?: UUID.randomUUID().toString()
                 val payload = File(extendedDir, "user_files/sources/$originId/data")
-                check(payload.mkdirs())
+                check(payload.isDirectory || payload.mkdirs())
                 val documents = selectedDocuments(context, rootShell, selection)
                 check(documents.isNotEmpty())
                 val entries = if (selection.tree != null) {
                     stageTree(context.contentResolver, selection.tree, documents, payload, shouldCancel)
                 } else {
-                    RootStorageFiles.stage(
-                        context,
-                        rootShell,
-                        payload,
-                        selection.rootPath.orEmpty(),
-                        documents.map { it.id },
-                        shouldCancel
+                    stageRootSelection(
+                        context = context,
+                        rootShell = rootShell,
+                        payload = payload,
+                        originId = originId,
+                        rootPath = selection.rootPath.orEmpty(),
+                        names = documents.map { it.id },
+                        shouldCancel = shouldCancel
                     )
-                    stagedDownloadEntries(payload, shouldCancel)
                 }
                 check(entries.isNotEmpty())
                 val manifest = UserFileManifest(originId, entries, selection.name)
@@ -328,12 +343,12 @@ internal object UserFileBackup {
      * @param shouldCancel 取消回调。
      * @return 原始层级及文件大小。
      */
-    private fun stagedDownloadEntries(payload: File, shouldCancel: () -> Boolean): List<UserFileEntry> =
+    private fun stagedRootEntries(payload: File, shouldCancel: () -> Boolean): List<UserFileEntry> =
         payload.walkTopDown().drop(1).map { file ->
             checkCancelled(shouldCancel)
             require(!Files.isSymbolicLink(file.toPath()) && UserFileManifest.isValidName(file.name))
             val mime = if (file.isDirectory) Document.MIME_TYPE_DIR else
-                MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(Locale.ROOT)) ?: "application/octet-stream"
             UserFileEntry(file.relativeTo(payload).invariantSeparatorsPath, mime, if (file.isDirectory) 0 else file.length())
         }.toList()
 
@@ -343,7 +358,7 @@ internal object UserFileBackup {
      * @param context 应用上下文。
      * @param extendedDir 已解包的扩展数据目录。
      * @param overrideTree 用户为本次恢复显式选择的目标目录，为空时使用本机保存的原目录。
-     * @param rootShell 仅在本机已保存下载目录来源时使用的特权助手。
+     * @param rootShell 仅在本机已保存 Root 目录来源时使用的特权助手。
      * @param shouldCancel 供清单校验和流式复制检查的取消回调。
      * @return 已恢复、已跳过及失败数量。取消时清理当前未完成文件，保留已完成条目。
      */
@@ -368,18 +383,21 @@ internal object UserFileBackup {
         var skipped = 0
         var failed = 0
         var inaccessibleSources = 0
+        var interruptedRootSources = 0
         for ((manifest, payload) in sources) {
             checkCancelled(shouldCancel)
             val location = prefs.getString("origin:${manifest.originId}", null)
+            val useRootRestore = overrideTree == null && location?.startsWith("root:") == true
             val counts = try {
-                if (overrideTree == null && location?.startsWith("root:") == true) {
-                    RootStorageFiles.restore(
-                        context,
-                        rootShell,
-                        payload,
-                        location.removePrefix("root:"),
-                        manifest.entries,
-                        shouldCancel
+                if (useRootRestore) {
+                    restoreRootSource(
+                        context = context,
+                        rootShell = rootShell,
+                        payload = payload,
+                        originId = manifest.originId,
+                        rootPath = location.removePrefix("root:"),
+                        entries = manifest.entries,
+                        shouldCancel = shouldCancel
                     )
                 } else {
                     val tree = overrideTree ?: location?.let(Uri::parse)
@@ -394,7 +412,7 @@ internal object UserFileBackup {
                         val label = manifest.sourceName.takeIf(UserFileManifest::isValidName) ?: "备份来源"
                         var name = label
                         var suffix = 1
-                        while (!usedAlternateNames.add(name.lowercase())) name = "$label (${++suffix})"
+                        while (!usedAlternateNames.add(name.lowercase(Locale.ROOT))) name = "$label (${++suffix})"
                         name
                     } else {
                         null
@@ -403,15 +421,37 @@ internal object UserFileBackup {
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (partial: PartialRootRestoreException) {
+                interruptedRootSources++
+                val unresolved = (manifest.entries.size - partial.counts.restored - partial.counts.skipped)
+                    .coerceAtLeast(1)
+                RestoreCounts(
+                    restored = partial.counts.restored,
+                    skipped = partial.counts.skipped,
+                    failed = maxOf(partial.counts.failed, unresolved)
+                )
             } catch (_: Exception) {
-                inaccessibleSources++
+                if (useRootRestore) {
+                    // 特权恢复异常中断时无法确认中断前已落盘的文件数，单独提示避免误报全部未写入。
+                    interruptedRootSources++
+                } else {
+                    inaccessibleSources++
+                }
                 RestoreCounts(0, 0, manifest.entries.size)
             }
             restored += counts.restored
             skipped += counts.skipped
             failed += counts.failed
         }
-        val hint = if (inaccessibleSources > 0) "。有 $inaccessibleSources 个来源无法访问，请检查原目录权限或另选目录" else ""
+        val hints = buildList {
+            if (inaccessibleSources > 0) {
+                add("有 $inaccessibleSources 个来源无法访问，请检查原目录权限或另选目录")
+            }
+            if (interruptedRootSources > 0) {
+                add("有 $interruptedRootSources 个 Root 来源恢复中途中断，部分条目可能已写入目标目录")
+            }
+        }
+        val hint = if (hints.isNotEmpty()) "。${hints.joinToString("；")}" else ""
         return ExtendedContentResult(failed == 0, restored, "已恢复 $restored 项，跳过同名文件 $skipped 项，失败 $failed 项$hint")
     }
 
@@ -556,6 +596,235 @@ internal object UserFileBackup {
             if (read < 0) return total
             output.write(buffer, 0, read)
             total += read
+        }
+    }
+
+    /**
+     * 执行 Root 目录来源的备份暂存。
+     *
+     * 若 [payload] 已位于应用私有目录且满足原生 `validate_payload_dir` 契约，直接零拷贝调用
+     * [RootStorageFiles.stage]；否则先在 `cacheDir/cratebackup_work/` 下构建隔离暂存区，
+     * 校验复制完成后再原子替换至 [payload]，并在 `finally` 中通过 [NonCancellable] 清理暂存区。
+     *
+     * @param context 应用上下文。
+     * @param rootShell Root 命令执行器。
+     * @param payload 正式载荷目录。
+     * @param originId 标准小写 UUID 来源标识。
+     * @param rootPath 共享存储相对路径。
+     * @param names 待暂存的直属项名称列表。
+     * @param shouldCancel 取消回调。
+     * @return 已写入载荷的目录与文件清单条目。
+     */
+    private suspend fun stageRootSelection(
+        context: Context,
+        rootShell: RootShellHelper,
+        payload: File,
+        originId: String,
+        rootPath: String,
+        names: List<String>,
+        shouldCancel: () -> Boolean
+    ): List<UserFileEntry> {
+        val userId = currentUserId()
+        if (isAllowedRootPayloadPath(payload.canonicalFile.invariantSeparatorsPath, userId)) {
+            RootStorageFiles.stage(context, rootShell, payload, rootPath, names, shouldCancel)
+            return stagedRootEntries(payload, shouldCancel)
+        }
+        // 独立扩展备份路径可能位于外部私有目录，需经内部 cacheDir 隔离目录中转以满足原生边界校验。
+        val stageRoot = createPrivateStageRoot(context.cacheDir)
+        val stagedPayload = File(stageRoot, "extended/user_files/sources/$originId/data")
+        try {
+            check(stagedPayload.isDirectory || stagedPayload.mkdirs()) { "无法创建内部暂存载荷目录" }
+            RootStorageFiles.stage(context, rootShell, stagedPayload, rootPath, names, shouldCancel)
+            val entries = stagedRootEntries(stagedPayload, shouldCancel)
+            check(entries.isNotEmpty())
+            val targetParent = payload.parentFile ?: throw IOException("目标载荷父目录缺失")
+            check(targetParent.isDirectory || targetParent.mkdirs()) { "无法创建目标载荷父目录" }
+            val localTmp = File(targetParent, ".data.tmp-${UUID.randomUUID()}")
+            try {
+                copyEntriesVerified(stagedPayload, localTmp, entries, shouldCancel)
+                replaceDirectorySafely(localTmp, payload)
+            } catch (failure: Throwable) {
+                runCatching { localTmp.deleteRecursively() }
+                throw failure
+            }
+            return entries
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { stageRoot.deleteRecursively() }
+            }
+        }
+    }
+
+    /**
+     * 执行 Root 目录来源的恢复。
+     *
+     * 若 [payload] 已符合原生 `validate_payload_dir` 契约，直接零拷贝调用 [RootStorageFiles.restore]；
+     * 否则先将清单内条目完整复制并校验至 `cacheDir/cratebackup_work/` 下的隔离目录再执行特权恢复，
+     * 结束后在 [NonCancellable] 上下文中清理临时副本。
+     *
+     * @param context 应用上下文。
+     * @param rootShell Root 命令执行器。
+     * @param payload 已解包并完成清单校验的来源载荷目录。
+     * @param originId 标准小写 UUID 来源标识。
+     * @param rootPath 共享存储相对目标路径。
+     * @param entries 已验证的归档条目列表。
+     * @param shouldCancel 取消回调。
+     * @return 原生工具返回的恢复、跳过与失败计数。
+     */
+    private suspend fun restoreRootSource(
+        context: Context,
+        rootShell: RootShellHelper,
+        payload: File,
+        originId: String,
+        rootPath: String,
+        entries: List<UserFileEntry>,
+        shouldCancel: () -> Boolean
+    ): RestoreCounts {
+        val userId = currentUserId()
+        if (isAllowedRootPayloadPath(payload.canonicalFile.invariantSeparatorsPath, userId)) {
+            return RootStorageFiles.restore(context, rootShell, payload, rootPath, entries, shouldCancel)
+        }
+        val stageRoot = createPrivateStageRoot(context.cacheDir)
+        val stagedPayload = File(stageRoot, "extended/user_files/sources/$originId/data")
+        try {
+            copyEntriesVerified(payload, stagedPayload, entries, shouldCancel)
+            return RootStorageFiles.restore(context, rootShell, stagedPayload, rootPath, entries, shouldCancel)
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { stageRoot.deleteRecursively() }
+            }
+        }
+    }
+
+    /**
+     * 获取当前进程所属的 Android 用户 ID。
+     *
+     * @return 非负用户 ID（主用户为 `0`）。
+     */
+    private fun currentUserId(): Int = runCatching { Process.myUid() / 100_000 }.getOrDefault(0).coerceAtLeast(0)
+
+    /**
+     * 在应用内部 `cacheDir/cratebackup_work/` 下创建唯一临时根目录，避免并发任务冲突。
+     *
+     * @param cacheDir 应用内部缓存目录。
+     * @return 新建的唯一隔离根目录。
+     */
+    private fun createPrivateStageRoot(cacheDir: File): File {
+        val workRoot = File(cacheDir, "cratebackup_work")
+        check(workRoot.isDirectory || workRoot.mkdirs()) { "无法创建应用私有暂存目录" }
+        return Files.createTempDirectory(workRoot.toPath(), "user-files-stage-").toFile()
+    }
+
+    /**
+     * 校验规范化载荷路径是否严格满足 Rust `validate_payload_dir` 的应用私有边界与后缀契约。
+     *
+     * @param canonicalPath 已规范化的绝对路径（使用 `/` 分隔）。
+     * @param userId 当前 Android 用户 ID。
+     * @return 可直接传入特权 CLI 时返回 `true`；需经内部 `cacheDir` 中转时返回 `false`。
+     */
+    internal fun isAllowedRootPayloadPath(canonicalPath: String, userId: Int): Boolean {
+        if (userId < 0 || !canonicalPath.startsWith('/') || canonicalPath.contains('\u0000')) return false
+        val segments = canonicalPath.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." }) return false
+        val inAppPrivate = (segments.size >= 4 &&
+            segments[0] == "data" &&
+            segments[1] == "user" &&
+            segments[2] == userId.toString() &&
+            segments[3] == APP_PACKAGE_NAME) ||
+            (userId == 0 &&
+                segments.size >= 3 &&
+                segments[0] == "data" &&
+                segments[1] == "data" &&
+                segments[2] == APP_PACKAGE_NAME)
+        if (!inAppPrivate) return false
+        val n = segments.size
+        val legacySuffix = n >= 3 &&
+            segments[n - 3] == "extended" &&
+            segments[n - 2] == "user_files" &&
+            segments[n - 1] == "data"
+        val modernSuffix = n >= 5 &&
+            segments[n - 5] == "extended" &&
+            segments[n - 4] == "user_files" &&
+            segments[n - 3] == "sources" &&
+            UserFileManifest.isValidOriginId(segments[n - 2]) &&
+            segments[n - 1] == "data"
+        return legacySuffix || modernSuffix
+    }
+
+    /**
+     * 按清单逐项复制载荷目录并核验文件类型（拒绝符号链接）与字节数完整性。
+     *
+     * @param sourceRoot 源载荷根目录。
+     * @param targetRoot 目标载荷根目录。
+     * @param entries 待复制的目录与普通文件清单。
+     * @param shouldCancel 取消回调。
+     */
+    internal fun copyEntriesVerified(
+        sourceRoot: File,
+        targetRoot: File,
+        entries: List<UserFileEntry>,
+        shouldCancel: () -> Boolean
+    ) {
+        check(targetRoot.isDirectory || targetRoot.mkdirs()) { "无法创建目标载荷目录" }
+        for (entry in entries) {
+            checkCancelled(shouldCancel)
+            require(entry.path.split('/').all(UserFileManifest::isValidName)) { "载荷条目路径无效" }
+            val target = File(targetRoot, entry.path)
+            if (entry.isDirectory) {
+                check(target.isDirectory || target.mkdirs()) { "无法创建载荷子目录" }
+                continue
+            }
+            val sourcePath = File(sourceRoot, entry.path).toPath()
+            check(Files.isRegularFile(sourcePath, LinkOption.NOFOLLOW_LINKS)) { "载荷文件缺失或为符号链接" }
+            val parent = target.parentFile ?: throw IOException("载荷目标父目录缺失")
+            check(parent.isDirectory || parent.mkdirs()) { "无法创建载荷目标父目录" }
+            val copiedBytes = Files.newInputStream(sourcePath, LinkOption.NOFOLLOW_LINKS).use { input ->
+                target.outputStream().use { output ->
+                    copy(input, output, shouldCancel)
+                }
+            }
+            check(copiedBytes == entry.byteCount) { "载荷文件字节数校验失败" }
+        }
+    }
+
+    /**
+     * 通过同级目录原子重命名替换目标载荷目录，替换失败时自动回滚既有目录。
+     *
+     * @param stageDir 已完成复制与校验的临时目录。
+     * @param targetDir 正式目标目录。
+     */
+    internal fun replaceDirectorySafely(stageDir: File, targetDir: File) {
+        val backupOldDir = if (targetDir.exists()) {
+            File(targetDir.parentFile, ".${targetDir.name}.bak-${UUID.randomUUID()}")
+        } else {
+            null
+        }
+        if (backupOldDir != null) {
+            movePathAtomically(targetDir, backupOldDir)
+        }
+        try {
+            movePathAtomically(stageDir, targetDir)
+        } catch (failure: Exception) {
+            // 新暂存目录切换失败时回滚旧目录，避免破坏既有载荷备份。
+            if (backupOldDir != null && backupOldDir.exists() && !targetDir.exists()) {
+                runCatching { movePathAtomically(backupOldDir, targetDir) }
+            }
+            throw failure
+        }
+        backupOldDir?.deleteRecursively()
+    }
+
+    /**
+     * 将目录移动至不存在的目标位置，优先使用 `ATOMIC_MOVE` 并按需回退普通移动。
+     *
+     * @param source 源目录。
+     * @param target 目标路径。
+     */
+    private fun movePathAtomically(source: File, target: File) {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(source.toPath(), target.toPath())
         }
     }
 

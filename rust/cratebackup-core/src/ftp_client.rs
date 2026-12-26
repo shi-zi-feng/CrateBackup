@@ -17,11 +17,26 @@ use serde::Serialize;
 
 use crate::archive::{atomic_replace_file, COPY_BUF_SIZE};
 use crate::error::{CoreError, CoreResult};
+use crate::fs_safe::{read_line_bounded, MAX_CONTROL_LINE_BYTES};
 use crate::incremental::compute_avg_speed;
 use crate::progress::{CancelChecker, ProgressCallback, ProgressTracker};
 
 /// FTP 连接与读写默认超时时间（15 秒）。
 const FTP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// FTP 多行响应允许读取的最大行数（防止异常服务端无限吐行耗尽内存）。
+const MAX_FTP_REPLY_LINES: usize = 512;
+
+/// 拒绝包含 `\r`、`\n` 或 `\0` 的 FTP 控制参数，防止命令注入。
+fn reject_ftp_crlf(value: &str, field: &str) -> CoreResult<()> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(CoreError::InvalidArgument(format!(
+            "FTP {} contains illegal control characters",
+            field
+        )));
+    }
+    Ok(())
+}
 
 /// FTP 连通性测试返回结构体。
 #[derive(Debug, Serialize)]
@@ -125,6 +140,7 @@ impl FtpControlSession {
         if trimmed_host.is_empty() {
             return Err(CoreError::InvalidArgument("FTP host must not be empty".into()));
         }
+        reject_ftp_crlf(trimmed_host, "host")?;
         let target_port = if port == 0 { 21 } else { port };
         let addr = resolve_first_addr(trimmed_host, target_port)?;
         let stream = TcpStream::connect_timeout(&addr, FTP_TIMEOUT)
@@ -155,6 +171,8 @@ impl FtpControlSession {
         } else {
             username.trim()
         };
+        reject_ftp_crlf(effective_user, "username")?;
+        reject_ftp_crlf(password, "password")?;
         let (user_code, user_msg) = session.send_cmd(&format!("USER {}", effective_user))?;
         if user_code == 331 {
             // 严禁将 password 写入任何错误文本或日志
@@ -183,16 +201,19 @@ impl FtpControlSession {
         Ok(session)
     }
 
-    /// 发送普通控制命令并读取完整响应。
+    /// 发送普通控制命令并读取完整响应（拒绝换行与空字符防止命令注入）。
     fn send_cmd(&mut self, cmd: &str) -> CoreResult<(u16, String)> {
+        reject_ftp_crlf(cmd, "command")?;
         self.writer.write_all(cmd.as_bytes())?;
         self.writer.write_all(b"\r\n")?;
         self.writer.flush()?;
         self.read_reply()
     }
 
-    /// 发送包含敏感口令的命令（例如 `PASS`），确保口令永不落入错误上下文。
+    /// 发送包含敏感口令的命令（例如 `PASS`），确保口令永不落入错误上下文且拒绝注入字符。
     fn send_cmd_secret(&mut self, verb: &str, secret: &str) -> CoreResult<(u16, String)> {
+        reject_ftp_crlf(verb, "command")?;
+        reject_ftp_crlf(secret, "secret")?;
         self.writer.write_all(verb.as_bytes())?;
         self.writer.write_all(b" ")?;
         self.writer.write_all(secret.as_bytes())?;
@@ -201,30 +222,36 @@ impl FtpControlSession {
         self.read_reply()
     }
 
-    /// 读取一条完整 RFC 959 响应（兼容单行 `220 OK` 与多行 `220-...` / `220 ...`）。
+    /// 读取一条完整 RFC 959 响应（兼容单行 `220 OK` 与多行 `220-...` / `220 ...`），并限制行长与行数。
     fn read_reply(&mut self) -> CoreResult<(u16, String)> {
         let mut first_line = String::new();
-        let n = self.reader.read_line(&mut first_line)?;
+        let n = read_line_bounded(&mut self.reader, &mut first_line, MAX_CONTROL_LINE_BYTES)?;
         if n == 0 {
             return Err(CoreError::Io("FTP control connection closed unexpectedly".into()));
         }
         let trimmed = first_line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() < 3 {
+        // 使用 UTF-8 安全的 get(..3)，避免多字节畸形回复（如 "1中"）触发切片 panic。
+        let Some(code_str) = trimmed.get(..3) else {
             return Err(CoreError::Io(format!("malformed FTP reply: {}", trimmed)));
-        }
-        let code: u16 = trimmed[..3]
+        };
+        let code: u16 = code_str
             .parse()
             .map_err(|_| CoreError::Io(format!("invalid FTP status code: {}", trimmed)))?;
         let mut full_msg = trimmed.to_string();
 
         if trimmed.as_bytes().get(3) == Some(&b'-') {
             let end_prefix = format!("{} ", code);
+            let mut lines_read = 1usize;
             loop {
+                if lines_read >= MAX_FTP_REPLY_LINES {
+                    return Err(CoreError::Io("FTP multi-line reply exceeded line limit".into()));
+                }
                 let mut line = String::new();
-                let read_n = self.reader.read_line(&mut line)?;
+                let read_n = read_line_bounded(&mut self.reader, &mut line, MAX_CONTROL_LINE_BYTES)?;
                 if read_n == 0 {
                     break;
                 }
+                lines_read += 1;
                 let t = line.trim_end_matches(['\r', '\n']);
                 full_msg.push('\n');
                 full_msg.push_str(t);
@@ -238,6 +265,7 @@ impl FtpControlSession {
 
     /// 确保远端目录存在并切换至该目录（逐级 `CWD`，不存在则 `MKD` 后再 `CWD`）。
     fn ensure_and_cwd(&mut self, remote_dir: &str) -> CoreResult<String> {
+        reject_ftp_crlf(remote_dir, "remote_dir")?;
         let normalized = remote_dir.trim().replace('\\', "/");
         if normalized.is_empty() || normalized == "/" {
             let _ = self.send_cmd("CWD /");
@@ -251,6 +279,7 @@ impl FtpControlSession {
             if seg == ".." {
                 return Err(CoreError::PathTraversal(remote_dir.to_string()));
             }
+            reject_ftp_crlf(seg, "remote_dir segment")?;
             let (cwd_code, _) = self.send_cmd(&format!("CWD {}", seg))?;
             if cwd_code != 250 {
                 let _ = self.send_cmd(&format!("MKD {}", seg))?;
@@ -575,28 +604,30 @@ fn parse_pasv_addr(reply: &str) -> CoreResult<(String, u16)> {
     let end = reply[start + 1..]
         .find(')')
         .ok_or_else(|| CoreError::Io(format!("invalid PASV reply: {}", reply)))?;
-    let nums: Vec<u16> = reply[start + 1..start + 1 + end]
+    // 按 u8 解析每个八位字节与端口高低字节，严格拒绝 >255 并杜绝 u16 乘法溢出。
+    let nums: Vec<u8> = reply[start + 1..start + 1 + end]
         .split(',')
-        .map(|s| s.trim().parse::<u16>())
+        .map(|s| s.trim().parse::<u8>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| CoreError::Io(format!("invalid PASV numbers: {}", reply)))?;
     if nums.len() != 6 {
         return Err(CoreError::Io(format!("malformed PASV tuple: {}", reply)));
     }
     let ip = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
-    let port = nums[4] * 256 + nums[5];
+    let port = (nums[4] as u16) * 256 + (nums[5] as u16);
     Ok((ip, port))
 }
 
-/// 校验 FTP 远端文件名，禁止路径分隔符与目录穿越成分。
+/// 校验 FTP 远端文件名，禁止路径分隔符、控制字符与目录穿越成分。
 fn sanitize_ftp_filename(name: &str) -> CoreResult<String> {
     let trimmed = name.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains("..")
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
+        || trimmed.contains(['\r', '\n', '\0'])
     {
         return Err(CoreError::PathTraversal(name.to_string()));
     }
@@ -799,4 +830,48 @@ fn handle_loopback_ftp_client(stream: TcpStream, root_dir: PathBuf) -> std::io::
         writer.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 验证畸形多字节 UTF-8 FTP 响应不会触发切片 panic，而是返回结构化 I/O 错误。
+    #[test]
+    fn read_reply_handles_malformed_utf8_without_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.write_all("1中\r\n".as_bytes());
+                let _ = s.flush();
+            }
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let writer = stream.try_clone().expect("clone");
+        let mut session = FtpControlSession {
+            reader: BufReader::new(stream),
+            writer,
+            host: "127.0.0.1".to_string(),
+            banner: String::new(),
+        };
+        let err = session.read_reply().expect_err("malformed reply must fail");
+        assert!(matches!(err, CoreError::Io(_)));
+        let _ = srv.join();
+    }
+
+    /// 验证 PASV 字节范围校验拒绝越界八位组并杜绝端口溢出，同时拒绝 CRLF/NUL 注入。
+    #[test]
+    fn parse_pasv_and_crlf_guards() {
+        assert_eq!(
+            parse_pasv_addr("227 Entering Passive Mode (127,0,0,1,19,136)").unwrap(),
+            ("127.0.0.1".to_string(), 5000)
+        );
+        assert!(parse_pasv_addr("227 Entering Passive Mode (256,0,0,1,19,136)").is_err());
+        assert!(parse_pasv_addr("227 Entering Passive Mode (127,0,0,1,300,1)").is_err());
+        assert!(reject_ftp_crlf("user\r\nQUIT", "username").is_err());
+        assert!(reject_ftp_crlf("pass\nDELE a", "password").is_err());
+        assert!(sanitize_ftp_filename("bad\0name").is_err());
+        assert!(sanitize_ftp_filename("bad\r\nSTOR evil").is_err());
+    }
 }

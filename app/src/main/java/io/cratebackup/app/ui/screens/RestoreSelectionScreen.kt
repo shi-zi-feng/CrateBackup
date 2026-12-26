@@ -1,9 +1,12 @@
 package io.cratebackup.app.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -72,6 +76,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -79,6 +84,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -86,9 +92,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataType
@@ -109,7 +117,12 @@ import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 恢复明细页（第 3 步）的二级分类筛选枚举。
@@ -357,6 +370,18 @@ private fun iconForExtendedType(type: ExtendedDataType?): ImageVector = when (ty
     null -> Icons.Rounded.FolderOpen
 }
 
+/** 列表主内容区的互斥展示状态，供 `AnimatedContent` 平滑淡入淡出。 */
+private enum class RestoreSelectionListState {
+    /** 当前范围无任何归档与失败记录。 */
+    SCOPE_EMPTY,
+
+    /** 搜索或筛选后无匹配记录。 */
+    FILTER_EMPTY,
+
+    /** 正常展示列表内容。 */
+    LIST
+}
+
 /**
  * 三步式专项恢复向导第 3 步「细选恢复明细」页面（向后兼容旧版直接调用签名）。
  *
@@ -399,6 +424,10 @@ fun RestoreSelectionScreen(
     onBackToScope: (() -> Unit)? = null,
     onApplyScopeSelection: ((Set<String>) -> Unit)? = null
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val reducedMotion = rememberReducedMotionEnabled()
+
     val activeSession = remember(uiState.backupSessions, uiState.activeRestoreSessionId) {
         uiState.backupSessions.firstOrNull { it.sessionId == uiState.activeRestoreSessionId }
     }
@@ -406,14 +435,12 @@ fun RestoreSelectionScreen(
     val scopedArchives = remember(sessionArchives, restoreScope) {
         sessionArchives.filterByRestoreScope(restoreScope)
     }
+    val scopedArchiveIds = remember(scopedArchives) {
+        scopedArchives.mapTo(HashSet()) { it.id }
+    }
     val failedApps = activeSession?.failedApps.orEmpty()
 
-    // 当从第 2 步带入特定恢复范围且外层支持覆写勾选集合时，自动将勾选范围收敛到该类别。
-    LaunchedEffect(activeSession?.sessionId, restoreScope, scopedArchives.size) {
-        if (onApplyScopeSelection != null && restoreScope != RestoreScope.ALL && scopedArchives.isNotEmpty()) {
-            onApplyScopeSelection(scopedArchives.mapTo(LinkedHashSet()) { it.id })
-        }
-    }
+    // 默认按范围预选由 ViewModel.selectRestoreScope 单一所有者初始化，避免刷新或从归档浏览器返回时覆盖用户手动勾选。
 
     var restoreSearchQuery by rememberSaveable(activeSession?.sessionId, restoreScope) { mutableStateOf("") }
     var searchExpanded by rememberSaveable(activeSession?.sessionId, restoreScope) { mutableStateOf(false) }
@@ -517,25 +544,100 @@ fun RestoreSelectionScreen(
     val selectedInScope = remember(scopedArchives, uiState.selectedRestoreIds) {
         scopedArchives.filter { it.id in uiState.selectedRestoreIds }
     }
-    val selectedAllInSession = remember(sessionArchives, uiState.selectedRestoreIds) {
-        sessionArchives.filter { it.id in uiState.selectedRestoreIds }
+    val selectedInScopeIds = remember(selectedInScope) {
+        selectedInScope.mapTo(LinkedHashSet()) { it.id }
     }
     val allScopedSelected = scopedArchives.isNotEmpty() && selectedInScope.size == scopedArchives.size
-    val selectedTotalBytes = remember(selectedAllInSession) {
-        selectedAllInSession.sumOf { it.archiveSizeBytes }
+    val selectedTotalBytes = remember(selectedInScope) {
+        selectedInScope.sumOf { it.archiveSizeBytes }
     }
-    val hasFileArchives = selectedAllInSession.any { it.extendedDataType == ExtendedDataType.FILES }
+    val hasFileArchives = remember(selectedInScope) {
+        selectedInScope.any { it.extendedDataType == ExtendedDataType.FILES }
+    }
     var fileRestoreTarget by rememberSaveable(activeSession?.sessionId) { mutableStateOf<Uri?>(null) }
+    var fileRestoreFolderName by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
+    var fileRestoreTargetError by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
+
+    // 进程重建恢复 saved Uri 后，在 IO 线程复核目录可写授权并回填可读目录名，失效时自动回退原目录。
+    LaunchedEffect(fileRestoreTarget) {
+        val target = fileRestoreTarget
+        if (target == null) {
+            fileRestoreFolderName = null
+            return@LaunchedEffect
+        }
+        val checkResult = withContext(Dispatchers.IO) {
+            runCatching {
+                val doc = DocumentFile.fromTreeUri(context, target)
+                val writable = doc?.canWrite() == true
+                val name = doc?.name?.takeIf { it.isNotBlank() }
+                    ?: Uri.decode(target.lastPathSegment.orEmpty()).ifBlank { "所选目录" }
+                writable to name
+            }.getOrElse { false to "" }
+        }
+        if (checkResult.first) {
+            fileRestoreFolderName = checkResult.second
+        } else {
+            fileRestoreTarget = null
+            fileRestoreFolderName = null
+            fileRestoreTargetError = "上次选择的目录授权已失效或不可写，已回退为原目录"
+        }
+    }
+
     val restoreDirectoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) fileRestoreTarget = uri
+        if (uri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            val persisted = runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+                true
+            }.getOrDefault(false)
+            val docCheck = withContext(Dispatchers.IO) {
+                runCatching {
+                    val doc = DocumentFile.fromTreeUri(context, uri)
+                    val writable = doc?.canWrite() == true
+                    val name = doc?.name?.takeIf { it.isNotBlank() }
+                        ?: Uri.decode(uri.lastPathSegment.orEmpty()).ifBlank { "所选目录" }
+                    writable to name
+                }.getOrElse { false to "" }
+            }
+            if (!docCheck.first) {
+                fileRestoreTarget = null
+                fileRestoreFolderName = null
+                fileRestoreTargetError = "所选目录不可写或未授予读写权限，请重新选择"
+            } else {
+                fileRestoreTarget = uri
+                fileRestoreFolderName = docCheck.second
+                fileRestoreTargetError = if (persisted) {
+                    null
+                } else {
+                    "当前目录仅本次会话临时授权，应用重启后需重新选择"
+                }
+            }
+        }
     }
 
     val selectScopedAll = {
-        if (onApplyScopeSelection != null && restoreScope != RestoreScope.ALL) {
-            onApplyScopeSelection(scopedArchives.mapTo(LinkedHashSet()) { it.id })
+        if (onApplyScopeSelection != null) {
+            val outOfScopeSelected = uiState.selectedRestoreIds - scopedArchiveIds
+            onApplyScopeSelection(outOfScopeSelected + scopedArchiveIds)
         } else {
             onSelectAll()
         }
+    }
+    val clearScopedSelection = {
+        if (onApplyScopeSelection != null) {
+            onApplyScopeSelection(uiState.selectedRestoreIds - scopedArchiveIds)
+        } else {
+            onClearSelection()
+        }
+    }
+    val launchScopedRestore: (String?) -> Unit = { passphrase ->
+        if (onApplyScopeSelection != null && uiState.selectedRestoreIds != selectedInScopeIds) {
+            onApplyScopeSelection(selectedInScopeIds)
+        }
+        onConfirmStartRestore(passphrase, fileRestoreTarget.takeIf { hasFileArchives })
     }
 
     var showRootRestoreHint by remember { mutableStateOf(false) }
@@ -586,12 +688,12 @@ fun RestoreSelectionScreen(
     }
 
     val proceedWithPassphraseCheck = {
-        val needsPassphrase = selectedAllInSession.any { it.encrypted } &&
+        val needsPassphrase = selectedInScope.any { it.encrypted } &&
             uiState.settings.defaultPassphrase.isBlank()
         if (needsPassphrase) {
             showPassphrasePrompt = true
         } else {
-            onConfirmStartRestore(null, fileRestoreTarget.takeIf { hasFileArchives })
+            launchScopedRestore(null)
         }
     }
 
@@ -610,7 +712,7 @@ fun RestoreSelectionScreen(
             },
             title = {
                 Text(
-                    text = "确认批量还原 ${selectedAllInSession.size} 项归档？",
+                    text = "确认批量还原 ${selectedInScope.size} 项归档？",
                     style = MaterialTheme.typography.titleLarge,
                     color = scheme.onSurface
                 )
@@ -650,7 +752,7 @@ fun RestoreSelectionScreen(
             onDismiss = { showPassphrasePrompt = false },
             onConfirm = { passphrase ->
                 showPassphrasePrompt = false
-                onConfirmStartRestore(passphrase, fileRestoreTarget.takeIf { hasFileArchives })
+                launchScopedRestore(passphrase)
             }
         )
     }
@@ -727,13 +829,13 @@ fun RestoreSelectionScreen(
                             }
                         )
                         CartoonButton(
-                            text = "清空已选",
+                            text = if (restoreScope == RestoreScope.ALL) "清空已选" else "清空当前范围",
                             containerColor = CrateColors.KraftPaperSurface,
-                            enabled = selectedAllInSession.isNotEmpty(),
+                            enabled = selectedInScope.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                             shadowOffset = 2.dp,
                             onClick = {
-                                onClearSelection()
+                                clearScopedSelection()
                                 showFilterSheet = false
                             }
                         )
@@ -782,20 +884,30 @@ fun RestoreSelectionScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (restoreScope != RestoreScope.ALL) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(semantics.accentContainer)
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = restoreScope.badgeLabel,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    color = semantics.onAccentContainer,
-                                    fontWeight = FontWeight.ExtraBold
+                    AnimatedVisibility(
+                        visible = restoreScope != RestoreScope.ALL,
+                        enter = MotionTokens.badgePopEnter(reducedMotion),
+                        exit = MotionTokens.badgePopExit(reducedMotion)
+                    ) {
+                        AnimatedContent(
+                            targetState = restoreScope.badgeLabel,
+                            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                            label = "restoreScopeBadgeLabel"
+                        ) { label ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(semantics.accentContainer)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = semantics.onAccentContainer,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -818,10 +930,10 @@ fun RestoreSelectionScreen(
                 },
                 enabled = scopedArchives.isNotEmpty(),
                 onClick = {
-                    if (allScopedSelected) onClearSelection() else selectScopedAll()
+                    if (allScopedSelected) clearScopedSelection() else selectScopedAll()
                 }
             ) {
-                RestoreSelectionCheckbox(checked = allScopedSelected)
+                RestoreSelectionCheckbox(checked = allScopedSelected, reducedMotion = reducedMotion)
             }
         }
 
@@ -1006,139 +1118,169 @@ fun RestoreSelectionScreen(
         }
 
         // 5. 高性能竖版待恢复明细列表（预计算不可变模型 + 稳定 key/contentType + 无 FlowRow 与按压动画开销）。
-        Box(
+        val listState = when {
+            scopedArchives.isEmpty() && visibleFailedApps.isEmpty() -> RestoreSelectionListState.SCOPE_EMPTY
+            visibleRowModels.isEmpty() && visibleFailedApps.isEmpty() -> RestoreSelectionListState.FILTER_EMPTY
+            else -> RestoreSelectionListState.LIST
+        }
+        AnimatedContent(
+            targetState = listState,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-        ) {
-            if (scopedArchives.isEmpty() && visibleFailedApps.isEmpty()) {
-                CartoonCard(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(24.dp),
-                    containerColor = CrateColors.KraftPaperSurface
-                ) {
-                    Text(
-                        text = "当前恢复范围内暂无可恢复的归档记录",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant
-                    )
-                }
-            } else if (visibleRowModels.isEmpty() && visibleFailedApps.isEmpty()) {
-                CartoonCard(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .padding(24.dp),
-                    containerColor = CrateColors.KraftPaperSurface
-                ) {
-                    Text(
-                        text = "没有匹配的归档或失败记录",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (visibleFailedApps.isNotEmpty()) {
-                        item(key = "hdr_failed_apps", contentType = "section_header") {
-                            RestoreSectionTitle(
-                                text = "备份失败 (${visibleFailedApps.size})",
-                                color = scheme.error
-                            )
-                        }
-                        items(
-                            items = visibleFailedApps,
-                            key = { "failed_${it.appKey}" },
-                            contentType = { "failed_app" }
-                        ) { failure ->
-                            RestoreFailureCard(failure)
-                        }
-                    }
-
-                    if (appRows.isNotEmpty()) {
-                        item(key = "hdr_apps", contentType = "section_header") {
-                            RestoreSectionTitle(
-                                text = "可恢复应用 (${appRows.size})",
-                                color = scheme.primary
-                            )
-                        }
-                        items(
-                            items = appRows,
-                            key = { it.id },
-                            contentType = { "app_archive" }
-                        ) { rowModel ->
-                            RestoreArchiveRowCard(
-                                rowModel = rowModel,
-                                selected = rowModel.id in uiState.selectedRestoreIds,
-                                onToggle = { onToggleArchive(rowModel.id) },
-                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
-                                onEditNote = {
-                                    editingNoteTarget = rowModel.archive
-                                    noteDraft = rowModel.archive.note
-                                },
-                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                .weight(1f),
+            label = "restoreSelectionListState"
+        ) { state ->
+            Box(modifier = Modifier.fillMaxSize()) {
+                when (state) {
+                    RestoreSelectionListState.SCOPE_EMPTY -> {
+                        CartoonCard(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp),
+                            containerColor = CrateColors.KraftPaperSurface
+                        ) {
+                            Text(
+                                text = "当前恢复范围内暂无可恢复的归档记录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    if (mediaRows.isNotEmpty()) {
-                        item(key = "hdr_media", contentType = "section_header") {
-                            RestoreSectionTitle(
-                                text = "相册照片与视频 (${mediaRows.size})",
-                                color = scheme.primary
-                            )
-                        }
-                        items(
-                            items = mediaRows,
-                            key = { it.id },
-                            contentType = { "media_archive" }
-                        ) { rowModel ->
-                            RestoreArchiveRowCard(
-                                rowModel = rowModel,
-                                selected = rowModel.id in uiState.selectedRestoreIds,
-                                onToggle = { onToggleArchive(rowModel.id) },
-                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
-                                onEditNote = {
-                                    editingNoteTarget = rowModel.archive
-                                    noteDraft = rowModel.archive.note
-                                },
-                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                    RestoreSelectionListState.FILTER_EMPTY -> {
+                        CartoonCard(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp),
+                            containerColor = CrateColors.KraftPaperSurface
+                        ) {
+                            Text(
+                                text = "没有匹配的归档或失败记录",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant
                             )
                         }
                     }
 
-                    if (otherExtRows.isNotEmpty()) {
-                        item(key = "hdr_ext", contentType = "section_header") {
-                            RestoreSectionTitle(
-                                text = "其他扩展数据 (${otherExtRows.size})",
-                                color = scheme.primary
-                            )
-                        }
-                        items(
-                            items = otherExtRows,
-                            key = { it.id },
-                            contentType = { "extended_archive" }
-                        ) { rowModel ->
-                            RestoreArchiveRowCard(
-                                rowModel = rowModel,
-                                selected = rowModel.id in uiState.selectedRestoreIds,
-                                onToggle = { onToggleArchive(rowModel.id) },
-                                onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
-                                onEditNote = {
-                                    editingNoteTarget = rowModel.archive
-                                    noteDraft = rowModel.archive.note
-                                },
-                                onToggleLock = { onToggleArchiveLock(rowModel.id) }
-                            )
-                        }
-                    }
+                    RestoreSelectionListState.LIST -> {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (visibleFailedApps.isNotEmpty()) {
+                                item(key = "hdr_failed_apps", contentType = "section_header") {
+                                    RestoreSectionTitle(
+                                        text = "备份失败 (${visibleFailedApps.size})",
+                                        color = scheme.error,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                    )
+                                }
+                                itemsIndexed(
+                                    items = visibleFailedApps,
+                                    // 附加索引避免同批次内相同 appKey 的重试失败记录引发 key 冲突。
+                                    key = { index, failure -> "failed_${index}_${failure.appKey}" },
+                                    contentType = { _, _ -> "failed_app" }
+                                ) { _, failure ->
+                                    RestoreFailureCard(
+                                        failure = failure,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                    )
+                                }
+                            }
 
-                    item(key = "restore_list_bottom_spacer", contentType = "spacer") {
-                        Spacer(modifier = Modifier.height(6.dp))
+                            if (appRows.isNotEmpty()) {
+                                item(key = "hdr_apps", contentType = "section_header") {
+                                    RestoreSectionTitle(
+                                        text = "可恢复应用 (${appRows.size})",
+                                        color = scheme.primary,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                    )
+                                }
+                                items(
+                                    items = appRows,
+                                    key = { it.id },
+                                    contentType = { "app_archive" }
+                                ) { rowModel ->
+                                    RestoreArchiveRowCard(
+                                        rowModel = rowModel,
+                                        selected = rowModel.id in uiState.selectedRestoreIds,
+                                        reducedMotion = reducedMotion,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring),
+                                        onToggle = { onToggleArchive(rowModel.id) },
+                                        onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                        onEditNote = {
+                                            editingNoteTarget = rowModel.archive
+                                            noteDraft = rowModel.archive.note
+                                        },
+                                        onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                                    )
+                                }
+                            }
+
+                            if (mediaRows.isNotEmpty()) {
+                                item(key = "hdr_media", contentType = "section_header") {
+                                    RestoreSectionTitle(
+                                        text = "相册照片与视频 (${mediaRows.size})",
+                                        color = scheme.primary,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                    )
+                                }
+                                items(
+                                    items = mediaRows,
+                                    key = { it.id },
+                                    contentType = { "media_archive" }
+                                ) { rowModel ->
+                                    RestoreArchiveRowCard(
+                                        rowModel = rowModel,
+                                        selected = rowModel.id in uiState.selectedRestoreIds,
+                                        reducedMotion = reducedMotion,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring),
+                                        onToggle = { onToggleArchive(rowModel.id) },
+                                        onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                        onEditNote = {
+                                            editingNoteTarget = rowModel.archive
+                                            noteDraft = rowModel.archive.note
+                                        },
+                                        onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                                    )
+                                }
+                            }
+
+                            if (otherExtRows.isNotEmpty()) {
+                                item(key = "hdr_ext", contentType = "section_header") {
+                                    RestoreSectionTitle(
+                                        text = "其他扩展数据 (${otherExtRows.size})",
+                                        color = scheme.primary,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring)
+                                    )
+                                }
+                                items(
+                                    items = otherExtRows,
+                                    key = { it.id },
+                                    contentType = { "extended_archive" }
+                                ) { rowModel ->
+                                    RestoreArchiveRowCard(
+                                        rowModel = rowModel,
+                                        selected = rowModel.id in uiState.selectedRestoreIds,
+                                        reducedMotion = reducedMotion,
+                                        modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring),
+                                        onToggle = { onToggleArchive(rowModel.id) },
+                                        onBrowse = { onBrowseArchive(rowModel.archive, defaultPassphrase) },
+                                        onEditNote = {
+                                            editingNoteTarget = rowModel.archive
+                                            noteDraft = rowModel.archive.note
+                                        },
+                                        onToggleLock = { onToggleArchiveLock(rowModel.id) }
+                                    )
+                                }
+                            }
+
+                            item(key = "restore_list_bottom_spacer", contentType = "spacer") {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+                        }
                     }
                 }
             }
@@ -1166,52 +1308,115 @@ fun RestoreSelectionScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "已选 ${selectedAllInSession.size} / ${scopedArchives.size} 项",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            color = scheme.onSurface,
-                            fontWeight = FontWeight.ExtraBold
+                    AnimatedContent(
+                        targetState = selectedInScope.size,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "restoreSelectedCount"
+                    ) { count ->
+                        Text(
+                            text = "已选 $count / ${scopedArchives.size} 项",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                color = scheme.onSurface,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         )
-                    )
-                    Text(
-                        text = "共 ${formatBytes(selectedTotalBytes)}",
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            color = semantics.onSuccessContainer,
-                            fontWeight = FontWeight.ExtraBold
+                    }
+                    AnimatedContent(
+                        targetState = selectedTotalBytes,
+                        transitionSpec = {
+                            MotionTokens.metricTickerSpec(
+                                forward = targetState >= initialState,
+                                reducedMotion = reducedMotion
+                            )
+                        },
+                        label = "restoreSelectedBytes"
+                    ) { bytes ->
+                        Text(
+                            text = "共 ${formatBytes(bytes)}",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                color = semantics.onSuccessContainer,
+                                fontWeight = FontWeight.ExtraBold
+                            )
                         )
-                    )
+                    }
                 }
 
-                if (hasFileArchives) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (fileRestoreTarget == null) "文件恢复到原目录" else "文件恢复到本次所选目录",
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(onClick = { restoreDirectoryPicker.launch(null) }) { Text("另选目录") }
-                        if (fileRestoreTarget != null) {
-                            TextButton(onClick = { fileRestoreTarget = null }) { Text("用原目录") }
+                AnimatedVisibility(
+                    visible = hasFileArchives,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val targetLabel = if (fileRestoreTarget == null) {
+                                "文件恢复到原目录"
+                            } else {
+                                "文件恢复到：${fileRestoreFolderName ?: "所选目录"}"
+                            }
+                            AnimatedContent(
+                                targetState = targetLabel,
+                                transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                                modifier = Modifier.weight(1f),
+                                label = "fileRestoreTargetLabel"
+                            ) { label ->
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = { restoreDirectoryPicker.launch(null) }) { Text("另选目录") }
+                            AnimatedVisibility(
+                                visible = fileRestoreTarget != null,
+                                enter = MotionTokens.badgePopEnter(reducedMotion),
+                                exit = MotionTokens.badgePopExit(reducedMotion)
+                            ) {
+                                TextButton(
+                                    onClick = {
+                                        fileRestoreTarget = null
+                                        fileRestoreFolderName = null
+                                        fileRestoreTargetError = null
+                                    }
+                                ) { Text("用原目录") }
+                            }
+                        }
+                        AnimatedVisibility(
+                            visible = !fileRestoreTargetError.isNullOrBlank(),
+                            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                            exit = MotionTokens.expandCollapseExit(reducedMotion)
+                        ) {
+                            Text(
+                                text = fileRestoreTargetError.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.error
+                            )
                         }
                     }
                 }
 
                 CartoonButton(
-                    text = if (selectedAllInSession.isNotEmpty()) {
-                        "开始拆箱恢复 (${selectedAllInSession.size})"
+                    text = if (selectedInScope.isNotEmpty()) {
+                        "开始拆箱恢复 (${selectedInScope.size})"
                     } else {
                         "请先勾选至少一个归档"
                     },
                     leadingIcon = Icons.Rounded.Restore,
-                    enabled = selectedAllInSession.isNotEmpty(),
-                    containerColor = CrateColors.AcrylicMint,
-                    contentColor = CrateColors.InkOutline,
+                    enabled = selectedInScope.isNotEmpty(),
+                    containerColor = if (isMd3) scheme.primary else CrateColors.AcrylicMint,
+                    contentColor = if (isMd3) scheme.onPrimary else CrateColors.InkOutline,
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        val hasRootPrivate = selectedAllInSession.any {
+                        val hasRootPrivate = selectedInScope.any {
                             !it.isExtendedData && (it.backupMode == BackupMode.ROOT || it.includesPrivateData)
                         }
                         if (hasRootPrivate) {
@@ -1231,11 +1436,13 @@ fun RestoreSelectionScreen(
  *
  * @param text 标题文案。
  * @param color 标题文字颜色。
+ * @param modifier 外部布局修饰符。
  */
 @Composable
 private fun RestoreSectionTitle(
     text: String,
-    color: Color
+    color: Color,
+    modifier: Modifier = Modifier
 ) {
     Text(
         text = text,
@@ -1243,7 +1450,7 @@ private fun RestoreSectionTitle(
             color = color,
             fontWeight = FontWeight.ExtraBold
         ),
-        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+        modifier = modifier.padding(top = 4.dp, bottom = 2.dp)
     )
 }
 
@@ -1251,16 +1458,23 @@ private fun RestoreSectionTitle(
  * 展示单条备份失败记录的错误提示卡片。
  *
  * @param failure 备份失败记录元数据。
+ * @param modifier 外部布局修饰符。
  */
 @Composable
-private fun RestoreFailureCard(failure: BackupFailureRecord) {
+private fun RestoreFailureCard(
+    failure: BackupFailureRecord,
+    modifier: Modifier = Modifier
+) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val shape = RoundedCornerShape(16.dp)
+    val sanitizedReason = remember(failure.reason) {
+        BackupFailureDetails.sanitizeFailureReason(failure.reason)
+    }
 
     Surface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = scheme.errorContainer.copy(alpha = 0.52f),
         border = if (isMd3) null else BorderStroke(1.5.dp, semantics.borderColor)
@@ -1289,7 +1503,7 @@ private fun RestoreFailureCard(failure: BackupFailureRecord) {
                     color = scheme.onErrorContainer.copy(alpha = 0.82f)
                 )
                 Text(
-                    text = "失败原因：${failure.reason}",
+                    text = "失败原因：$sanitizedReason",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onErrorContainer
                 )
@@ -1310,11 +1524,14 @@ private fun RestoreFailureCard(failure: BackupFailureRecord) {
  *
  * 性能优化设计：
  * - 不使用带按压弹簧动画订阅的 `CartoonCard(onClick = ...)`，避免每次滚动回收重建动画状态；
+ * - 仅对背景/描边色与勾选/锁图标使用轻量状态过渡动画，保持高帧率；
  * - 不使用多遍测量的 `FlowRow`，改为单行副标题 + 最多 3 枚扁平微徽章的单遍 `Row`；
  * - 底部快捷操作栏采用轻量 `RestoreInlineActionChip`，减少嵌套 `Surface` 节点数量。
  *
  * @param rowModel 预计算的不可变行展示模型。
  * @param selected 当前行是否已勾选待恢复。
+ * @param reducedMotion 是否开启减弱动效。
+ * @param modifier 外部布局修饰符（供列表项重排动画透传）。
  * @param onToggle 切换勾选状态回调。
  * @param onBrowse 打开归档内部文件浏览器回调。
  * @param onEditNote 打开备注编辑弹窗回调。
@@ -1324,6 +1541,8 @@ private fun RestoreFailureCard(failure: BackupFailureRecord) {
 private fun RestoreArchiveRowCard(
     rowModel: RestoreArchiveRowModel,
     selected: Boolean,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
     onToggle: () -> Unit,
     onBrowse: () -> Unit,
     onEditNote: () -> Unit,
@@ -1333,23 +1552,38 @@ private fun RestoreArchiveRowCard(
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val cardShape = RoundedCornerShape(if (isMd3) 18.dp else 16.dp)
-    val bgColor = if (selected) {
-        semantics.successContainer.copy(alpha = if (isMd3) 0.55f else 0.72f)
-    } else {
-        scheme.surfaceContainerLow
-    }
-    val borderStroke = when {
-        isMd3 && selected -> BorderStroke(1.5.dp, scheme.primary.copy(alpha = 0.65f))
-        isMd3 -> BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.45f))
-        else -> BorderStroke(1.8.dp, if (selected) scheme.primary else semantics.borderColor)
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) {
+            semantics.successContainer.copy(alpha = if (isMd3) 0.55f else 0.72f)
+        } else {
+            scheme.surfaceContainerLow
+        },
+        animationSpec = colorSpec,
+        label = "restoreRowBg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            isMd3 && selected -> scheme.primary.copy(alpha = 0.65f)
+            isMd3 -> scheme.outlineVariant.copy(alpha = 0.45f)
+            selected -> scheme.primary
+            else -> semantics.borderColor
+        },
+        animationSpec = colorSpec,
+        label = "restoreRowBorder"
+    )
+    val borderWidth = when {
+        isMd3 && selected -> 1.5.dp
+        isMd3 -> 1.dp
+        else -> 1.8.dp
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(cardShape)
             .background(bgColor, cardShape)
-            .border(borderStroke, cardShape)
+            .border(BorderStroke(borderWidth, borderColor), cardShape)
             .clickable(onClick = onToggle)
             .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
@@ -1460,7 +1694,7 @@ private fun RestoreArchiveRowCard(
                             fontWeight = FontWeight.ExtraBold
                         )
                     )
-                    RestoreSelectionCheckbox(checked = selected)
+                    RestoreSelectionCheckbox(checked = selected, reducedMotion = reducedMotion)
                 }
             }
 
@@ -1479,18 +1713,21 @@ private fun RestoreArchiveRowCard(
                     text = "浏览内容",
                     icon = Icons.Rounded.FolderOpen,
                     highlighted = false,
+                    reducedMotion = reducedMotion,
                     onClick = onBrowse
                 )
                 RestoreInlineActionChip(
                     text = if (rowModel.hasNote) "改备注" else "备注",
                     icon = Icons.Rounded.EditNote,
                     highlighted = rowModel.hasNote,
+                    reducedMotion = reducedMotion,
                     onClick = onEditNote
                 )
                 RestoreInlineActionChip(
                     text = if (rowModel.isLocked) "已锁定" else "锁定",
                     icon = if (rowModel.isLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
                     highlighted = rowModel.isLocked,
+                    reducedMotion = reducedMotion,
                     onClick = onToggleLock
                 )
             }
@@ -1504,6 +1741,7 @@ private fun RestoreArchiveRowCard(
  * @param text 按钮短文案。
  * @param icon 前置矢量图标。
  * @param highlighted 是否使用强调高亮底色。
+ * @param reducedMotion 是否开启减弱动效。
  * @param onClick 点击回调。
  */
 @Composable
@@ -1511,13 +1749,23 @@ private fun RestoreInlineActionChip(
     text: String,
     icon: ImageVector,
     highlighted: Boolean,
+    reducedMotion: Boolean,
     onClick: () -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val shape = RoundedCornerShape(9.dp)
-    val bg = if (highlighted) semantics.accentContainer else scheme.surfaceContainerHigh
-    val fg = if (highlighted) semantics.onAccentContainer else scheme.onSurface
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+    val bg by animateColorAsState(
+        targetValue = if (highlighted) semantics.accentContainer else scheme.surfaceContainerHigh,
+        animationSpec = colorSpec,
+        label = "inlineActionBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (highlighted) semantics.onAccentContainer else scheme.onSurface,
+        animationSpec = colorSpec,
+        label = "inlineActionFg"
+    )
 
     Row(
         modifier = Modifier
@@ -1528,20 +1776,32 @@ private fun RestoreInlineActionChip(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = fg,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(
-                color = fg,
-                fontWeight = FontWeight.Bold
-            ),
-            maxLines = 1
-        )
+        AnimatedContent(
+            targetState = icon,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+            label = "inlineActionIcon"
+        ) { targetIcon ->
+            Icon(
+                imageVector = targetIcon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(13.dp)
+            )
+        }
+        AnimatedContent(
+            targetState = text,
+            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+            label = "inlineActionText"
+        ) { targetText ->
+            Text(
+                text = targetText,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = fg,
+                    fontWeight = FontWeight.Bold
+                ),
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -1549,30 +1809,51 @@ private fun RestoreInlineActionChip(
  * 恢复页顶部全选按钮与列表行共用的勾选方框。
  *
  * @param checked 是否已选中。
+ * @param reducedMotion 是否开启减弱动效。
  */
 @Composable
-private fun RestoreSelectionCheckbox(checked: Boolean) {
+private fun RestoreSelectionCheckbox(
+    checked: Boolean,
+    reducedMotion: Boolean
+) {
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val boxShape = RoundedCornerShape(8.dp)
+    val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
+    val checkedBg = if (isMd3) scheme.primary else CrateColors.AcrylicMint
+    val checkedFg = if (isMd3) scheme.onPrimary else CrateColors.InkOutline
+    val boxBg by animateColorAsState(
+        targetValue = if (checked) checkedBg else scheme.background,
+        animationSpec = colorSpec,
+        label = "restoreCheckboxBg"
+    )
+    val boxBorder by animateColorAsState(
+        targetValue = if (checked) scheme.primary else semantics.borderColor,
+        animationSpec = colorSpec,
+        label = "restoreCheckboxBorder"
+    )
     Box(
         modifier = Modifier
             .size(24.dp)
             .clip(boxShape)
-            .background(if (checked) CrateColors.AcrylicMint else scheme.background)
+            .background(boxBg)
             .border(
                 width = if (isMd3) 1.5.dp else 2.dp,
-                color = if (checked) scheme.primary else semantics.borderColor,
+                color = boxBorder,
                 shape = boxShape
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (checked) {
+        AnimatedVisibility(
+            visible = checked,
+            enter = MotionTokens.badgePopEnter(reducedMotion),
+            exit = MotionTokens.badgePopExit(reducedMotion)
+        ) {
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = "已勾选恢复",
-                tint = CrateColors.InkOutline,
+                tint = checkedFg,
                 modifier = Modifier.size(16.dp)
             )
         }

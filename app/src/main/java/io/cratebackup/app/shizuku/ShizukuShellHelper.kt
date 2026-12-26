@@ -8,9 +8,11 @@ import io.cratebackup.app.data.ShellCommandResult
 import java.io.File
 import java.lang.reflect.Method
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
@@ -184,9 +186,17 @@ open class ShizukuShellHelper {
                     }.getOrDefault("")
                 }
 
-                val finished = activeProcess.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+                var finished = false
+                while (!finished) {
+                    ensureActive()
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                    if (remainingMs <= 0L) break
+                    finished = activeProcess.waitFor(minOf(remainingMs, PROCESS_POLL_INTERVAL_MS), TimeUnit.MILLISECONDS)
+                }
+
                 if (!finished) {
-                    runCatching { activeProcess.destroyForcibly() }
+                    forceCloseProcess(activeProcess)
                     stdoutDeferred.cancel()
                     stderrDeferred.cancel()
                     return@coroutineScope ShellCommandResult(
@@ -206,8 +216,11 @@ open class ShizukuShellHelper {
                     timedOut = false
                 )
             }
+        } catch (ce: CancellationException) {
+            process?.let(::forceCloseProcess)
+            throw ce
         } catch (t: Throwable) {
-            runCatching { process?.destroyForcibly() }
+            process?.let(::forceCloseProcess)
             Log.w(TAG, "Shizuku 命令执行异常: ${t.javaClass.simpleName}")
             ShellCommandResult(
                 exitCode = -1,
@@ -216,6 +229,18 @@ open class ShizukuShellHelper {
                 timedOut = false
             )
         }
+    }
+
+    /**
+     * 强制销毁远程 Shizuku 进程并立即关闭三条管道流，防止孙进程继承管道导致阻塞读取无法退出。
+     *
+     * @param process 待回收的远程 [Process] 实例。
+     */
+    private fun forceCloseProcess(process: Process) {
+        runCatching { process.destroyForcibly() }
+        runCatching { process.inputStream.close() }
+        runCatching { process.errorStream.close() }
+        runCatching { process.outputStream.close() }
     }
 
     /**
@@ -282,8 +307,7 @@ open class ShizukuShellHelper {
     /**
      * 通过 Shizuku 免 Root 暂存目标应用的外部存储目录（`Android/data/<pkg>`、`Android/obb/<pkg>` 及 `Android/media/<pkg>`）。
      *
-     * 自动排除 `Android/data/<pkg>/cache` 与 `code_cache`，并将暂存后的目录权限放开为可读，
-     * 以便当前应用进程交由 Rust 原生引擎打包。
+     * 自动排除 `Android/data/<pkg>/cache` 与 `code_cache`，仅授予属主读写执行权限（避免 `a+rX` 导致私有数据全局可读）。
      *
      * @param packageName 目标应用包名（严格校验格式防止命令注入）。
      * @param stagingRoot 本次应用的临时暂存根目录（内部生成 `external_data`、`external_obb`、`external_media`）。
@@ -359,6 +383,8 @@ open class ShizukuShellHelper {
     /**
      * 暂存单个外部存储子目录的内部实现。
      *
+     * 严禁以 `|| true` 吞没 `cp -a` 错误：复制失败时立即清理半成品目录并返回 `false`。
+     *
      * @param srcPath 源外部目录路径。
      * @param destDir 目标暂存目录。
      * @param excludeCache 是否排除 `cache` 与 `code_cache`。
@@ -372,15 +398,23 @@ open class ShizukuShellHelper {
         val qSrc = RootShellHelper.quoteShellArg(srcPath)
         val qDst = RootShellHelper.quoteShellArg(destDir.absolutePath)
         val pruneCache = if (excludeCache) {
-            " && rm -rf $qDst/cache $qDst/code_cache"
+            "rm -rf $qDst/cache $qDst/code_cache; "
         } else {
             ""
         }
-        val script = "if [ -d $qSrc ]; then " +
-            "rm -rf $qDst && mkdir -p $qDst && cp -a $qSrc/. $qDst/ 2>/dev/null || true" +
-            "$pruneCache && chmod -R a+rX $qDst 2>/dev/null || true; fi"
+        // 使用 u+rwX 替代 a+rX 防止暂存的私有数据变为全局可读，并通过显式 exit 保留 cp 失败状态。
+        val script = "if [ ! -d $qSrc ]; then exit 0; fi; " +
+            "rm -rf $qDst || exit 11; " +
+            "mkdir -p $qDst || exit 12; " +
+            "cp -a $qSrc/. $qDst/ || exit 13; " +
+            "${pruneCache}chmod -R u+rwX $qDst 2>/dev/null || true"
 
-        execShizukuCommand(script, timeoutMs = 120_000L)
+        val result = execShizukuCommand(script, timeoutMs = 120_000L)
+        if (!result.isSuccess) {
+            Log.w(TAG, "Shizuku 暂存外部目录失败: code=${result.exitCode} timedOut=${result.timedOut}")
+            runCatching { destDir.deleteRecursively() }
+            return false
+        }
         return destDir.exists() && (destDir.listFiles()?.isNotEmpty() == true)
     }
 
@@ -417,6 +451,9 @@ open class ShizukuShellHelper {
 
     companion object {
         private const val TAG = "CrateBackup.Shizuku"
+
+        /** 进程退出状态轮询间隔（毫秒），保证协程取消能迅速中断等待。 */
+        private const val PROCESS_POLL_INTERVAL_MS = 200L
 
         /**
          * 默认 Shizuku 权限申请请求码。

@@ -46,10 +46,14 @@ class LanDiscoveryManager(
         }.getOrNull()
 
     private val discoveredByEndpoint = LinkedHashMap<String, LanPeer>()
+    /** 记录完整 NSD 服务名（含 `#xxxx` 后缀）到 `host:port` 键的映射，确保离线回调精确移除对应设备。 */
+    private val nsdEndpointByServiceName = HashMap<String, String>()
     private val resolveQueue = ArrayDeque<NsdServiceInfo>()
     private val lock = Any()
 
+    @Volatile
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var registeredServiceName: String? = null
     private var localSelfIp: String = ""
@@ -59,6 +63,7 @@ class LanDiscoveryManager(
     private var multicastLockHolders: Int = 0
     private var wifiPerfLock: WifiManager.WifiLock? = null
     private var wifiPerfLockHolders: Int = 0
+    @Volatile
     private var onPeersCallback: ((List<LanPeer>) -> Unit)? = null
 
     /**
@@ -87,7 +92,6 @@ class LanDiscoveryManager(
             Log.w(TAG, "系统 NsdManager 不可用，仅使用 UDP 发现")
             return
         }
-        onPeersCallback = onPeersUpdated
         acquireMulticastLock()
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
@@ -98,30 +102,28 @@ class LanDiscoveryManager(
                 if (!serviceInfo.serviceType.contains("cratebackup", ignoreCase = true)) {
                     return
                 }
+                val isActive = synchronized(lock) { discoveryListener === this }
+                if (!isActive) return
                 val selfName = synchronized(lock) { registeredServiceName }
                 if (!selfName.isNullOrBlank() && serviceInfo.serviceName == selfName) {
                     return
                 }
                 Log.d(TAG, "NSD 发现候选服务: ${serviceInfo.serviceName} (${serviceInfo.serviceType})")
-                enqueueResolve(manager, serviceInfo)
+                enqueueResolve(manager, this, serviceInfo)
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
                 Log.d(TAG, "NSD 服务离线: ${serviceInfo.serviceName}")
-                val removedSnapshot = synchronized(lock) {
-                    val iter = discoveredByEndpoint.entries.iterator()
-                    var changed = false
-                    while (iter.hasNext()) {
-                        val entry = iter.next()
-                        if (entry.value.source == "NSD" && entry.value.deviceName == serviceInfo.serviceName) {
-                            iter.remove()
-                            changed = true
-                        }
-                    }
-                    if (changed) discoveredByEndpoint.values.toList() else null
+                val lostName = serviceInfo.serviceName.orEmpty()
+                val update = synchronized(lock) {
+                    if (discoveryListener !== this) return@synchronized null
+                    // 同步剔除尚未解析完成的同名候选，避免已离线设备稍后被回填。
+                    resolveQueue.removeAll { it.serviceName == lostName }
+                    val changed = removeLostNsdPeerLocked(lostName)
+                    if (changed) onPeersCallback to discoveredByEndpoint.values.toList() else null
                 }
-                if (removedSnapshot != null) {
-                    onPeersCallback?.invoke(removedSnapshot)
+                update?.let { (callback, snapshot) ->
+                    callback?.invoke(snapshot)
                 }
             }
 
@@ -131,15 +133,47 @@ class LanDiscoveryManager(
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.w(TAG, "NSD 启动发现失败: type=$serviceType, errorCode=$errorCode")
-                stopNsdDiscovery()
+                // 仅当失败回调属于当前活跃监听器时清理并释放锁，避免误释放新会话的组播锁。
+                val shouldRelease = synchronized(lock) {
+                    if (discoveryListener === this) {
+                        discoveryListener = null
+                        onPeersCallback = null
+                        resolveQueue.clear()
+                        isResolving = false
+                        nsdEndpointByServiceName.clear()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) {
+                    releaseMulticastLock()
+                }
             }
 
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.w(TAG, "NSD 停止发现失败: type=$serviceType, errorCode=$errorCode")
-                stopNsdDiscovery()
+                val shouldRelease = synchronized(lock) {
+                    if (discoveryListener === this) {
+                        discoveryListener = null
+                        onPeersCallback = null
+                        resolveQueue.clear()
+                        isResolving = false
+                        nsdEndpointByServiceName.clear()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) {
+                    releaseMulticastLock()
+                }
             }
         }
-        discoveryListener = listener
+        synchronized(lock) {
+            onPeersCallback = onPeersUpdated
+            discoveryListener = listener
+        }
         runCatching {
             manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
         }.onFailure { err ->
@@ -152,10 +186,16 @@ class LanDiscoveryManager(
      * 将待解析的 NSD 服务加入串行队列，避免并发调用 `resolveService` 报错。
      *
      * @param manager 系统 [NsdManager]。
+     * @param listener 发起本次发现会话的监听器实例，用于拦截过期会话回调。
      * @param serviceInfo 待解析服务描述。
      */
-    private fun enqueueResolve(manager: NsdManager, serviceInfo: NsdServiceInfo) {
+    private fun enqueueResolve(
+        manager: NsdManager,
+        listener: NsdManager.DiscoveryListener,
+        serviceInfo: NsdServiceInfo
+    ) {
         val shouldStart = synchronized(lock) {
+            if (discoveryListener !== listener) return@synchronized false
             if (resolveQueue.none { it.serviceName == serviceInfo.serviceName }) {
                 resolveQueue.addLast(serviceInfo)
             }
@@ -167,7 +207,7 @@ class LanDiscoveryManager(
             }
         }
         if (shouldStart) {
-            resolveNext(manager)
+            resolveNext(manager, listener)
         }
     }
 
@@ -175,9 +215,13 @@ class LanDiscoveryManager(
      * 从队列取出下一个 NSD 服务并执行解析；回调无论成功或失败均继续驱动后续条目。
      *
      * @param manager 系统 [NsdManager]。
+     * @param listener 发起本次发现会话的监听器实例，若会话已被停止或替换则不再派发。
      */
-    private fun resolveNext(manager: NsdManager) {
+    private fun resolveNext(manager: NsdManager, listener: NsdManager.DiscoveryListener) {
         val next = synchronized(lock) {
+            if (discoveryListener !== listener) {
+                return@synchronized null
+            }
             if (resolveQueue.isEmpty()) {
                 isResolving = false
                 null
@@ -191,33 +235,41 @@ class LanDiscoveryManager(
             manager.resolveService(next, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     Log.w(TAG, "NSD 解析失败: name=${serviceInfo.serviceName}, errorCode=$errorCode")
-                    resolveNext(manager)
+                    resolveNext(manager, listener)
                 }
 
                 override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    if (synchronized(lock) { discoveryListener !== listener }) return
                     @Suppress("DEPRECATION")
                     val host = resolved.host?.hostAddress?.trim().orEmpty()
                     val port = resolved.port
-                    Log.d(TAG, "NSD 解析成功: name=${resolved.serviceName}, endpoint=$host:$port")
-                    if (host.isNotBlank() && port > 0 && !isSelfPeer(host, port, resolved.serviceName)) {
-                        val displayName = resolved.serviceName
-                            .substringBefore(NAME_SUFFIX_SEPARATOR)
-                            .ifBlank { resolved.serviceName.ifBlank { host } }
+                    val rawServiceName = resolved.serviceName.orEmpty()
+                    Log.d(TAG, "NSD 解析成功: name=$rawServiceName, endpoint=$host:$port")
+                    if (host.isNotBlank() && port > 0 && !isSelfPeer(host, port, rawServiceName)) {
+                        val displayName = extractNsdDisplayName(rawServiceName, host)
                         val peer = LanPeer(
                             deviceName = displayName,
                             host = host,
                             port = port,
                             source = "NSD"
                         )
-                        val snapshot = mergePeers(listOf(peer))
-                        onPeersCallback?.invoke(snapshot)
+                        val update = synchronized(lock) {
+                            if (discoveryListener !== listener) return@synchronized null
+                            if (rawServiceName.isNotBlank()) {
+                                nsdEndpointByServiceName[rawServiceName] = "$host:$port"
+                            }
+                            onPeersCallback to mergePeersLocked(listOf(peer))
+                        }
+                        update?.let { (callback, snapshot) ->
+                            callback?.invoke(snapshot)
+                        }
                     }
-                    resolveNext(manager)
+                    resolveNext(manager, listener)
                 }
             })
         }.onFailure { err ->
             Log.w(TAG, "调用 NsdManager.resolveService 异常: ${err.javaClass.simpleName}: ${err.message}")
-            resolveNext(manager)
+            resolveNext(manager, listener)
         }
     }
 
@@ -225,12 +277,14 @@ class LanDiscoveryManager(
      * 停止 NSD 服务发现、清空解析队列并释放对应的组播锁引用。
      */
     fun stopNsdDiscovery() {
-        val listener = discoveryListener ?: return
-        discoveryListener = null
-        onPeersCallback = null
-        synchronized(lock) {
+        val listener = synchronized(lock) {
+            val current = discoveryListener ?: return
+            discoveryListener = null
+            onPeersCallback = null
             resolveQueue.clear()
             isResolving = false
+            nsdEndpointByServiceName.clear()
+            current
         }
         runCatching { nsdManager?.stopServiceDiscovery(listener) }
         releaseMulticastLock()
@@ -259,13 +313,28 @@ class LanDiscoveryManager(
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {
                 synchronized(lock) {
-                    registeredServiceName = info.serviceName
+                    if (registrationListener === this) {
+                        registeredServiceName = info.serviceName
+                    }
                 }
                 Log.d(TAG, "NSD 服务注册成功: ${info.serviceName} -> port=$tcpPort")
             }
 
             override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
                 Log.w(TAG, "NSD 服务注册失败: name=${info.serviceName}, errorCode=$errorCode")
+                // 注册失败时系统不会再要求注销，直接原子清理当前监听器引用并归还组播锁。
+                val shouldRelease = synchronized(lock) {
+                    if (registrationListener === this) {
+                        registrationListener = null
+                        registeredServiceName = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRelease) {
+                    releaseMulticastLock()
+                }
             }
 
             override fun onServiceUnregistered(info: NsdServiceInfo) {
@@ -276,7 +345,9 @@ class LanDiscoveryManager(
                 Log.w(TAG, "NSD 服务注销失败: name=${info.serviceName}, errorCode=$errorCode")
             }
         }
-        registrationListener = listener
+        synchronized(lock) {
+            registrationListener = listener
+        }
         runCatching {
             manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, listener)
         }.onFailure { err ->
@@ -289,10 +360,11 @@ class LanDiscoveryManager(
      * 注销已注册的本机 NSD 服务并释放对应的组播锁引用。
      */
     fun unregisterNsdService() {
-        val listener = registrationListener ?: return
-        registrationListener = null
-        synchronized(lock) {
+        val listener = synchronized(lock) {
+            val current = registrationListener ?: return
+            registrationListener = null
             registeredServiceName = null
+            current
         }
         runCatching { nsdManager?.unregisterService(listener) }
         releaseMulticastLock()
@@ -389,8 +461,10 @@ class LanDiscoveryManager(
                         iter.remove()
                     }
                 }
+                nsdEndpointByServiceName.entries.removeAll { it.value !in discoveredByEndpoint }
             } else {
                 discoveredByEndpoint.clear()
+                nsdEndpointByServiceName.clear()
             }
         }
     }
@@ -480,6 +554,7 @@ class LanDiscoveryManager(
             }
             wifiPerfLock = null
             discoveredByEndpoint.clear()
+            nsdEndpointByServiceName.clear()
         }
     }
 
@@ -508,28 +583,69 @@ class LanDiscoveryManager(
      */
     private fun mergePeers(incoming: List<LanPeer>): List<LanPeer> {
         synchronized(lock) {
-            for (peer in incoming) {
-                val key = "${peer.host}:${peer.port}"
-                val existing = discoveredByEndpoint[key]
-                discoveredByEndpoint[key] = if (existing == null) {
-                    peer
-                } else {
-                    val preferredSource = if (existing.source == "二维码" && peer.source != "二维码") {
-                        existing.source
-                    } else {
-                        peer.source
-                    }
-                    peer.copy(
-                        deviceName = peer.deviceName.ifBlank { existing.deviceName },
-                        source = preferredSource,
-                        latencyMs = peer.latencyMs ?: existing.latencyMs,
-                        reachable = peer.reachable ?: existing.reachable,
-                        directConnectSupported = peer.directConnectSupported || existing.directConnectSupported
-                    )
-                }
-            }
-            return discoveredByEndpoint.values.toList()
+            return mergePeersLocked(incoming)
         }
+    }
+
+    /**
+     * 在已持有 [lock] 的前提下将新设备合并进缓存表并返回不可变快照。
+     *
+     * @param incoming 新发现的设备列表。
+     * @return 去重后的设备列表快照。
+     */
+    private fun mergePeersLocked(incoming: List<LanPeer>): List<LanPeer> {
+        for (peer in incoming) {
+            val key = "${peer.host}:${peer.port}"
+            val existing = discoveredByEndpoint[key]
+            discoveredByEndpoint[key] = if (existing == null) {
+                peer
+            } else {
+                val preferredSource = if (existing.source == "二维码" && peer.source != "二维码") {
+                    existing.source
+                } else {
+                    peer.source
+                }
+                peer.copy(
+                    deviceName = peer.deviceName.ifBlank { existing.deviceName },
+                    source = preferredSource,
+                    latencyMs = peer.latencyMs ?: existing.latencyMs,
+                    reachable = peer.reachable ?: existing.reachable,
+                    directConnectSupported = peer.directConnectSupported || existing.directConnectSupported
+                )
+            }
+        }
+        return discoveredByEndpoint.values.toList()
+    }
+
+    /**
+     * 在已持有 [lock] 的前提下移除离线的 NSD 设备，优先使用完整服务名映射以区分同名设备。
+     *
+     * @param lostServiceName `onServiceLost` 回调返回的 NSD 完整服务名。
+     * @return 确实移除了设备条目时返回 `true`。
+     */
+    private fun removeLostNsdPeerLocked(lostServiceName: String): Boolean {
+        val mappedEndpoint = nsdEndpointByServiceName.remove(lostServiceName)
+        if (mappedEndpoint != null) {
+            val stillReferenced = nsdEndpointByServiceName.values.any { it == mappedEndpoint }
+            val existing = discoveredByEndpoint[mappedEndpoint]
+            if (!stillReferenced && existing != null && existing.source == "NSD") {
+                discoveredByEndpoint.remove(mappedEndpoint)
+                return true
+            }
+            return false
+        }
+        // 兜底匹配：仅当无法命中精确服务名映射时，按去后缀展示名回退匹配未被其他服务名占用的唯一条目。
+        val trackedEndpoints = nsdEndpointByServiceName.values.toSet()
+        val candidates = discoveredByEndpoint.entries.filter { (endpoint, peer) ->
+            peer.source == "NSD" &&
+                endpoint !in trackedEndpoints &&
+                matchesNsdServiceName(peer.deviceName, lostServiceName)
+        }
+        if (candidates.size == 1) {
+            discoveredByEndpoint.remove(candidates.first().key)
+            return true
+        }
+        return false
     }
 
     /**
@@ -575,6 +691,31 @@ class LanDiscoveryManager(
         private const val NAME_SUFFIX_SEPARATOR = "#"
         private const val UDP_BEACON_MAGIC = "CBL1_BEACON"
         private const val LAN_UDP_DISCOVERY_PORT = 45871
+
+        /**
+         * 从带防冲突后缀（如 `Device#1234`）的 NSD 服务名中提取面向用户展示的设备名称。
+         *
+         * @param serviceName NSD 原始服务名。
+         * @param fallbackHost 服务名为空或仅含后缀时的兜底主机地址。
+         * @return 规范化后的设备展示名称。
+         */
+        internal fun extractNsdDisplayName(serviceName: String, fallbackHost: String): String =
+            serviceName.substringBefore(NAME_SUFFIX_SEPARATOR)
+                .trim()
+                .ifBlank { serviceName.ifBlank { fallbackHost } }
+
+        /**
+         * 判断展示名是否与 `onServiceLost` 返回的 NSD 服务名（可能含 `#xxxx` 后缀）对应同一名称。
+         *
+         * @param deviceName 缓存条目中的设备展示名。
+         * @param lostServiceName 离线回调中的 NSD 完整服务名。
+         * @return 匹配返回 `true`。
+         */
+        internal fun matchesNsdServiceName(deviceName: String, lostServiceName: String): Boolean {
+            if (deviceName == lostServiceName) return true
+            val normalizedLost = lostServiceName.substringBefore(NAME_SUFFIX_SEPARATOR).trim()
+            return normalizedLost.isNotEmpty() && deviceName == normalizedLost
+        }
 
         /**
          * 判断 IPv4 地址是否属于 RFC 1918 私有局域网网段。

@@ -18,6 +18,7 @@ use crate::archive::{
 use crate::cdc_vault::{read_and_verify_chunk, CdcSnapshot};
 use crate::crypto::{ArchiveHeader, CBK1_MAGIC};
 use crate::error::{CoreError, CoreResult};
+use crate::fs_safe::{read_file_bounded, MAX_CDC_SNAPSHOT_BYTES};
 use crate::incremental::INCREMENTAL_DELTA_ENTRY_PATH;
 
 /// 归档内部单个文件/目录条目描述。
@@ -181,7 +182,11 @@ fn list_cbk1_entries(
 
 /// 从 CDC 快照 JSON 直接列出所有文件与目录条目。
 fn list_cdc_snapshot_entries(snapshot_path: &str) -> CoreResult<ArchiveListResult> {
-    let raw = fs::read(snapshot_path)?;
+    let raw = read_file_bounded(
+        Path::new(snapshot_path),
+        MAX_CDC_SNAPSHOT_BYTES,
+        "CDC snapshot",
+    )?;
     let text = String::from_utf8(raw)?;
     let snap: CdcSnapshot = serde_json::from_str(&text)?;
     let entries = snap
@@ -229,9 +234,9 @@ fn extract_cbk1_entry(
         if raw_path != target_entry {
             continue;
         }
-        if entry.header().entry_type().is_dir() {
+        if !entry.header().entry_type().is_file() {
             return Err(CoreError::InvalidArgument(format!(
-                "requested entry is a directory: {}",
+                "requested entry is not a regular file: {}",
                 target_entry
             )));
         }
@@ -294,7 +299,11 @@ fn extract_cdc_entry(
     target_entry: &str,
     output_path: &str,
 ) -> CoreResult<ArchiveExtractResult> {
-    let raw = fs::read(snapshot_path)?;
+    let raw = read_file_bounded(
+        Path::new(snapshot_path),
+        MAX_CDC_SNAPSHOT_BYTES,
+        "CDC snapshot",
+    )?;
     let text = String::from_utf8(raw)?;
     let snap: CdcSnapshot = serde_json::from_str(&text)?;
 

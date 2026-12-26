@@ -1,5 +1,14 @@
 package io.cratebackup.app.ui.animation
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -18,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -28,15 +38,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +58,8 @@ import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
+import io.cratebackup.app.ui.theme.MotionTokens
+import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
@@ -94,9 +109,20 @@ fun TransferBeamCanvas(
     modifier: Modifier = Modifier
 ) {
     val isActive = isScanning || isConnecting || isTransferring || isReconnecting
+    val isRadarMode = isScanning && !isTransferring && !isConnecting && !isReconnecting
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val scheme = MaterialTheme.colorScheme
     val semantics = LocalCrateSemanticColors.current
+    val reducedMotion = rememberReducedMotionEnabled()
+
+    // 雷达态与传输态使用连续权重交叉淡入淡出，避免两套 2.5D 舞台硬切闪断。
+    val radarBlend by animateFloatAsState(
+        targetValue = if (isRadarMode) 1f else 0f,
+        animationSpec = MotionTokens.floatSpec(MotionTokens.DURATION_EMPHASIZED, reducedMotion),
+        label = "transferRadarBlend"
+    )
+    val transferBlend = 1f - radarBlend
+    val fadeLayerPaint = remember { Paint() }
 
     // 通过 rememberUpdatedState 读取高频变化属性，杜绝进度刷新取消重建 withFrameNanos 造成跳帧。
     val latestSpeed by rememberUpdatedState(speedBytesPerSec)
@@ -108,8 +134,8 @@ fun TransferBeamCanvas(
     var flowPhase by remember { mutableFloatStateOf(0f) }
     var smoothedFlowSpeed by remember { mutableFloatStateOf(0.55f) }
 
-    LaunchedEffect(isActive) {
-        if (!isActive) return@LaunchedEffect
+    LaunchedEffect(isActive, reducedMotion) {
+        if (!isActive || reducedMotion) return@LaunchedEffect
         var lastNanos = 0L
         while (true) {
             withFrameNanos { frameNanos ->
@@ -159,33 +185,60 @@ fun TransferBeamCanvas(
             )
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            if (isScanning && !isTransferring && !isConnecting && !isReconnecting) {
-                drawWorkshopRadarStage(
-                    elapsedSec = clockSec,
-                    primaryColor = primaryColor,
-                    outlineColor = borderColor,
-                    accentColor = semantics.accentContainer
-                )
-            } else {
-                drawWorkshopTransferStage(
-                    elapsedSec = clockSec,
-                    flowPhase = flowPhase,
-                    isConnecting = isConnecting,
-                    isTransferring = isTransferring,
-                    isReceiving = isReceiving,
-                    isReconnecting = isReconnecting,
-                    isFtpMode = isFtpMode,
-                    progressFraction = progressFraction.coerceIn(0f, 1f),
-                    primaryColor = primaryColor,
-                    successColor = semantics.onSuccessContainer,
-                    warningColor = CrateColors.TapeAmber,
-                    outlineColor = borderColor,
-                    dashEffect = dashEffect
-                )
+            // 仅在交叉混合过渡期内启用离屏图层透明混合，稳态时零额外合成开销。
+            val canvasBounds = Rect(Offset.Zero, size)
+            if (radarBlend > 0.005f) {
+                val radarScale = 0.95f + 0.05f * radarBlend
+                withTransform({
+                    scale(scaleX = radarScale, scaleY = radarScale, pivot = center)
+                }) {
+                    if (radarBlend < 0.995f) {
+                        fadeLayerPaint.alpha = radarBlend
+                        drawContext.canvas.saveLayer(canvasBounds, fadeLayerPaint)
+                    }
+                    drawWorkshopRadarStage(
+                        elapsedSec = clockSec,
+                        primaryColor = primaryColor,
+                        outlineColor = borderColor,
+                        accentColor = semantics.accentContainer
+                    )
+                    if (radarBlend < 0.995f) {
+                        drawContext.canvas.restore()
+                    }
+                }
+            }
+            if (transferBlend > 0.005f) {
+                val transferScale = 0.95f + 0.05f * transferBlend
+                withTransform({
+                    scale(scaleX = transferScale, scaleY = transferScale, pivot = center)
+                }) {
+                    if (transferBlend < 0.995f) {
+                        fadeLayerPaint.alpha = transferBlend
+                        drawContext.canvas.saveLayer(canvasBounds, fadeLayerPaint)
+                    }
+                    drawWorkshopTransferStage(
+                        elapsedSec = clockSec,
+                        flowPhase = flowPhase,
+                        isConnecting = isConnecting,
+                        isTransferring = isTransferring,
+                        isReceiving = isReceiving,
+                        isReconnecting = isReconnecting,
+                        isFtpMode = isFtpMode,
+                        progressFraction = progressFraction.coerceIn(0f, 1f),
+                        primaryColor = primaryColor,
+                        successColor = semantics.onSuccessContainer,
+                        warningColor = CrateColors.TapeAmber,
+                        outlineColor = borderColor,
+                        dashEffect = dashEffect
+                    )
+                    if (transferBlend < 0.995f) {
+                        drawContext.canvas.restore()
+                    }
+                }
             }
         }
 
-        // 顶部居中状态与稳定等宽速率胶囊。
+        // 顶部居中状态与稳定等宽速率胶囊（退场期保留末次文案与配色以平滑缩放淡出）。
         val topBadgeText = when {
             isReconnecting -> "正在自动重连 (${reconnectAttempt.coerceAtLeast(1)}/$maxReconnectAttempts)..."
             isConnecting -> "正在建立直连通道..."
@@ -194,27 +247,81 @@ fun TransferBeamCanvas(
             isScanning -> "雷达扫描附近设备中..."
             else -> null
         }
-        if (topBadgeText != null) {
-            val badgeBg = when {
-                isReconnecting -> CrateColors.TapeAmber
-                isConnecting -> CrateColors.AcrylicCyan.copy(alpha = 0.38f)
-                isTransferring -> semantics.accentContainer
-                else -> scheme.secondaryContainer
+        val targetBadgeBg = when {
+            isReconnecting -> CrateColors.TapeAmber
+            isConnecting -> CrateColors.AcrylicCyan.copy(alpha = 0.38f)
+            isTransferring -> semantics.accentContainer
+            isScanning -> scheme.secondaryContainer
+            else -> null
+        }
+        val targetBadgeFg = when {
+            isReconnecting -> CrateColors.InkOutline
+            isConnecting -> scheme.onSurface
+            isTransferring -> semantics.onAccentContainer
+            isScanning -> scheme.onSecondaryContainer
+            else -> null
+        }
+        val targetBadgeDot = when {
+            isReconnecting -> CrateColors.DangerRed
+            isConnecting -> primaryColor
+            isTransferring -> semantics.onSuccessContainer
+            isScanning -> primaryColor
+            else -> null
+        }
+
+        var retainedBadgeText by remember { mutableStateOf("") }
+        var retainedBadgeBg by remember { mutableStateOf(scheme.secondaryContainer) }
+        var retainedBadgeFg by remember { mutableStateOf(scheme.onSecondaryContainer) }
+        var retainedBadgeDot by remember { mutableStateOf(primaryColor) }
+        LaunchedEffect(topBadgeText, targetBadgeBg, targetBadgeFg, targetBadgeDot) {
+            if (topBadgeText != null) {
+                retainedBadgeText = topBadgeText
             }
-            val badgeFg = when {
-                isReconnecting -> CrateColors.InkOutline
-                isConnecting -> scheme.onSurface
-                isTransferring -> semantics.onAccentContainer
-                else -> scheme.onSecondaryContainer
+            if (targetBadgeBg != null) {
+                retainedBadgeBg = targetBadgeBg
             }
+            if (targetBadgeFg != null) {
+                retainedBadgeFg = targetBadgeFg
+            }
+            if (targetBadgeDot != null) {
+                retainedBadgeDot = targetBadgeDot
+            }
+        }
+
+        val animatedBadgeBg by animateColorAsState(
+            targetValue = targetBadgeBg ?: retainedBadgeBg,
+            animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+            label = "transferBadgeBg"
+        )
+        val animatedBadgeFg by animateColorAsState(
+            targetValue = targetBadgeFg ?: retainedBadgeFg,
+            animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+            label = "transferBadgeFg"
+        )
+        val animatedBadgeDot by animateColorAsState(
+            targetValue = targetBadgeDot ?: retainedBadgeDot,
+            animationSpec = MotionTokens.colorSpec(MotionTokens.DURATION_STANDARD, reducedMotion),
+            label = "transferBadgeDot"
+        )
+
+        AnimatedVisibility(
+            visible = topBadgeText != null,
+            enter = MotionTokens.badgePopEnter(reducedMotion),
+            exit = MotionTokens.badgePopExit(reducedMotion),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 10.dp)
+        ) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
                     .widthIn(min = if (isTransferring && speedBytesPerSec > 0L) 116.dp else 0.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(badgeBg)
-                    .border(if (isMd3) 0.5.dp else 1.5.dp, borderColor.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .background(animatedBadgeBg)
+                    .border(
+                        if (isMd3) 0.5.dp else 1.5.dp,
+                        borderColor.copy(alpha = 0.7f),
+                        RoundedCornerShape(12.dp)
+                    )
                     .padding(horizontal = 12.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
@@ -223,40 +330,64 @@ fun TransferBeamCanvas(
                     modifier = Modifier
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(
-                            when {
-                                isReconnecting -> CrateColors.DangerRed
-                                isConnecting -> primaryColor
-                                isTransferring -> semantics.onSuccessContainer
-                                else -> primaryColor
-                            }
-                        )
+                        .background(animatedBadgeDot)
                 )
-                Text(
-                    text = topBadgeText,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        color = badgeFg,
-                        fontWeight = FontWeight.ExtraBold,
-                        fontFeatureSettings = "tnum"
-                    ),
-                    textAlign = TextAlign.Center,
-                    maxLines = 1
-                )
+                AnimatedContent(
+                    targetState = topBadgeText ?: retainedBadgeText,
+                    transitionSpec = {
+                        MotionTokens.metricTickerSpec(forward = true, reducedMotion = reducedMotion)
+                    },
+                    label = "transferBadgeText"
+                ) { badgeLabel ->
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            color = animatedBadgeFg,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1
+                    )
+                }
             }
         }
 
-        // 左右端点设备名标签（连接/传输/重连/待机态展示）。
-        if (!isScanning || isTransferring || isConnecting || isReconnecting) {
+        // 左右端点设备名标签（与传输舞台淡入淡出同步，避免切离雷达态时硬切闪烁）。
+        val labelEnter = if (reducedMotion) {
+            EnterTransition.None
+        } else {
+            fadeIn(tween(MotionTokens.DURATION_STANDARD, easing = MotionTokens.SmoothMd3Easing))
+        }
+        val labelExit = if (reducedMotion) {
+            ExitTransition.None
+        } else {
+            fadeOut(tween(MotionTokens.DURATION_FAST, easing = MotionTokens.SmoothMd3Easing))
+        }
+        AnimatedVisibility(
+            visible = !isRadarMode,
+            enter = labelEnter,
+            exit = labelExit,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 16.dp, bottom = 9.dp)
+        ) {
             Text(
                 text = "本机工坊",
                 style = MaterialTheme.typography.labelSmall.copy(
                     color = scheme.onSurfaceVariant,
                     fontWeight = FontWeight.ExtraBold
-                ),
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 16.dp, bottom = 9.dp)
+                )
             )
+        }
+        AnimatedVisibility(
+            visible = !isRadarMode,
+            enter = labelEnter,
+            exit = labelExit,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 16.dp, bottom = 9.dp)
+        ) {
             Text(
                 text = when {
                     isFtpMode -> "远程云仓"
@@ -268,10 +399,7 @@ fun TransferBeamCanvas(
                     fontWeight = FontWeight.ExtraBold
                 ),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = 9.dp)
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

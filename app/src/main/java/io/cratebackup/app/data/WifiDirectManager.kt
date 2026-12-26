@@ -5,7 +5,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.net.NetworkInfo
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -13,10 +12,13 @@ import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import io.cratebackup.app.domain.WifiDirectPeer
 import io.cratebackup.app.service.RuntimePermissionHelper
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 可选 Wi-Fi Direct（P2P）点对点直连通道管理器（默认不开启）。
@@ -45,6 +47,8 @@ class WifiDirectManager(
     private var channel: WifiP2pManager.Channel? = null
     private var receiver: BroadcastReceiver? = null
     private var isInitialized = false
+    /** 通道代次标记，防止旧通道异步关闭回调覆盖新会话状态。 */
+    private var channelGeneration = 0
 
     private var connected = false
     private var isGroupOwner = false
@@ -83,8 +87,10 @@ class WifiDirectManager(
             updateState(connected = false, status = "系统 Wi-Fi Direct 服务不可用")
             return false
         }
+        val generation = ++channelGeneration
         val ch = runCatching {
             manager.initialize(context.applicationContext, Looper.getMainLooper()) {
+                if (channelGeneration != generation) return@initialize
                 Log.w(TAG, "Wi-Fi Direct 通道断开")
                 updateState(connected = false, isOwner = false, ownerIp = "", status = "直连通道已断开")
             }
@@ -120,17 +126,8 @@ class WifiDirectManager(
                     }
 
                     WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                        @Suppress("DEPRECATION")
-                        val networkInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO, NetworkInfo::class.java)
-                        } else {
-                            intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO)
-                        }
-                        if (networkInfo?.isConnected == true) {
-                            requestConnectionInfo()
-                        } else {
-                            requestConnectionInfo()
-                        }
+                        // 无论广播携带何种连接状态，统一查询最新 WifiP2pInfo 以避免依赖已废弃的 NetworkInfo。
+                        requestConnectionInfo()
                     }
                 }
             }
@@ -247,18 +244,15 @@ class WifiDirectManager(
 
     /**
      * 断开当前直连组、停止扫描并注销全部系统广播监听，避免资源泄漏。
+     *
+     * 等待 `stopPeerDiscovery` 与 `removeGroup` 异步回调均结束后再关闭 [WifiP2pManager.Channel]，
+     * 并设置超时兜底以确保框架未触发回调时也不会泄漏通道。
      */
     @SuppressLint("MissingPermission")
     fun stopAndRelease() {
+        channelGeneration++
         val mgr = p2pManager
         val ch = channel
-        if (mgr != null && ch != null) {
-            runCatching { mgr.stopPeerDiscovery(ch, null) }
-            runCatching { mgr.removeGroup(ch, null) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                runCatching { ch.close() }
-            }
-        }
         receiver?.let { br ->
             runCatching { context.applicationContext.unregisterReceiver(br) }
         }
@@ -266,6 +260,9 @@ class WifiDirectManager(
         p2pManager = null
         channel = null
         isInitialized = false
+        if (mgr != null && ch != null) {
+            closeChannelAfterPendingOps(mgr, ch)
+        }
         updateState(
             connected = false,
             isOwner = false,
@@ -273,6 +270,38 @@ class WifiDirectManager(
             status = "直连通道已关闭",
             peerList = emptyList()
         )
+    }
+
+    /**
+     * 先下发停止扫描与移除直连组指令，待两者异步回调完成（或超时）后再关闭 P2P 通道。
+     *
+     * @param mgr 系统 [WifiP2pManager] 实例。
+     * @param ch 待关闭的 [WifiP2pManager.Channel] 实例。
+     */
+    @SuppressLint("MissingPermission")
+    private fun closeChannelAfterPendingOps(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        val pendingOps = AtomicInteger(2)
+        val closed = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        val closeOnce = {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && closed.compareAndSet(false, true)) {
+                runCatching { ch.close() }
+            }
+        }
+        val timeoutRunnable = Runnable { closeOnce() }
+        val onOpDone = {
+            if (pendingOps.decrementAndGet() == 0) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                closeOnce()
+            }
+        }
+        val listener = object : WifiP2pManager.ActionListener {
+            override fun onSuccess() = onOpDone()
+            override fun onFailure(reason: Int) = onOpDone()
+        }
+        mainHandler.postDelayed(timeoutRunnable, CHANNEL_CLOSE_TIMEOUT_MS)
+        runCatching { mgr.stopPeerDiscovery(ch, listener) }.onFailure { onOpDone() }
+        runCatching { mgr.removeGroup(ch, listener) }.onFailure { onOpDone() }
     }
 
     /**
@@ -364,6 +393,7 @@ class WifiDirectManager(
 
     private companion object {
         const val TAG = "CrateBackup.P2P"
+        const val CHANNEL_CLOSE_TIMEOUT_MS = 2_000L
 
         /**
          * 将系统 [WifiP2pDevice] 状态码映射为简洁中文标签。

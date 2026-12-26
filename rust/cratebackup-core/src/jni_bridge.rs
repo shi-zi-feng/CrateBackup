@@ -525,7 +525,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let user_s = read_optional_jstring(&mut env, &username)?.unwrap_or_default();
             let pass_s = read_optional_jstring(&mut env, &password)?.unwrap_or_default();
             let dir_s = read_optional_jstring(&mut env, &remote_dir)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(21);
+            let port_u16 = parse_jni_port(port)?;
             ftp_test_connection(&host_s, port_u16, &user_s, &pass_s, &dir_s)
         })();
 
@@ -576,7 +576,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let local_s = read_required_jstring(&mut env, &local_file_path, "localFilePath")?;
             let remote_s = read_required_jstring(&mut env, &remote_file_name, "remoteFileName")?;
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(21);
+            let port_u16 = parse_jni_port(port)?;
 
             if callback.is_null() {
                 let mut noop = NoopProgressCallback;
@@ -643,7 +643,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let remote_s = read_required_jstring(&mut env, &remote_file_name, "remoteFileName")?;
             let out_s = read_required_jstring(&mut env, &local_output_path, "localOutputPath")?;
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(21);
+            let port_u16 = parse_jni_port(port)?;
 
             if callback.is_null() {
                 let mut noop = NoopProgressCallback;
@@ -705,7 +705,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let local_s = read_required_jstring(&mut env, &local_file_path, "localFilePath")?;
             let name_s = read_optional_jstring(&mut env, &display_file_name)?.unwrap_or_default();
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(0);
+            let port_u16 = parse_jni_port(port)?;
 
             if callback.is_null() {
                 let mut noop = NoopProgressCallback;
@@ -762,7 +762,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let pair_s = read_optional_jstring(&mut env, &pairing_code)?.unwrap_or_default();
             let dir_s = read_required_jstring(&mut env, &save_dir, "saveDir")?;
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(bind_port).unwrap_or(0);
+            let port_u16 = parse_jni_port(bind_port)?;
             let timeout_u64 = u64::try_from(timeout_ms.max(100)).unwrap_or(30_000);
 
             if callback.is_null() {
@@ -849,7 +849,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
         let exec = (|| -> CoreResult<LanBroadcastResult> {
             let name_s = read_optional_jstring(&mut env, &device_name)?.unwrap_or_default();
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(tcp_port).unwrap_or(0);
+            let port_u16 = parse_jni_port(tcp_port)?;
             let dur_u64 = u64::try_from(duration_ms.max(200)).unwrap_or(10_000);
             lan_broadcast_beacon(&name_s, port_u16, dur_u64, &cancel_s)
         })();
@@ -1197,7 +1197,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let user_s = read_optional_jstring(&mut env, &username)?.unwrap_or_default();
             let pass_s = read_optional_jstring(&mut env, &password)?.unwrap_or_default();
             let dir_s = read_optional_jstring(&mut env, &remote_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(0);
+            let port_u16 = parse_jni_port(port)?;
             cloud_test_connection(
                 &proto_s,
                 &host_s,
@@ -1266,7 +1266,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let remote_s = read_required_jstring(&mut env, &remote_file_name, "remoteFileName")?;
             let resume_s = read_optional_jstring(&mut env, &resume_state_path)?.unwrap_or_default();
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(0);
+            let port_u16 = parse_jni_port(port)?;
 
             if callback.is_null() {
                 let mut noop = NoopProgressCallback;
@@ -1363,7 +1363,7 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
             let out_s = read_required_jstring(&mut env, &local_output_path, "localOutputPath")?;
             let resume_s = read_optional_jstring(&mut env, &resume_state_path)?.unwrap_or_default();
             let cancel_s = read_optional_jstring(&mut env, &cancel_flag_path)?.unwrap_or_default();
-            let port_u16 = u16::try_from(port).unwrap_or(0);
+            let port_u16 = parse_jni_port(port)?;
 
             if callback.is_null() {
                 let mut noop = NoopProgressCallback;
@@ -1471,6 +1471,19 @@ pub extern "system" fn Java_io_cratebackup_app_nativebridge_RustBackupBridge_nat
     to_jstring_safe(env, &serialize_result(&result))
 }
 
+/// 校验并转换 JNI 传入的端口整数（允许 `0..=65535`，拒绝越界值而非静默回退默认端口）。
+fn parse_jni_port(port: jint) -> CoreResult<u16> {
+    u16::try_from(port)
+        .map_err(|_| CoreError::InvalidArgument(format!("invalid port: {}", port)))
+}
+
+/// 清理挂起的 JVM 异常，避免后续 JNI 调用触发 CheckJNI 中止或未定义行为。
+fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 /// 读取必填的 JNI 字符串参数并转换为 Rust UTF-8 `String`。
 fn read_required_jstring(
     env: &mut JNIEnv<'_>,
@@ -1483,10 +1496,16 @@ fn read_required_jstring(
             field_name
         )));
     }
-    let jstr = env
-        .get_string(value)
-        .map_err(|e| CoreError::InvalidArgument(format!("failed to read {}: {}", field_name, e)))?;
-    Ok(jstr.into())
+    match env.get_string(value) {
+        Ok(jstr) => Ok(jstr.into()),
+        Err(e) => {
+            clear_pending_exception(env);
+            Err(CoreError::InvalidArgument(format!(
+                "failed to read {}: {}",
+                field_name, e
+            )))
+        }
+    }
 }
 
 /// 读取可空的 JNI 字符串参数；若为 `null` 则返回 `Ok(None)`。
@@ -1497,13 +1516,21 @@ fn read_optional_jstring(
     if value.is_null() {
         return Ok(None);
     }
-    let jstr = env
-        .get_string(value)
-        .map_err(|e| CoreError::InvalidArgument(format!("failed to read optional string: {}", e)))?;
-    Ok(Some(jstr.into()))
+    match env.get_string(value) {
+        Ok(jstr) => Ok(Some(jstr.into())),
+        Err(e) => {
+            clear_pending_exception(env);
+            Err(CoreError::InvalidArgument(format!(
+                "failed to read optional string: {}",
+                e
+            )))
+        }
+    }
 }
 
 /// 读取 JNI `String[]` 数组并转换为 `Vec<String>`。
+///
+/// 每轮迭代使用 `with_local_frame` 自动回收局部引用，防止大文件数组触发 JNI 局部引用表溢出。
 fn read_jstring_array(
     env: &mut JNIEnv<'_>,
     array: &JObjectArray<'_>,
@@ -1515,31 +1542,41 @@ fn read_jstring_array(
             field_name
         )));
     }
-    let len = env
-        .get_array_length(array)
-        .map_err(|e| CoreError::InvalidArgument(format!("failed to get {} length: {}", field_name, e)))?;
-    let mut out = Vec::with_capacity(len.max(0) as usize);
-    for idx in 0..len {
-        let elem = env.get_object_array_element(array, idx).map_err(|e| {
-            CoreError::InvalidArgument(format!("failed to read {}[{}]: {}", field_name, idx, e))
-        })?;
-        if elem.is_null() {
+    let len = match env.get_array_length(array) {
+        Ok(n) => n,
+        Err(e) => {
+            clear_pending_exception(env);
             return Err(CoreError::InvalidArgument(format!(
-                "{}[{}] must not be null",
-                field_name, idx
+                "failed to get {} length: {}",
+                field_name, e
             )));
         }
-        let jstr = JString::from(elem);
-        let text: String = env
-            .get_string(&jstr)
-            .map_err(|e| {
-                CoreError::InvalidArgument(format!(
-                    "failed to decode {}[{}]: {}",
+    };
+    let mut out = Vec::with_capacity(len.max(0) as usize);
+    for idx in 0..len {
+        let item_res = env.with_local_frame(8, |env| -> jni::errors::Result<CoreResult<String>> {
+            let elem = env.get_object_array_element(array, idx)?;
+            if elem.is_null() {
+                return Ok(Err(CoreError::InvalidArgument(format!(
+                    "{}[{}] must not be null",
+                    field_name, idx
+                ))));
+            }
+            let jstr = JString::from(elem);
+            let text: String = env.get_string(&jstr)?.into();
+            Ok(Ok(text))
+        });
+        match item_res {
+            Ok(Ok(text)) => out.push(text),
+            Ok(Err(err)) => return Err(err),
+            Err(e) => {
+                clear_pending_exception(env);
+                return Err(CoreError::InvalidArgument(format!(
+                    "failed to read {}[{}]: {}",
                     field_name, idx, e
-                ))
-            })?
-            .into();
-        out.push(text);
+                )));
+            }
+        }
     }
     Ok(out)
 }
@@ -1552,10 +1589,19 @@ fn serialize_result<T: serde::Serialize>(value: &T) -> String {
     })
 }
 
-/// 安全构造返回给 JVM 的 `jstring`，若分配失败返回空指针而非 panic。
-fn to_jstring_safe(env: JNIEnv<'_>, text: &str) -> jstring {
+/// 安全构造返回给 JVM 的 `jstring`；首次分配失败时清除异常并尝试返回最小兜底 JSON。
+fn to_jstring_safe(mut env: JNIEnv<'_>, text: &str) -> jstring {
     match env.new_string(text) {
         Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            clear_pending_exception(&mut env);
+            match env.new_string("{\"ok\":false,\"error\":\"JNI string allocation failed\"}") {
+                Ok(fallback) => fallback.into_raw(),
+                Err(_) => {
+                    clear_pending_exception(&mut env);
+                    std::ptr::null_mut()
+                }
+            }
+        }
     }
 }
