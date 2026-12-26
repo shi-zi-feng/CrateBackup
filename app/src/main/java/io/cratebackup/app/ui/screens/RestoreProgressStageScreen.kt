@@ -71,6 +71,7 @@ import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
+import io.cratebackup.app.ui.components.RollingCapacityPair
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
@@ -344,9 +345,10 @@ fun RestoreProgressStageScreen(
                         label = "失败数",
                         value = "${restore.failedIds.size}"
                     )
-                    RestoreStatColumn(
+                    RestoreCapacityStatColumn(
                         label = "已恢复 / 总计",
-                        value = "${formatBytes(displayRestored)} / ${formatBytes(displayTotal)}"
+                        restoredBytes = displayRestored,
+                        totalBytes = displayTotal
                     )
                 }
 
@@ -369,21 +371,15 @@ fun RestoreProgressStageScreen(
                         animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
                         label = "restoreStatusColor"
                     )
-                    AnimatedContent(
-                        targetState = displayMessage,
-                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
-                        label = "restoreStatusText"
-                    ) { text ->
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = messageColor,
-                                fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
-                            ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = displayMessage,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = messageColor,
+                            fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 AnimatedContent(
@@ -673,5 +669,27 @@ private fun RestoreStatColumn(
                 )
             )
         }
+    }
+}
+
+/**
+ * 展示恢复容量进度，并让已恢复与任务总容量各自按实际数位滚动。
+ *
+ * @param label 容量指标标题。
+ * @param restoredBytes 当前已恢复字节数。
+ * @param totalBytes 本次恢复任务总字节数。
+ */
+@Composable
+private fun RestoreCapacityStatColumn(
+    label: String,
+    restoredBytes: Long,
+    totalBytes: Long
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+        )
+        RollingCapacityPair(restoredBytes, totalBytes)
     }
 }

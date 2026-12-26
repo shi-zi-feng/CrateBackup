@@ -70,6 +70,7 @@ import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
+import io.cratebackup.app.ui.components.RollingCapacityPair
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
@@ -360,7 +361,8 @@ fun VerifyProgressStageScreen(
                     Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
                         VerifyStatColumn(
                             label = "已校验 / 总计",
-                            value = "${formatBytes(displayVerified)} / ${formatBytes(displayTotal)}"
+                            verifiedBytes = displayVerified,
+                            totalBytes = displayTotal
                         )
                     }
                 }
@@ -381,21 +383,15 @@ fun VerifyProgressStageScreen(
                         animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
                         label = "verifyStatusColor"
                     )
-                    AnimatedContent(
-                        targetState = displayMessage,
-                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
-                        label = "verifyStatusText"
-                    ) { text ->
-                        Text(
-                            text = text,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = messageColor,
-                                fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
-                            ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = displayMessage,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = messageColor,
+                            fontWeight = if (isEngineFinished) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 AnimatedContent(
@@ -628,37 +624,20 @@ private fun VerifyQueueCard(
  * 质检舞台底部单列指标展示组件（数值变化采用垂直滚动过渡）。
  *
  * @param label 指标标题。
- * @param value 指标数值。
+ * @param verifiedBytes 已校验字节数。
+ * @param totalBytes 待校验总字节数。
  */
 @Composable
 private fun VerifyStatColumn(
     label: String,
-    value: String
+    verifiedBytes: Long,
+    totalBytes: Long
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
     Column(horizontalAlignment = Alignment.End) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
         )
-        AnimatedContent(
-            targetState = value,
-            transitionSpec = {
-                MotionTokens.metricTickerSpec(
-                    forward = true,
-                    reducedMotion = reducedMotion
-                ).using(SizeTransform(clip = false))
-            },
-            contentAlignment = Alignment.CenterEnd,
-            label = "verifyStatValue"
-        ) { text ->
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            )
-        }
+        RollingCapacityPair(verifiedBytes, totalBytes)
     }
 }

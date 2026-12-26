@@ -103,6 +103,7 @@ import io.cratebackup.app.ui.components.BackupFailureDetailDialog
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
 import io.cratebackup.app.ui.components.CartoonChip
+import io.cratebackup.app.ui.components.RollingCapacityPair
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.components.formatSpeed
 import io.cratebackup.app.ui.theme.CrateColors
@@ -552,7 +553,8 @@ fun BackupProgressStageScreen(
                             "已完成"
                         } else {
                             "0 MB/s"
-                        }
+                        },
+                        animateValue = false
                     )
                     StageMetricColumn(
                         label = "后台进度",
@@ -562,9 +564,10 @@ fun BackupProgressStageScreen(
                             "$backendSucceededCount/$totalCount"
                         }
                     )
-                    StageMetricColumn(
+                    StageCapacityMetricColumn(
                         label = "已处理 / 总计",
-                        value = "${formatBytes(displayProcessedBytes)} / ${formatBytes(displayTotalBytes)}"
+                        processedBytes = displayProcessedBytes,
+                        totalBytes = displayTotalBytes
                     )
                 }
 
@@ -585,25 +588,19 @@ fun BackupProgressStageScreen(
                         animationSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion),
                         label = "backupStatusColor"
                     )
-                    AnimatedContent(
-                        targetState = displayStatusMessage,
-                        transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
-                        label = "backupStatusText"
-                    ) { message ->
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodyMedium.copy(
-                                color = statusColor,
-                                fontWeight = if (active.stage == BackupStage.COMPLETED) {
-                                    FontWeight.Bold
-                                } else {
-                                    FontWeight.Normal
-                                }
-                            ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = displayStatusMessage,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            color = statusColor,
+                            fontWeight = if (active.stage == BackupStage.COMPLETED) {
+                                FontWeight.Bold
+                            } else {
+                                FontWeight.Normal
+                            }
+                        ),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 AnimatedVisibility(
@@ -1095,7 +1092,8 @@ internal fun stageSkipChipExit(reducedMotion: Boolean): ExitTransition = if (red
 @Composable
 private fun StageMetricColumn(
     label: String,
-    value: String
+    value: String,
+    animateValue: Boolean = true
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1110,24 +1108,56 @@ private fun StageMetricColumn(
                 style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
             )
         }
-        AnimatedContent(
-            targetState = value,
-            transitionSpec = {
-                MotionTokens.metricTickerSpec(
-                    forward = true,
-                    reducedMotion = reducedMotion
-                ).using(SizeTransform(clip = false))
-            },
-            contentAlignment = Alignment.Center,
-            label = "stageMetricValue"
-        ) { text ->
+        if (animateValue) {
+            AnimatedContent(
+                targetState = value,
+                transitionSpec = {
+                    MotionTokens.metricTickerSpec(
+                        forward = true,
+                        reducedMotion = reducedMotion
+                    ).using(SizeTransform(clip = false))
+                },
+                contentAlignment = Alignment.Center,
+                label = "stageMetricValue"
+            ) { text ->
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                )
+            }
+        } else {
             Text(
-                text = text,
+                text = value,
                 style = MaterialTheme.typography.labelLarge.copy(
                     color = MaterialTheme.colorScheme.onSurface,
                     fontWeight = FontWeight.ExtraBold
                 )
             )
         }
+    }
+}
+
+/**
+ * 展示备份容量进度，并让已处理与总容量各自按数位滚动。
+ *
+ * @param label 容量指标标题。
+ * @param processedBytes 当前已处理字节数。
+ * @param totalBytes 本次任务总字节数。
+ */
+@Composable
+private fun StageCapacityMetricColumn(
+    label: String,
+    processedBytes: Long,
+    totalBytes: Long
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+        )
+        RollingCapacityPair(processedBytes, totalBytes)
     }
 }
