@@ -1,5 +1,7 @@
 package io.cratebackup.app.extended
 
+import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,9 +36,9 @@ class ExtendedDataBackupServiceSecurityTest {
     }
 
     /**
-     * 验证桌面布局备份脚本收敛权限为 `u+rwX,go-rwx`，恢复脚本先暂存并配置 `EXIT` 回滚且无引号嵌套错误。
+     * 验证桌面布局备份脚本收敛权限为 `u+rwX,go-rwx`，恢复脚本先暂存并配置 `EXIT` 回滚，且标签扫描限制每批路径数。
      *
-     * 回归风险：复制失败前 `rm -rf` 永久抹除桌面数据、未分组 `|| true` 假成功，或单引号路径落入双引号导致路径字面量错误。
+     * 回归风险：复制失败前 `rm -rf` 永久抹除桌面数据、未分组 `|| true` 假成功、参数过长或单引号路径落入双引号导致路径字面量错误。
      */
     @Test
     fun launcherScriptsStageBeforeSwapAndAvoidUnquotedPrecedenceBugs() {
@@ -60,8 +62,8 @@ class ExtendedDataBackupServiceSecurityTest {
         assertFalse(restoreScript.contains("STAGE=\"'"))
         assertFalse(restoreScript.contains("BAK=\"'"))
         assertFalse(restoreScript.contains("rm -rf '/data/user/0/com.example.launcher'/databases"))
-        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/databases -exec restorecon -F {} + 2>/dev/null || true)"))
-        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/shared_prefs -exec restorecon -F {} + 2>/dev/null || true)"))
+        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/databases -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
+        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/shared_prefs -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
     }
 
     /**
@@ -75,5 +77,22 @@ class ExtendedDataBackupServiceSecurityTest {
         assertFalse(ExtendedDataBackupService.isBatchRestoreSuccessful(totalRows = 5, restoredRows = 0))
         assertTrue(ExtendedDataBackupService.isBatchRestoreSuccessful(totalRows = 5, restoredRows = 1))
         assertTrue(ExtendedDataBackupService.isBatchRestoreSuccessful(totalRows = 5, restoredRows = 5))
+    }
+
+    /**
+     * 验证短信归档仅完成校验时必须标记为未恢复，避免批量结果把未写入系统数据库的短信显示为成功。
+     *
+     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
+     */
+    @Test
+    fun smsValidationOnlyIsReportedAsNotRestored() {
+        val archive = File("/backup/extended/sms.json")
+        val result = ExtendedDataBackupService.buildSmsNotRestoredResult(archive, archivedCount = 12)
+
+        assertFalse(result.success)
+        assertEquals(0, result.itemCount)
+        assertEquals(archive.absolutePath, result.filePath)
+        assertTrue(result.message.contains("已校验 12 条短信备份"))
+        assertTrue(result.message.contains("未写入系统短信库"))
     }
 }

@@ -1,7 +1,10 @@
 package io.cratebackup.app.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -390,6 +393,7 @@ private enum class RestoreSelectionListState {
  * - 按 [restoreScope] 自动聚焦并过滤对应类别（全部 / 仅应用 / 仅相册照片与视频 / 仅其他扩展数据），
  *   并在提供 [onApplyScopeSelection] 时自动预选当前范围下的归档条目。
  * - 针对相册媒体与扩展数据提供清晰的目录/类型明细与可选文件夹/子类型快捷过滤。
+ * - 开始恢复前申请已选联系人与通话记录所需的写权限；权限弹窗结束后继续批次，让其他归档仍可正常处理。
  * - 列表项采用预计算不可变 [RestoreArchiveRowModel]、单行扁平布局（移除每行 `FlowRow`）、
  *   无按压动画订阅的轻量卡片容器以及稳定的 `key` 与 `contentType`，确保大列表顺滑不掉帧。
  *
@@ -402,7 +406,7 @@ private enum class RestoreSelectionListState {
  * @param onSelectAll 全选当前批次所有归档回调。
  * @param onClearSelection 清空当前批次勾选回调。
  * @param onRefreshArchives 刷新当前仓库与批次归档回调。
- * @param onConfirmStartRestore 以临时口令与可选文件恢复目录启动批量恢复的回调。
+ * @param onConfirmStartRestore 以临时口令与可选文件恢复目录启动批量恢复的回调；所需运行时写权限请求完成后触发。
  * @param restoreScope 第 2 步选定的恢复范围（默认 [RestoreScope.ALL] 保持向后兼容）。
  * @param onBackToScope 可选的返回第 2 步「选择恢复范围」回调（为空时沿用 [onNavigateBack]）。
  * @param onApplyScopeSelection 可选的按范围批量覆写勾选集合回调（提供后进入页与全选动作精准作用于当前范围）。
@@ -427,6 +431,25 @@ fun RestoreSelectionScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotionEnabled()
+    /** 暂存权限弹窗前的批量恢复参数，仅保存在当前界面内存中，避免把解密口令写入保存状态。 */
+    var pendingRestoreStart by remember { mutableStateOf<Pair<String?, Uri?>?>(null) }
+    /** 先申请联系人/通话记录写入权限，未授权项目仍由恢复服务返回具体权限失败结果。 */
+    val restoreWritePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grantResults ->
+        val pending = pendingRestoreStart
+        pendingRestoreStart = null
+        if (pending != null) {
+            if (grantResults.values.any { !it }) {
+                Toast.makeText(
+                    context,
+                    "部分写入权限未授予，对应联系人或通话记录归档可能无法恢复",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            onConfirmStartRestore(pending.first, pending.second)
+        }
+    }
 
     val activeSession = remember(uiState.backupSessions, uiState.activeRestoreSessionId) {
         uiState.backupSessions.firstOrNull { it.sessionId == uiState.activeRestoreSessionId }
@@ -637,7 +660,23 @@ fun RestoreSelectionScreen(
         if (onApplyScopeSelection != null && uiState.selectedRestoreIds != selectedInScopeIds) {
             onApplyScopeSelection(selectedInScopeIds)
         }
-        onConfirmStartRestore(passphrase, fileRestoreTarget.takeIf { hasFileArchives })
+        val requiredWritePermissions = buildList {
+            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CONTACTS }) {
+                add(Manifest.permission.WRITE_CONTACTS)
+            }
+            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CALL_LOGS }) {
+                add(Manifest.permission.WRITE_CALL_LOG)
+            }
+        }.filter { permission ->
+            context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
+        }
+        val restoreTarget = fileRestoreTarget.takeIf { hasFileArchives }
+        if (requiredWritePermissions.isEmpty()) {
+            onConfirmStartRestore(passphrase, restoreTarget)
+        } else {
+            pendingRestoreStart = passphrase to restoreTarget
+            restoreWritePermissionLauncher.launch(requiredWritePermissions.toTypedArray())
+        }
     }
 
     var showRootRestoreHint by remember { mutableStateOf(false) }

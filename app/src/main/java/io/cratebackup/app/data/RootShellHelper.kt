@@ -628,8 +628,8 @@ open class RootShellHelper {
      * 通过 Root 权限恢复目标应用的 CE/DE 私有数据，并修复属主及每个路径的 SELinux 标签。
      *
      * 恢复会先停止目标应用，再把解包目录内容复制到 `/data/user/<uid>/<pkg>` 和
-     * `/data/user_de/<uid>/<pkg>`。复制后逐项执行 `restorecon -F`，以兼容部分设备上
-     * `restorecon -RF` 未递归修复子文件、却仍返回成功的行为。整个过程会改写目标应用私有目录，
+     * `/data/user_de/<uid>/<pkg>`。复制后优先沿用已安装应用目录的完整 SELinux 标签，兼容分身空间无法按包名查标签的设备；
+     * 标签复制不可用时，再以每批 32 个路径执行 `restorecon -F`，避免大量文件触发参数长度上限。整个过程会改写目标应用私有目录，
      * 由 Root 子进程执行，取消回调会请求尽快终止该子进程。
      *
      * @param userId 目标 Android 用户 ID，用于定位 CE/DE 数据目录。
@@ -1743,7 +1743,7 @@ open class RootShellHelper {
          *
          * 在执行 `mkdir -p` 之前优先保留目标目录已有的真实 `uid:gid`（避免把 `<appUid>:ext_data_rw` 覆盖为
          * 父目录的 `media_rw:ext_data_rw`）；若目标目录尚未存在或异常为 `0:0`，则尝试从 `/data/user/<uid>/<pkg>`
-         * 读取应用 UID 并搭配父目录 GID，最后才回退为父目录属主。复制完成后逐项执行 `restorecon -F`，
+         * 读取应用 UID 并搭配父目录 GID，最后才回退为父目录属主。复制完成后将路径按固定批次交给 `restorecon -F`，
          * 防止 Android 12–15 FUSE 环境下恢复后的应用读写时报 `EACCES`。
          *
          * @param pairs `(本地解包源目录, 设备目标绝对路径)` 列表。
@@ -1776,7 +1776,7 @@ open class RootShellHelper {
                     "mkdir -p $qDst && " +
                     "cp -a $qSrc/. $qDst/ && " +
                     "chown -R \"\$OWNER\" $qDst && " +
-                    "find $qDst -exec restorecon -F {} +"
+                    "(find $qDst -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null) || { echo '外部应用数据 SELinux 标签修复失败'; exit 1; }"
             }
         }
 
@@ -1784,8 +1784,8 @@ open class RootShellHelper {
          * 构造恢复指定用户空间 CE 与 DE 私有数据并修复属主和 SELinux 标签的 Shell 脚本。
          *
          * 脚本由特权 Shell 顺序执行，先停止应用并读取目标目录的真实 `uid:gid`，再复制数据、设置属主，
-         * 最后通过 `find -exec restorecon -F` 修正目标树中的根目录和全部子路径。逐项调用可避免部分
-         * Android 厂商实现让递归 `restorecon -RF` 静默遗漏子项。复制、属主或标签命令失败会使脚本返回非零。
+         * 最后从已安装应用目录读取目标 MCS 标签并用 `chcon -R` 写入恢复树，避免分身用户空间无法按包名查标签；
+         * 该方式不可用时以每批 32 个路径回退到 `restorecon -F`，避免命令参数过长。复制、属主或标签命令失败会使脚本返回非零。
          *
          * @param userId 目标 Android 用户 ID，用于构造 CE/DE 目录路径。
          * @param packageName 目标应用包名，按 Shell 参数规则转义后用于命令。
@@ -1806,19 +1806,24 @@ open class RootShellHelper {
                 append("am force-stop --user $userId $qPkg ; ")
                 append("APP_UID_GID=\$(stat -c '%u:%g' $qCeDir 2>/dev/null) && ")
                 append("if [ -z \"\$APP_UID_GID\" ]; then exit 1; fi")
+                append(" && APP_CONTEXT=\$(ls -Zd $qCeDir 2>/dev/null | awk '{print \$1}')")
                 if (!unpackedCeDirPath.isNullOrBlank()) {
                     val qCeSrc = quoteShellArg(unpackedCeDirPath)
                     append(" && cp -a $qCeSrc/. $qCeDir/")
                     append(" && chown -R \"\$APP_UID_GID\" $qCeDir")
-                    // 逐个路径重置 MCS 分类，避免设备上的 restorecon -R 静默保留归档源标签。
-                    append(" && find $qCeDir -exec restorecon -F {} +")
+                    // 分身空间可能无法通过包名反查标签，优先沿用应用根目录 MCS 标签覆盖整棵恢复树。
+                    append(" && if [ -n \"\$APP_CONTEXT\" ] && chcon -R \"\$APP_CONTEXT\" $qCeDir 2>/dev/null; then :")
+                    append("; elif find $qCeDir -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null; then :")
+                    append("; else echo 'CE 数据 SELinux 标签修复失败'; exit 1; fi")
                 }
                 if (!unpackedDeDirPath.isNullOrBlank()) {
                     val qDeSrc = quoteShellArg(unpackedDeDirPath)
                     append(" && mkdir -p $qDeDir")
                     append(" && cp -a $qDeSrc/. $qDeDir/")
                     append(" && chown -R \"\$APP_UID_GID\" $qDeDir")
-                    append(" && find $qDeDir -exec restorecon -F {} +")
+                    append(" && if [ -n \"\$APP_CONTEXT\" ] && chcon -R \"\$APP_CONTEXT\" $qDeDir 2>/dev/null; then :")
+                    append("; elif find $qDeDir -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null; then :")
+                    append("; else echo 'DE 数据 SELinux 标签修复失败'; exit 1; fi")
                 }
             }
         }

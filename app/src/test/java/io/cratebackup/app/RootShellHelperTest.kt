@@ -241,14 +241,14 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证 CE/DE 私有数据恢复脚本强停目标应用、读取真实属主，并逐路径修正 SELinux 标签。
+     * 验证 CE/DE 私有数据恢复脚本强停目标应用、读取真实属主和现有 MCS 标签，并使用有界批次修复标签。
      *
-     * 该断言防止恢复归档时复制进来的旧 MCS 分类留在嵌套文件上，避免相册偏好文件或数据库在重启后持续报 `EACCES`。
+     * 该断言防止旧 MCS 分类留在嵌套文件上、分身用户空间无法按包名查标签，以及大量路径超过系统参数长度后造成恢复中断。
      *
      * @return 无返回值；当恢复脚本缺少 CE/DE 路径校正或仍依赖递归标签修复时，JUnit 会将测试判为失败。
      */
     @Test
-    fun buildRestorePrivateDataScript_restoresBothCeAndDeWithChownAndRestorecon() {
+    fun buildRestorePrivateDataScript_restoresBothCeAndDeWithBoundedSelinuxRepair() {
         val script = RootShellHelper.buildRestorePrivateDataScript(
             userId = 999,
             packageName = "com.example.demo",
@@ -260,8 +260,11 @@ class RootShellHelperTest {
         assertTrue(script.contains("'/data/user/999/com.example.demo'"))
         assertTrue(script.contains("'/data/user_de/999/com.example.demo'"))
         assertTrue(script.contains("chown -R"))
-        assertTrue(script.contains("find '/data/user/999/com.example.demo' -exec restorecon -F {} +"))
-        assertTrue(script.contains("find '/data/user_de/999/com.example.demo' -exec restorecon -F {} +"))
+        assertTrue(script.contains("APP_CONTEXT=\$(ls -Zd '/data/user/999/com.example.demo' 2>/dev/null | awk '{print \$1}')"))
+        assertTrue(script.contains("chcon -R \"\$APP_CONTEXT\" '/data/user/999/com.example.demo'"))
+        assertTrue(script.contains("find '/data/user/999/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertTrue(script.contains("find '/data/user_de/999/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertFalse(script.contains("-exec restorecon -F {} +"))
         assertFalse(script.contains("restorecon -RF"))
     }
 
@@ -337,7 +340,8 @@ class RootShellHelperTest {
         assertTrue(script.contains("OWNER=\"\$APP_UID:\$PARENT_GID\""))
         assertTrue(script.contains("else OWNER=\$(stat -c '%u:%g' '/data/media/0/Android/data' 2>/dev/null) ; fi"))
         assertTrue(script.contains("chown -R \"\$OWNER\" '/data/media/0/Android/data/com.example.demo'"))
-        assertTrue(script.contains("find '/data/media/0/Android/data/com.example.demo' -exec restorecon -F {} +"))
+        assertTrue(script.contains("find '/data/media/0/Android/data/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertFalse(script.contains("-exec restorecon -F {} +"))
     }
 
     /**

@@ -73,7 +73,7 @@ data class RootDirectMediaPlan(
  * 支持将个人数据文件与系统配置备份至 `<backupDir>/extended/`，
  * 并在具备对应运行时权限或 Root 权限时执行安全恢复：
  * - [ExtendedDataType.CONTACTS]：联系人（姓名 + 电话号码）；
- * - [ExtendedDataType.SMS]：短信记录（只读导出，恢复时返回合规说明，遵循 Android 默认短信应用写入限制）；
+ * - [ExtendedDataType.SMS]：短信记录（只读导出与归档校验；当前恢复入口会明确报告未写回系统短信库）；
  * - [ExtendedDataType.CALL_LOGS]：通话记录（导出与批量回写）；
  * - [ExtendedDataType.WIFI_CONFIG]：已保存 Wi-Fi 配置（需 Root，备份/还原 `WifiConfigStore.xml`）；
  * - [ExtendedDataType.LAUNCHER_LAYOUT]：默认桌面布局（需 Root，备份/还原默认启动器的 `databases` 与 `shared_prefs`）；
@@ -651,10 +651,11 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 从 UTF-8 JSON 文件通过 [ContentProviderOperation] 批量恢复联系人。
+     * 在恢复任务的 IO 协程中读取 UTF-8 JSON，并逐位联系人调用 [ContentProviderOperation] 写入系统 Provider。
+     * 单条写入异常按失败计数并允许后续记录继续；诊断只记录异常类型，不记录姓名或号码。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return 联系人恢复结果。
+     * @return 联系人恢复结果；至少一条成功写入时允许部分成功，全部失败时返回失败。
      */
     private fun restoreContacts(extendedDir: File): ExtendedBackupResult {
         if (!hasPermissionFor(ExtendedDataType.CONTACTS, forWrite = true)) {
@@ -679,6 +680,7 @@ class ExtendedDataBackupService(
         val items = root.optJSONArray("items") ?: JSONArray()
         var restoredCount = 0
         var failedCount = 0
+        var firstWriteFailureType: String? = null
 
         for (i in 0 until items.length()) {
             val obj = items.optJSONObject(i)
@@ -751,10 +753,15 @@ class ExtendedDataBackupService(
             }
 
             if (ops.size > 1) {
-                val applied = runCatching {
+                val applied = try {
                     context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
                     true
-                }.getOrDefault(false)
+                } catch (error: Exception) {
+                    if (firstWriteFailureType == null) {
+                        firstWriteFailureType = error.javaClass.simpleName
+                    }
+                    false
+                }
                 if (applied) {
                     restoredCount++
                 } else {
@@ -767,9 +774,11 @@ class ExtendedDataBackupService(
 
         val totalRows = items.length()
         val success = isBatchRestoreSuccessful(totalRows, restoredCount)
+        firstWriteFailureType?.let { Log.w(TAG, "联系人恢复写入失败，异常类型=$it") }
+        val failureHint = firstWriteFailureType?.let { "（系统异常类型：$it）" }.orEmpty()
         val message = when {
-            !success -> "恢复联系人失败：共 $totalRows 位均未写入"
-            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 位联系人（$failedCount 位失败）"
+            !success -> "恢复联系人失败：共 $totalRows 位均未写入$failureHint"
+            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 位联系人（$failedCount 位失败）$failureHint"
             else -> "已恢复 $restoredCount 位联系人"
         }
         return ExtendedBackupResult(
@@ -852,10 +861,10 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 校验已导出的短信备份文件并向用户说明 Android 默认短信应用写入限制。
+     * 校验已导出的短信备份文件并明确报告当前没有写回系统短信库，避免把仅校验误报为恢复成功。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return 短信恢复提示结果。
+     * @return 短信归档校验与写回状态；当前实现总以未恢复状态返回并保留归档文件。
      */
     private fun restoreSms(extendedDir: File): ExtendedBackupResult {
         val inFile = File(extendedDir, SMS_FILE_NAME)
@@ -870,13 +879,7 @@ class ExtendedDataBackupService(
 
         val root = JSONObject(inFile.readText(Charsets.UTF_8))
         val count = root.optJSONArray("items")?.length() ?: 0
-        return ExtendedBackupResult(
-            type = ExtendedDataType.SMS,
-            success = true,
-            itemCount = count,
-            filePath = inFile.absolutePath,
-            message = "已校验 $count 条短信备份（Android 系统仅允许默认短信应用写入短信库，备份文件已保留于扩展备份目录）"
-        )
+        return buildSmsNotRestoredResult(inFile, count)
     }
 
     /**
@@ -947,10 +950,11 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 从 UTF-8 JSON 文件恢复通话记录至系统 [CallLog.Calls.CONTENT_URI]。
+     * 在恢复任务的 IO 协程中读取 UTF-8 JSON，并逐条插入系统 [CallLog.Calls.CONTENT_URI]。
+     * 单条写入异常按失败计数并允许后续记录继续；诊断只记录异常类型，不记录号码或通话内容。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return 通话记录恢复结果。
+     * @return 通话记录恢复结果；至少一条成功写入时允许部分成功，全部失败时返回失败。
      */
     private fun restoreCallLogs(extendedDir: File): ExtendedBackupResult {
         if (!hasPermissionFor(ExtendedDataType.CALL_LOGS, forWrite = true)) {
@@ -975,6 +979,7 @@ class ExtendedDataBackupService(
         val items = root.optJSONArray("items") ?: JSONArray()
         var restoredCount = 0
         var failedCount = 0
+        var firstWriteFailureType: String? = null
 
         for (i in 0 until items.length()) {
             val obj = items.optJSONObject(i)
@@ -1000,9 +1005,14 @@ class ExtendedDataBackupService(
                 put(CallLog.Calls.NEW, 0)
             }
 
-            val inserted = runCatching {
+            val inserted = try {
                 context.contentResolver.insert(CallLog.Calls.CONTENT_URI, values) != null
-            }.getOrDefault(false)
+            } catch (error: Exception) {
+                if (firstWriteFailureType == null) {
+                    firstWriteFailureType = error.javaClass.simpleName
+                }
+                false
+            }
             if (inserted) {
                 restoredCount++
             } else {
@@ -1012,9 +1022,11 @@ class ExtendedDataBackupService(
 
         val totalRows = items.length()
         val success = isBatchRestoreSuccessful(totalRows, restoredCount)
+        firstWriteFailureType?.let { Log.w(TAG, "通话记录恢复写入失败，异常类型=$it") }
+        val failureHint = firstWriteFailureType?.let { "（系统异常类型：$it）" }.orEmpty()
         val message = when {
-            !success -> "恢复通话记录失败：共 $totalRows 条均未写入"
-            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 条通话记录（$failedCount 条失败）"
+            !success -> "恢复通话记录失败：共 $totalRows 条均未写入$failureHint"
+            failedCount > 0 -> "已恢复 $restoredCount/$totalRows 条通话记录（$failedCount 条失败）$failureHint"
             else -> "已恢复 $restoredCount 条通话记录"
         }
         return ExtendedBackupResult(
@@ -1715,6 +1727,22 @@ class ExtendedDataBackupService(
             totalRows == 0 || restoredRows > 0
 
         /**
+         * 构造短信归档已校验但没有写入系统短信库的结果，避免界面将只读检查显示为恢复成功。
+         *
+         * @param file 已验证的短信 JSON 归档文件；文件内容不会被修改。
+         * @param archivedCount 归档中记录的短信条数。
+         * @return 明确标记为恢复失败并保留归档路径的结果。
+         */
+        internal fun buildSmsNotRestoredResult(file: File, archivedCount: Int): ExtendedBackupResult =
+            ExtendedBackupResult(
+                type = ExtendedDataType.SMS,
+                success = false,
+                itemCount = 0,
+                filePath = file.absolutePath,
+                message = "已校验 $archivedCount 条短信备份，但当前版本未写入系统短信库；原备份文件已保留"
+            )
+
+        /**
          * 生成备份系统 Wi-Fi 配置的特权 Shell 脚本。
          *
          * 可选 `chown` 使用子壳分组 `( ... || true )` 隔离，避免 POSIX `&&`/`||` 左结合吞掉前序复制失败；
@@ -1782,7 +1810,7 @@ class ExtendedDataBackupService(
          * 生成恢复默认桌面布局的特权 Shell 脚本。
          *
          * 强制先将源目录完整复制到同分区暂存目录并修复属主，再通过备份目录替换正式子目录；
-         * 任一步失败时由 `EXIT` trap 清理暂存并回滚原目录，可选 `am force-stop` 与 `find ... -exec restorecon -F {} +`
+         * 任一步失败时由 `EXIT` trap 清理暂存并回滚原目录，可选 `am force-stop` 与按固定批次执行的 `restorecon`
          * 均以子壳分组隔离，避免吞掉前序错误。
          *
          * @param launcherPkg 已校验的默认桌面包名。
@@ -1812,8 +1840,8 @@ class ExtendedDataBackupService(
                 "mkdir -m 700 \"\$STAGE\" \"\$BAK\"; " +
                 "if [ -d $qSrc/databases ]; then cp -a $qSrc/databases \"\$STAGE/databases\"; chown -R \"\$OWNER\" \"\$STAGE/databases\"; fi; " +
                 "if [ -d $qSrc/shared_prefs ]; then cp -a $qSrc/shared_prefs \"\$STAGE/shared_prefs\"; chown -R \"\$OWNER\" \"\$STAGE/shared_prefs\"; fi; " +
-                "if [ -d \"\$STAGE/databases\" ]; then if [ -e $qDst/databases ] || [ -L $qDst/databases ]; then mv $qDst/databases \"\$BAK/databases\"; fi; mv \"\$STAGE/databases\" $qDst/databases; (find $qDst/databases -exec restorecon -F {} + 2>/dev/null || true); fi; " +
-                "if [ -d \"\$STAGE/shared_prefs\" ]; then if [ -e $qDst/shared_prefs ] || [ -L $qDst/shared_prefs ]; then mv $qDst/shared_prefs \"\$BAK/shared_prefs\"; fi; mv \"\$STAGE/shared_prefs\" $qDst/shared_prefs; (find $qDst/shared_prefs -exec restorecon -F {} + 2>/dev/null || true); fi"
+                "if [ -d \"\$STAGE/databases\" ]; then if [ -e $qDst/databases ] || [ -L $qDst/databases ]; then mv $qDst/databases \"\$BAK/databases\"; fi; mv \"\$STAGE/databases\" $qDst/databases; (find $qDst/databases -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi; " +
+                "if [ -d \"\$STAGE/shared_prefs\" ]; then if [ -e $qDst/shared_prefs ] || [ -L $qDst/shared_prefs ]; then mv $qDst/shared_prefs \"\$BAK/shared_prefs\"; fi; mv \"\$STAGE/shared_prefs\" $qDst/shared_prefs; (find $qDst/shared_prefs -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi"
         }
 
         /**

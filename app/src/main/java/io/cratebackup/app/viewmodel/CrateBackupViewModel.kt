@@ -12,6 +12,7 @@ import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.ArchiveImportSupport
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
+import io.cratebackup.app.data.BackupSelectionStore
 import io.cratebackup.app.data.DualTrackBackupScheduler
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
@@ -107,6 +108,8 @@ import kotlinx.coroutines.withContext
 class CrateBackupViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepository = SettingsRepository(application)
+    private val backupSelectionStore = BackupSelectionStore(application)
+    private val initialBackupSelection = backupSelectionStore.load()
     private val rootShellHelper = RootShellHelper()
     private val shizukuShellHelper = ShizukuShellHelper()
     private val scheduleBackupManager = ScheduleBackupManager(application)
@@ -166,6 +169,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _uiState = MutableStateFlow(
         CrateBackupUiState(
+            selectedPackages = initialBackupSelection.selectedAppKeys,
+            selectedExtendedTypes = initialBackupSelection.selectedExtendedTypes,
             batteryOptimizationIgnored = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(application),
             lanState = LanTransferState(
                 localIp = LanDiscoveryManager.resolveLocalIpv4(),
@@ -486,12 +491,12 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
             if (scanResult != null) {
                 _uiState.update { state ->
-                    val validKeys = scanResult.apps.mapTo(HashSet()) { it.appKey }
                     state.copy(
                         apps = scanResult.apps,
                         availableUsers = scanResult.availableUsers,
                         isLoadingApps = false,
-                        selectedPackages = state.selectedPackages.intersect(validKeys)
+                        // 保留当前扫描筛选范围之外的已选项，例如暂未显示的系统应用，供再次切回分类后使用。
+                        selectedPackages = state.selectedPackages
                     )
                 }
 
@@ -718,6 +723,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }
             state.copy(selectedPackages = updated)
         }
+        persistBackupSelections()
     }
 
     /**
@@ -733,6 +739,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             ).map { it.appKey }
             state.copy(selectedPackages = state.selectedPackages + visibleKeys)
         }
+        persistBackupSelections()
     }
 
     /**
@@ -741,6 +748,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     fun clearSelection() {
         if (_uiState.value.activeBackup.isRunning) return
         _uiState.update { it.copy(selectedPackages = emptySet()) }
+        persistBackupSelections()
     }
 
     /**
@@ -763,6 +771,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }
             state.copy(selectedExtendedTypes = updated)
         }
+        persistBackupSelections()
     }
 
     /**
@@ -771,6 +780,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     fun clearExtendedBackupTypes() {
         if (_uiState.value.activeBackup.isRunning) return
         _uiState.update { it.copy(selectedExtendedTypes = emptySet()) }
+        persistBackupSelections()
+    }
+
+    /**
+     * 将界面当前应用与扩展数据勾选集合写入本地私有存储，便于下次启动继续备份。
+     * SharedPreferences 使用异步 apply，不阻塞主线程；保存失败时当前内存选择仍可继续使用。
+     */
+    private fun persistBackupSelections() {
+        val state = _uiState.value
+        backupSelectionStore.save(state.selectedPackages, state.selectedExtendedTypes)
     }
 
     /**
