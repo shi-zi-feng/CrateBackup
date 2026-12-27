@@ -189,7 +189,7 @@ internal object ExtendedArchiveContent {
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param rootShellHelper 仅当用户选择 Root 模式时传入的特权命令执行器。
      * @param shouldCancel 取消状态检测回调。
-     * @return 结构化恢复结果。
+     * @return 结构化恢复结果，条目数量为本次实际新增的文件数。
      */
     suspend fun restoreSelectedFolder(
         context: Context,
@@ -204,7 +204,7 @@ internal object ExtendedArchiveContent {
 
         return when (type) {
             ExtendedDataType.NOTES -> {
-                val count = copyFilesToMediaStore(
+                val report = copyFilesToMediaStore(
                     context,
                     source,
                     RestoreTarget(
@@ -213,13 +213,13 @@ internal object ExtendedArchiveContent {
                     ),
                     shouldCancel
                 )
-                if (count == 0) {
+                if (report.restoredCount == 0) {
                     ExtendedContentResult(false, 0, "归档中没有可恢复的${type.label}文件")
                 } else {
                     ExtendedContentResult(
                         true,
-                        count,
-                        "已恢复 $count 个${type.label}文件到 Download/CrateBackup/Notes"
+                        report.restoredCount,
+                        "已恢复 ${report.restoredCount} 个${type.label}文件到 Download/CrateBackup/Notes"
                     )
                 }
             }
@@ -336,7 +336,8 @@ internal object ExtendedArchiveContent {
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部照片文件夹）。
      * @param shouldCancel 取消状态检测回调。
      * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
-     * @return 照片恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @return 照片恢复结果；目标路径中内容完全相同的文件会跳过并计入结果说明。
+     *         扫描通知为异步尽力操作，失败不会撤销已发布文件。
      * @throws IOException 当文件创建、写入或发布失败时抛出。
      * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
@@ -354,8 +355,12 @@ internal object ExtendedArchiveContent {
         if (targetFiles.isEmpty()) {
             return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的照片")
         }
-        val restored = publishGalleryFiles(context, photosDir, MediaKind.PHOTOS, targetFiles, rootShellHelper, shouldCancel)
-        return ExtendedContentResult(true, restored, "已恢复相册照片 $restored 张")
+        val report = publishGalleryFiles(context, photosDir, MediaKind.PHOTOS, targetFiles, rootShellHelper, shouldCancel)
+        return ExtendedContentResult(
+            true,
+            report.restoredCount,
+            buildGalleryRestoreMessage("照片", report, "张")
+        )
     }
 
     /**
@@ -366,7 +371,8 @@ internal object ExtendedArchiveContent {
      * @param selectedFolders 可选的待恢复文件夹相对路径白名单（为 `null` 时恢复归档内全部视频文件夹）。
      * @param shouldCancel 取消状态检测回调。
      * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
-     * @return 视频恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @return 视频恢复结果；目标路径中内容完全相同的文件会跳过并计入结果说明。
+     *         扫描通知为异步尽力操作，失败不会撤销已发布文件。
      * @throws IOException 当文件创建、写入或发布失败时抛出。
      * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
@@ -384,8 +390,12 @@ internal object ExtendedArchiveContent {
         if (targetFiles.isEmpty()) {
             return ExtendedContentResult(false, 0, "所选文件夹中没有可恢复的视频")
         }
-        val restored = publishGalleryFiles(context, videosDir, MediaKind.VIDEOS, targetFiles, rootShellHelper, shouldCancel)
-        return ExtendedContentResult(true, restored, "已恢复相册视频 $restored 个")
+        val report = publishGalleryFiles(context, videosDir, MediaKind.VIDEOS, targetFiles, rootShellHelper, shouldCancel)
+        return ExtendedContentResult(
+            true,
+            report.restoredCount,
+            buildGalleryRestoreMessage("视频", report, "个")
+        )
     }
 
     /**
@@ -395,7 +405,8 @@ internal object ExtendedArchiveContent {
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @param rootShellHelper Root 模式的 Rust 进程执行器；为空时使用 MediaStore 写入。
      * @param shouldCancel 取消状态检测回调。
-     * @return 恢复结果。扫描通知为异步尽力操作，失败不会撤销已发布文件。
+     * @return 恢复结果，照片与视频分别保留原目录并跳过目标目录中内容完全相同的文件；
+     *         若归档媒体都已存在，仍返回成功且实际新增数为 0。扫描通知失败不会撤销已发布文件。
      * @throws IOException 当文件创建、写入或发布失败时抛出。
      * @throws CancellationException 当复制期间检测到取消时抛出，保留已发布文件。
      */
@@ -409,11 +420,17 @@ internal object ExtendedArchiveContent {
         val galleryDir = File(extendedDir, "gallery")
         if (!galleryDir.isDirectory) return ExtendedContentResult(false, 0, "归档中没有照片或视频")
 
-        val imageCount = restorePhotos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel).itemCount
-        val videoCount = restoreVideos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel).itemCount
-        val total = imageCount + videoCount
-        if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的照片或视频")
-        return ExtendedContentResult(true, total, "已恢复照片 $imageCount 张、视频 $videoCount 个")
+        val photoResult = restorePhotos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel)
+        val videoResult = restoreVideos(context, extendedDir, rootShellHelper = rootShellHelper, shouldCancel = shouldCancel)
+        val total = photoResult.itemCount + videoResult.itemCount
+        if (!photoResult.success && !videoResult.success) {
+            return ExtendedContentResult(false, 0, "归档中没有可恢复的照片或视频")
+        }
+        val details = listOfNotNull(
+            photoResult.takeIf { it.success }?.message,
+            videoResult.takeIf { it.success }?.message
+        ).joinToString("，")
+        return ExtendedContentResult(true, total, details)
     }
 
     /**
@@ -425,7 +442,7 @@ internal object ExtendedArchiveContent {
      * @param files 已按恢复选项筛选出的文件列表。
      * @param rootShellHelper Root 特权执行器；为空时通过公共媒体库发布文件。
      * @param shouldCancel 取消状态检测回调。
-     * @return 已完整发布的文件数；取消和 I/O 异常由调用方处理。
+     * @return 已发布与相同内容跳过的文件数；取消和 I/O 异常由调用方处理。
      */
     private suspend fun publishGalleryFiles(
         context: Context,
@@ -434,7 +451,7 @@ internal object ExtendedArchiveContent {
         files: List<File>,
         rootShellHelper: RootShellHelper?,
         shouldCancel: () -> Boolean
-    ): Int {
+    ): MediaRestoreReport {
         if (rootShellHelper != null) {
             return RootMediaRestore.restore(context, rootShellHelper, sourceDirectory, kind, files, shouldCancel)
         }
@@ -443,13 +460,15 @@ internal object ExtendedArchiveContent {
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 Environment.DIRECTORY_PICTURES,
                 restoreToBackupFolders = true,
-                scanAfterPublish = true
+                scanAfterPublish = true,
+                skipIdenticalMedia = true
             )
             MediaKind.VIDEOS -> RestoreTarget(
                 MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                 Environment.DIRECTORY_MOVIES,
                 restoreToBackupFolders = true,
-                scanAfterPublish = true
+                scanAfterPublish = true,
+                skipIdenticalMedia = true
             )
         }
         return copyFilesToMediaStore(context, sourceDirectory, target, shouldCancel, explicitFiles = files)
@@ -877,7 +896,7 @@ internal object ExtendedArchiveContent {
                 ),
                 shouldCancel,
                 explicitFiles = audioFiles
-            )
+            ).restoredCount
         }
         val totalAttachments = if (attachmentFiles.isNotEmpty()) {
             copyFilesToMediaStore(
@@ -889,7 +908,7 @@ internal object ExtendedArchiveContent {
                 ),
                 shouldCancel,
                 explicitFiles = attachmentFiles
-            )
+            ).restoredCount
         } else 0
         val total = totalAudio + totalAttachments
         if (total == 0) return ExtendedContentResult(false, 0, "归档中没有可恢复的录音或附件")
@@ -965,7 +984,7 @@ internal object ExtendedArchiveContent {
      * @param target 公共媒体库目标描述。
      * @param shouldCancel 取消状态检测回调。
      * @param explicitFiles 可选的显式文件列表（为空时自动遍历 [sourceDirectory] 全部文件）。
-     * @return 成功发布且字节数与源文件一致的文件数量。
+     * @return 成功发布数量及照片、视频中按完整字节比较后跳过的重复数量。
      * @throws IOException 当 MediaStore 创建、写入、发布失败或复制字节数不一致时抛出。
      * @throws CancellationException 当复制过程被取消时抛出。
      */
@@ -975,12 +994,18 @@ internal object ExtendedArchiveContent {
         target: RestoreTarget,
         shouldCancel: () -> Boolean,
         explicitFiles: List<File>? = null
-    ): Int {
+    ): MediaRestoreReport {
         val files = explicitFiles ?: sourceDirectory.walkTopDown()
             .onEnter { !Files.isSymbolicLink(it.toPath()) }
             .filter { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
             .toList()
+        val duplicateIndex = if (target.skipIdenticalMedia) {
+            MediaStoreDuplicateIndex(context, target.collection, shouldCancel)
+        } else {
+            null
+        }
         var count = 0
+        var skippedDuplicates = 0
         for (file in files) {
             checkCancelled(shouldCancel)
             val relativeParent = file.parentFile?.let { parent ->
@@ -1003,9 +1028,15 @@ internal object ExtendedArchiveContent {
             } else {
                 target.relativePath + relativeSuffix
             }
+            val displayName = ExtendedFileOperations.safeSegment(file.name)
+            val contentDigest = duplicateIndex?.digest(file)
+            if (contentDigest != null && duplicateIndex.contains(relativePath, file.length(), contentDigest)) {
+                skippedDuplicates++
+                continue
+            }
             val mimeType = mimeTypeFor(file.name)
             val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, ExtendedFileOperations.safeSegment(file.name))
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 // OPPO 录音机可能依赖文件移入事件，因此先在同一存储卷写入暂存目录。
                 val initialPath = if (target.moveRecordingOnPublish) {
@@ -1048,6 +1079,9 @@ internal object ExtendedArchiveContent {
                     throw IOException("无法发布恢复文件（媒体库未更新）")
                 }
                 count++
+                if (contentDigest != null) {
+                    duplicateIndex.register(relativePath, expectedBytes, contentDigest)
+                }
             } catch (error: Throwable) {
                 runCatching { context.contentResolver.delete(outputUri, null, null) }
                 throw error
@@ -1056,7 +1090,148 @@ internal object ExtendedArchiveContent {
                 scanPublishedMedia(context, outputUri, mimeType)
             }
         }
-        return count
+        return MediaRestoreReport(count, skippedDuplicates)
+    }
+
+    /**
+     * 在一次相册恢复中按目标文件夹和大小缓存现有媒体摘要，避免重复读取同一批照片或视频。
+     *
+     * MediaStore 查询与流式摘要计算均由调用方的 IO 协程执行。现有条目摘要按大小惰性构建，
+     * 新发布文件会同步加入内存集合，确保同一归档中的重复条目也只发布一次。
+     *
+     * @param context 用于查询 MediaStore 内容 URI 的应用上下文。
+     * @param collection 照片或视频对应的 MediaStore 集合 URI。
+     * @param shouldCancel 流式读取前检查的协作式取消回调。
+     */
+    private class MediaStoreDuplicateIndex(
+        private val context: Context,
+        private val collection: Uri,
+        private val shouldCancel: () -> Boolean
+    ) {
+        /** 按目标相对目录缓存候选媒体 ID 和已计算的内容摘要。 */
+        private val folders = HashMap<String, FolderIndex>()
+
+        /**
+         * 计算归档文件的 SHA-256 内容键。
+         *
+         * @param file 待恢复媒体文件。
+         * @return 可用于摘要集合比较的 Base64 内容键。
+         * @throws IOException 当源文件无法读取时传播。
+         * @throws CancellationException 当摘要计算期间任务取消时传播。
+         */
+        fun digest(file: File): String = file.inputStream().use { input ->
+            MediaRestoreSupport.digestKey(MediaRestoreSupport.sha256(input, shouldCancel))
+        }
+
+        /**
+         * 检查当前目录中是否已有相同字节的媒体，并为该文件大小惰性建立摘要集合。
+         *
+         * @param relativePath 本次恢复的目标相对目录。
+         * @param size 待恢复文件字节数。
+         * @param contentDigest 待恢复文件的 SHA-256 内容键。
+         * @return 该目录中存在同摘要媒体时返回 `true`。
+         * @throws IOException 当 MediaStore 目录查询失败时抛出。
+         * @throws CancellationException 当读取现有媒体期间任务取消时传播。
+         */
+        fun contains(relativePath: String, size: Long, contentDigest: String): Boolean {
+            val folder = folders.getOrPut(relativePath) { queryFolder(relativePath) }
+            val knownDigests = folder.digestsBySize.getOrPut(size) {
+                folder.candidatesBySize[size].orEmpty().mapNotNullTo(LinkedHashSet()) { uri ->
+                    checkCancelled(shouldCancel)
+                    val input = try {
+                        context.contentResolver.openInputStream(uri)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: IOException) {
+                        null
+                    } catch (_: SecurityException) {
+                        null
+                    } ?: return@mapNotNullTo null
+                    try {
+                        input.use { existing ->
+                            MediaRestoreSupport.digestKey(MediaRestoreSupport.sha256(existing, shouldCancel))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: IOException) {
+                        null
+                    } catch (_: SecurityException) {
+                        null
+                    }
+                }
+            }
+            return contentDigest in knownDigests
+        }
+
+        /**
+         * 将刚发布的文件摘要写入同目录大小索引，覆盖 MediaStore 索引更新稍有延迟的时间窗。
+         *
+         * @param relativePath 文件已发布的目标相对目录。
+         * @param size 文件已验证的字节数。
+         * @param contentDigest 文件已计算的 SHA-256 内容键。
+         */
+        fun register(relativePath: String, size: Long, contentDigest: String) {
+            val folder = folders.getOrPut(relativePath) { queryFolder(relativePath) }
+            folder.digestsBySize.getOrPut(size) { LinkedHashSet() }.add(contentDigest)
+        }
+
+        /**
+         * 查询目标文件夹内全部媒体 ID 和长度，供后续按长度过滤并惰性计算摘要。
+         *
+         * @param relativePath 规范的 MediaStore 目标文件夹相对路径。
+         * @return 仅保存正长度候选 URI 的文件夹索引。
+         * @throws IOException 当 MediaStore 未返回查询游标时抛出。
+         */
+        private fun queryFolder(relativePath: String): FolderIndex {
+            val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.SIZE)
+            val cursor = context.contentResolver.query(
+                collection,
+                projection,
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(relativePath),
+                null
+            ) ?: throw IOException("无法查询目标媒体文件夹")
+            val candidatesBySize = HashMap<Long, MutableList<Uri>>()
+            cursor.use {
+                val idColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val sizeColumn = it.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                while (it.moveToNext()) {
+                    checkCancelled(shouldCancel)
+                    val size = it.getLong(sizeColumn)
+                    if (size >= 0L) {
+                        val uri = android.content.ContentUris.withAppendedId(collection, it.getLong(idColumn))
+                        candidatesBySize.getOrPut(size) { ArrayList() }.add(uri)
+                    }
+                }
+            }
+            return FolderIndex(candidatesBySize, HashMap())
+        }
+
+        /**
+         * 保存目录现有媒体候选和按大小惰性构建的 SHA-256 集合。
+         *
+         * @property candidatesBySize MediaStore URI 按文件字节数分组的候选集合。
+         * @property digestsBySize 已经读取并计算完成的摘要集合。
+         */
+        private data class FolderIndex(
+            val candidatesBySize: Map<Long, List<Uri>>,
+            val digestsBySize: MutableMap<Long, MutableSet<String>>
+        )
+    }
+
+    /**
+     * 生成照片或视频实际恢复与相同内容跳过数量的中文结果说明。
+     *
+     * @param label 面向用户的媒体名称。
+     * @param report 本类媒体的新增和去重统计。
+     * @param unit 数量单位。
+     * @return 始终包含实际新增数，并在有跳过项时附加其数量。
+     */
+    private fun buildGalleryRestoreMessage(label: String, report: MediaRestoreReport, unit: String): String = buildString {
+        append("已恢复相册$label ${report.restoredCount} $unit")
+        if (report.skippedDuplicateCount > 0) {
+            append("，跳过相同内容 ${report.skippedDuplicateCount} $unit")
+        }
     }
 
     /**
@@ -1226,6 +1401,7 @@ internal object ExtendedArchiveContent {
      * @property flattenDirectories 是否将文件直接写入目标目录根层，由 MediaStore 分配同名文件的唯一文件名。
      * @property restoreToBackupFolders 是否直接使用归档中的相对目录，适用于照片和视频。
      * @property scanAfterPublish 是否在发布完成后异步请求系统扫描，扫描失败不影响已恢复文件。
+     * @property skipIdenticalMedia 是否在目标相对路径发现内容完全一致的照片或视频时跳过。
      */
     private data class RestoreTarget(
         val collection: Uri,
@@ -1234,7 +1410,8 @@ internal object ExtendedArchiveContent {
         val moveRecordingOnPublish: Boolean = false,
         val flattenDirectories: Boolean = false,
         val restoreToBackupFolders: Boolean = false,
-        val scanAfterPublish: Boolean = false
+        val scanAfterPublish: Boolean = false,
+        val skipIdenticalMedia: Boolean = false
     )
 
     /**

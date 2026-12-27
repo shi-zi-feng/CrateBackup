@@ -46,10 +46,16 @@ use serde::Serialize;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RestoreResult {
-    /// 请求中的所有文件是否都已发布。
+    /// 请求中的所有文件是否已发布或确认内容重复。
     ok: bool,
     /// 是否收到任务取消信号。
     cancelled: bool,
+    /// 已发布的新文件数量；执行中途失败时不输出部分统计。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored: Option<usize>,
+    /// 目标文件夹已有内容完全一致而跳过的文件数量；执行中途失败时不输出部分统计。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<usize>,
     /// 失败时的脱敏原因描述（不含媒体文件路径），便于定位兼容问题。
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -57,7 +63,11 @@ struct RestoreResult {
 
 /// 同步解析 UTF-8 任务、调用共享存储写入器，并输出最终状态。
 ///
-/// raw 是来自应用私有临时文件的 JSON。返回值为进程退出码；业务失败通过结果行表达，避免泄露媒体路径。
+/// @param raw 来自应用私有临时文件的 UTF-8 JSON 文本。
+/// @return 结果行成功写入时返回成功退出码，否则返回失败退出码；业务失败通过结果行表达，避免泄露媒体路径。
+///
+/// 目录遍历、摘要计算与媒体发布均在当前线程同步执行。成功状态分别记录新增数和重复跳过数，
+/// 中途失败不返回部分统计；取消由共享存储层按文件块检查并通过结果行报告。
 pub(super) fn run(raw: &str) -> std::process::ExitCode {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     let result = storage::restore(raw, |path| {
@@ -65,16 +75,18 @@ pub(super) fn run(raw: &str) -> std::process::ExitCode {
         emit("@@MEDIA:", &json)
     });
     #[cfg(not(any(target_os = "android", target_os = "linux")))]
-    let result: Result<(), cratebackup_core::error::CoreError> = {
+    let result: Result<(usize, usize), cratebackup_core::error::CoreError> = {
         let _ = raw;
         Err(cratebackup_core::error::CoreError::InvalidArgument(
             "当前平台不支持 Android 共享存储".into(),
         ))
     };
     let status = match result {
-        Ok(()) => RestoreResult {
+        Ok((restored, skipped)) => RestoreResult {
             ok: true,
             cancelled: false,
+            restored: Some(restored),
+            skipped: Some(skipped),
             error: None,
         },
         Err(error) => {
@@ -82,6 +94,8 @@ pub(super) fn run(raw: &str) -> std::process::ExitCode {
             RestoreResult {
                 ok: false,
                 cancelled,
+                restored: None,
+                skipped: None,
                 error: if cancelled {
                     None
                 } else {

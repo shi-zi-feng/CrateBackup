@@ -58,7 +58,8 @@ internal object RootMediaRestore {
      * @param files 应用根据文件夹选项筛选出的源文件。
      * @param shouldCancel 取消状态回调，可由进程轮询线程调用。
      * @param elapsedRealtimeMs 单调时钟函数（毫秒），默认使用 [SystemClock.elapsedRealtime]；供测试注入替身。
-     * @return Rust 已发布的文件数；返回前等待系统媒体库完成扫描，超时时仍保留已恢复文件并记录诊断。
+     * @return Rust 已发布与内容重复跳过的数量；返回前等待新文件完成媒体库扫描。
+     *         扫描超时时仍保留已恢复文件并记录诊断。
      * @throws IOException 当无法启动 CLI、恢复失败或结果不完整时抛出，不重试已发布文件。
      * @throws CancellationException 当任务取消时抛出，已发布文件仍会提交扫描。
      */
@@ -71,7 +72,7 @@ internal object RootMediaRestore {
         files: List<File>,
         shouldCancel: () -> Boolean,
         elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() }
-    ): Int {
+    ): MediaRestoreReport {
         val cli = File(context.applicationInfo.nativeLibraryDir, BackupPipelineRepository.ROOT_CLI_BIN_NAME)
         if (!cli.isFile || !cli.canExecute()) throw IOException("Rust 相册恢复组件不可用")
         val storageRoot = Environment.getExternalStorageDirectory()
@@ -153,15 +154,20 @@ internal object RootMediaRestore {
             }
             val finalStatus = status.get()
             val finalPublished = published.get()
+            val skippedDuplicates = finalStatus?.optInt("skipped", -1) ?: -1
+            val reportedRestored = finalStatus?.optInt("restored", -1) ?: -1
             if (shouldCancel() || finalStatus?.optBoolean("cancelled") == true) {
                 throw CancellationException("相册恢复已取消")
             }
-            if (!result.isSuccess || finalStatus?.optBoolean("ok") != true || finalPublished != files.size) {
+            if (!result.isSuccess || finalStatus?.optBoolean("ok") != true ||
+                finalPublished != reportedRestored || finalPublished + skippedDuplicates != files.size
+            ) {
                 val reason = finalStatus?.optString("error").orEmpty().takeIf { it.isNotBlank() }
                 val suffix = if (reason != null) "：$reason" else ""
-                throw IOException("Rust 相册恢复中断（已写入 $finalPublished/${files.size} 个文件）$suffix")
+                val handledCount = finalPublished + skippedDuplicates.coerceAtLeast(0)
+                throw IOException("Rust 相册恢复中断（已处理 $handledCount/${files.size} 个文件）$suffix")
             }
-            return finalPublished
+            return MediaRestoreReport(finalPublished, skippedDuplicates)
         } finally {
             val remainingPaths = synchronized(pendingScan) {
                 ArrayList(pendingScan).also { pendingScan.clear() }

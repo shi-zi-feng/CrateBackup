@@ -13,8 +13,8 @@ android {
         applicationId = "io.cratebackup.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 12
-        versionName = "1.1.0"
+        versionCode = 13
+        versionName = "1.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
