@@ -1,6 +1,5 @@
 package io.cratebackup.app.extended
 
-import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -79,20 +78,4 @@ class ExtendedDataBackupServiceSecurityTest {
         assertTrue(ExtendedDataBackupService.isBatchRestoreSuccessful(totalRows = 5, restoredRows = 5))
     }
 
-    /**
-     * 验证短信归档仅完成校验时必须标记为未恢复，避免批量结果把未写入系统数据库的短信显示为成功。
-     *
-     * @return 无返回值；断言失败时由 JUnit 标记测试失败。
-     */
-    @Test
-    fun smsValidationOnlyIsReportedAsNotRestored() {
-        val archive = File("/backup/extended/sms.json")
-        val result = ExtendedDataBackupService.buildSmsNotRestoredResult(archive, archivedCount = 12)
-
-        assertFalse(result.success)
-        assertEquals(0, result.itemCount)
-        assertEquals(archive.absolutePath, result.filePath)
-        assertTrue(result.message.contains("已校验 12 条短信备份"))
-        assertTrue(result.message.contains("未写入系统短信库"))
-    }
 }

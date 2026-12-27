@@ -1,5 +1,6 @@
 package io.cratebackup.app.ui.screens
 
+import android.app.role.RoleManager
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -393,7 +394,7 @@ private enum class RestoreSelectionListState {
  * - 按 [restoreScope] 自动聚焦并过滤对应类别（全部 / 仅应用 / 仅相册照片与视频 / 仅其他扩展数据），
  *   并在提供 [onApplyScopeSelection] 时自动预选当前范围下的归档条目。
  * - 针对相册媒体与扩展数据提供清晰的目录/类型明细与可选文件夹/子类型快捷过滤。
- * - 开始恢复前申请已选联系人与通话记录所需的写权限；权限弹窗结束后继续批次，让其他归档仍可正常处理。
+ * - 开始恢复前先解释并申请 SMS 默认应用角色，再申请联系人与通话记录写权限；用户取消短信角色授权时不启动批次。
  * - 列表项采用预计算不可变 [RestoreArchiveRowModel]、单行扁平布局（移除每行 `FlowRow`）、
  *   无按压动画订阅的轻量卡片容器以及稳定的 `key` 与 `contentType`，确保大列表顺滑不掉帧。
  *
@@ -406,7 +407,7 @@ private enum class RestoreSelectionListState {
  * @param onSelectAll 全选当前批次所有归档回调。
  * @param onClearSelection 清空当前批次勾选回调。
  * @param onRefreshArchives 刷新当前仓库与批次归档回调。
- * @param onConfirmStartRestore 以临时口令与可选文件恢复目录启动批量恢复的回调；所需运行时写权限请求完成后触发。
+ * @param onConfirmStartRestore 以临时口令与可选文件恢复目录启动批量恢复的回调；所需系统角色和运行时写权限请求完成后触发。
  * @param restoreScope 第 2 步选定的恢复范围（默认 [RestoreScope.ALL] 保持向后兼容）。
  * @param onBackToScope 可选的返回第 2 步「选择恢复范围」回调（为空时沿用 [onNavigateBack]）。
  * @param onApplyScopeSelection 可选的按范围批量覆写勾选集合回调（提供后进入页与全选动作精准作用于当前范围）。
@@ -433,6 +434,10 @@ fun RestoreSelectionScreen(
     val reducedMotion = rememberReducedMotionEnabled()
     /** 暂存权限弹窗前的批量恢复参数，仅保存在当前界面内存中，避免把解密口令写入保存状态。 */
     var pendingRestoreStart by remember { mutableStateOf<Pair<String?, Uri?>?>(null) }
+    /** 暂存系统短信角色授权前的恢复参数；授权取消时不得启动恢复任务。 */
+    var pendingSmsRoleRestore by remember { mutableStateOf<Pair<String?, Uri?>?>(null) }
+    /** 默认短信角色会改变系统短信收发路由，必须先由用户阅读风险说明并主动确认。 */
+    var showSmsRolePrompt by remember { mutableStateOf(false) }
     /** 先申请联系人/通话记录写入权限，未授权项目仍由恢复服务返回具体权限失败结果。 */
     val restoreWritePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -450,7 +455,6 @@ fun RestoreSelectionScreen(
             onConfirmStartRestore(pending.first, pending.second)
         }
     }
-
     val activeSession = remember(uiState.backupSessions, uiState.activeRestoreSessionId) {
         uiState.backupSessions.firstOrNull { it.sessionId == uiState.activeRestoreSessionId }
     }
@@ -577,6 +581,40 @@ fun RestoreSelectionScreen(
     val hasFileArchives = remember(selectedInScope) {
         selectedInScope.any { it.extendedDataType == ExtendedDataType.FILES }
     }
+    /** 取得 SMS 角色后再申请联系人/通话写权限，保持所有敏感授权都由系统弹窗完成。 */
+    val continueRestoreAfterSmsRole: (String?, Uri?) -> Unit = { passphrase, restoreTarget ->
+        val requiredWritePermissions = buildList {
+            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CONTACTS }) {
+                add(Manifest.permission.WRITE_CONTACTS)
+            }
+            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CALL_LOGS }) {
+                add(Manifest.permission.WRITE_CALL_LOG)
+            }
+        }.filter { permission ->
+            context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
+        }
+        if (requiredWritePermissions.isEmpty()) {
+            onConfirmStartRestore(passphrase, restoreTarget)
+        } else {
+            pendingRestoreStart = passphrase to restoreTarget
+            restoreWritePermissionLauncher.launch(requiredWritePermissions.toTypedArray())
+        }
+    }
+    /** 只有系统确认角色确已授予后才继续，取消或不符合资格均保持恢复未启动状态。 */
+    val smsRoleRequestLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val pending = pendingSmsRoleRestore
+        pendingSmsRoleRestore = null
+        if (pending != null) {
+            val roleManager = context.getSystemService(RoleManager::class.java)
+            if (roleManager?.isRoleHeld(RoleManager.ROLE_SMS) == true) {
+                continueRestoreAfterSmsRole(pending.first, pending.second)
+            } else {
+                Toast.makeText(context, "未获得默认短信应用角色，短信恢复尚未开始", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
     var fileRestoreTarget by rememberSaveable(activeSession?.sessionId) { mutableStateOf<Uri?>(null) }
     var fileRestoreFolderName by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
     var fileRestoreTargetError by remember(activeSession?.sessionId) { mutableStateOf<String?>(null) }
@@ -660,22 +698,18 @@ fun RestoreSelectionScreen(
         if (onApplyScopeSelection != null && uiState.selectedRestoreIds != selectedInScopeIds) {
             onApplyScopeSelection(selectedInScopeIds)
         }
-        val requiredWritePermissions = buildList {
-            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CONTACTS }) {
-                add(Manifest.permission.WRITE_CONTACTS)
-            }
-            if (selectedInScope.any { it.extendedDataType == ExtendedDataType.CALL_LOGS }) {
-                add(Manifest.permission.WRITE_CALL_LOG)
-            }
-        }.filter { permission ->
-            context.checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED
-        }
         val restoreTarget = fileRestoreTarget.takeIf { hasFileArchives }
-        if (requiredWritePermissions.isEmpty()) {
-            onConfirmStartRestore(passphrase, restoreTarget)
+        val includesSmsArchive = selectedInScope.any { it.extendedDataType == ExtendedDataType.SMS }
+        val roleManager = context.getSystemService(RoleManager::class.java)
+        if (includesSmsArchive && roleManager?.isRoleHeld(RoleManager.ROLE_SMS) != true) {
+            if (roleManager?.isRoleAvailable(RoleManager.ROLE_SMS) == true) {
+                pendingSmsRoleRestore = passphrase to restoreTarget
+                showSmsRolePrompt = true
+            } else {
+                Toast.makeText(context, "此设备当前无法申请默认短信应用角色，短信恢复尚未开始", Toast.LENGTH_LONG).show()
+            }
         } else {
-            pendingRestoreStart = passphrase to restoreTarget
-            restoreWritePermissionLauncher.launch(requiredWritePermissions.toTypedArray())
+            continueRestoreAfterSmsRole(passphrase, restoreTarget)
         }
     }
 
@@ -690,6 +724,64 @@ fun RestoreSelectionScreen(
 
     // 自定义快照备注编辑弹窗。
     val noteTarget = editingNoteTarget
+
+    if (showSmsRolePrompt) {
+        AlertDialog(
+            onDismissRequest = {
+                showSmsRolePrompt = false
+                pendingSmsRoleRestore = null
+            },
+            containerColor = scheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    "恢复短信需要系统授权",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = scheme.onSurface
+                )
+            },
+            text = {
+                Text(
+                    "Android 只允许默认短信应用写入短信库。继续后，系统会让你把 CrateBackup 临时设为默认短信应用。" +
+                        "本应用目前只支持短信归档恢复，不提供完整短信/MMS 收发界面，期间可能影响新消息处理。" +
+                        "恢复完成后，请在系统“默认应用 - 短信应用”中切回原短信应用。",
+                    color = scheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSmsRolePrompt = false
+                        val pending = pendingSmsRoleRestore
+                        val roleManager = context.getSystemService(RoleManager::class.java)
+                        if (pending == null) return@TextButton
+                        if (roleManager?.isRoleHeld(RoleManager.ROLE_SMS) == true) {
+                            pendingSmsRoleRestore = null
+                            continueRestoreAfterSmsRole(pending.first, pending.second)
+                        } else if (roleManager?.isRoleAvailable(RoleManager.ROLE_SMS) == true) {
+                            smsRoleRequestLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS))
+                        } else {
+                            pendingSmsRoleRestore = null
+                            Toast.makeText(context, "此设备当前无法申请默认短信应用角色", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                ) {
+                    Text("继续并打开系统授权")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showSmsRolePrompt = false
+                        pendingSmsRoleRestore = null
+                    }
+                ) {
+                    Text("取消短信恢复")
+                }
+            }
+        )
+    }
+
     if (noteTarget != null) {
         AlertDialog(
             onDismissRequest = { editingNoteTarget = null },

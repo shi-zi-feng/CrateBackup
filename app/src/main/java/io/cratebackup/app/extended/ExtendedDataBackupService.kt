@@ -73,7 +73,7 @@ data class RootDirectMediaPlan(
  * 支持将个人数据文件与系统配置备份至 `<backupDir>/extended/`，
  * 并在具备对应运行时权限或 Root 权限时执行安全恢复：
  * - [ExtendedDataType.CONTACTS]：联系人（姓名 + 电话号码）；
- * - [ExtendedDataType.SMS]：短信记录（只读导出与归档校验；当前恢复入口会明确报告未写回系统短信库）；
+ * - [ExtendedDataType.SMS]：短信记录（归档校验后通过默认短信应用角色写回系统短信 Provider）；
  * - [ExtendedDataType.CALL_LOGS]：通话记录（导出与批量回写）；
  * - [ExtendedDataType.WIFI_CONFIG]：已保存 Wi-Fi 配置（需 Root，备份/还原 `WifiConfigStore.xml`）；
  * - [ExtendedDataType.LAUNCHER_LAYOUT]：默认桌面布局（需 Root，备份/还原默认启动器的 `databases` 与 `shared_prefs`）；
@@ -477,11 +477,12 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 检查当前进程是否已获得指定扩展数据类型的运行时权限（Root 类型返回 `true`，交由运行时 Root 校验）。
+     * 检查当前进程是否已获得指定扩展数据类型的运行时权限或系统角色授权。
+     * SMS 写入通过系统 `ROLE_SMS` 判定，Root 类型返回 `true` 并交由执行阶段检查 Root 可用性。
      *
      * @param type 扩展数据类型。
      * @param forWrite 是否检测写入权限（恢复场景）。
-     * @return 已满足权限返回 `true`，缺少权限返回 `false`。
+     * @return 已满足权限或角色授权返回 `true`，缺少授权返回 `false`。
      */
     fun hasPermissionFor(type: ExtendedDataType, forWrite: Boolean = false): Boolean {
         val permission = when (type) {
@@ -491,7 +492,11 @@ class ExtendedDataBackupService(
                 Manifest.permission.READ_CONTACTS
             }
 
-            ExtendedDataType.SMS -> Manifest.permission.READ_SMS
+            ExtendedDataType.SMS -> if (forWrite) {
+                return SmsRestoreSupport.isDefaultSmsApp(context)
+            } else {
+                Manifest.permission.READ_SMS
+            }
 
             ExtendedDataType.CALL_LOGS -> if (forWrite) {
                 Manifest.permission.WRITE_CALL_LOG
@@ -861,12 +866,22 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 校验已导出的短信备份文件并明确报告当前没有写回系统短信库，避免把仅校验误报为恢复成功。
+     * 校验 UTF-8 短信归档、去重后逐条写入系统短信 Provider。
+     *
+     * 调用前要求用户已将 CrateBackup 设为默认短信应用；Provider I/O 在恢复任务的 IO 协程内执行，
+     * 单条插入失败不会阻断后续记录，短信正文及号码不会写入日志。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return 短信归档校验与写回状态；当前实现总以未恢复状态返回并保留归档文件。
+     * @return 实际新增、已存在跳过及失败数量；空归档可成功返回，缺少默认短信角色时明确失败。
      */
     private fun restoreSms(extendedDir: File): ExtendedBackupResult {
+        if (!hasPermissionFor(ExtendedDataType.SMS, forWrite = true)) {
+            return ExtendedBackupResult(
+                type = ExtendedDataType.SMS,
+                success = false,
+                message = "写入短信库需要先将 CrateBackup 设为默认短信应用，请授权后重试"
+            )
+        }
         val inFile = File(extendedDir, SMS_FILE_NAME)
         if (!inFile.exists() || !inFile.isFile) {
             return ExtendedBackupResult(
@@ -877,9 +892,86 @@ class ExtendedDataBackupService(
             )
         }
 
-        val root = JSONObject(inFile.readText(Charsets.UTF_8))
-        val count = root.optJSONArray("items")?.length() ?: 0
-        return buildSmsNotRestoredResult(inFile, count)
+        val plan = SmsRestoreSupport.parseArchive(inFile.readText(Charsets.UTF_8))
+        if (plan.totalCount == 0) {
+            return ExtendedBackupResult(
+                type = ExtendedDataType.SMS,
+                success = true,
+                itemCount = 0,
+                filePath = inFile.absolutePath,
+                message = "短信归档为空，没有需要写入的记录"
+            )
+        }
+
+        val existing = queryExistingSmsIdentities()
+        var firstFailureType: String? = null
+        val writeResult = SmsRestoreSupport.writeDistinctRecords(
+            records = plan.records,
+            existingIdentities = existing
+        ) { record ->
+            try {
+                SmsRestoreSupport.insertSms(context, record)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (firstFailureType == null) firstFailureType = error.javaClass.simpleName
+                false
+            }
+        }
+        val handledCount = writeResult.insertedCount + writeResult.duplicateCount
+        val failedCount = plan.invalidCount + writeResult.failedCount
+        val success = isBatchRestoreSuccessful(plan.totalCount, handledCount)
+        firstFailureType?.let { Log.w(TAG, "短信 Provider 写入失败，异常类型=$it") }
+        val message = buildString {
+            append("已写入 ${writeResult.insertedCount} 条短信")
+            if (writeResult.duplicateCount > 0) append("，跳过已存在或重复的 ${writeResult.duplicateCount} 条")
+            if (failedCount > 0) append("，${failedCount} 条失败")
+            if (firstFailureType != null) append("（系统异常类型：$firstFailureType）")
+            append("。请在恢复完成后把默认短信应用切回原来的应用")
+        }
+        return ExtendedBackupResult(
+            type = ExtendedDataType.SMS,
+            success = success,
+            itemCount = writeResult.insertedCount,
+            filePath = inFile.absolutePath,
+            message = message
+        )
+    }
+
+    /**
+     * 读取当前短信 Provider 的最小去重字段；正文仅短暂驻留内存，不落日志或额外文件。
+     *
+     * @return 设备现存短信的地址、正文、时间与类型集合。
+     * @throws IllegalStateException 当 Provider 未返回可查询游标时抛出，避免在无法去重时继续写入。
+     */
+    private fun queryExistingSmsIdentities(): Set<SmsRestoreIdentity> {
+        val projection = arrayOf(
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.TYPE
+        )
+        val identities = HashSet<SmsRestoreIdentity>()
+        val cursor = context.contentResolver.query(Telephony.Sms.CONTENT_URI, projection, null, null, null)
+            ?: throw IllegalStateException("系统短信 Provider 未返回查询游标")
+        cursor.use {
+            val addressIndex = it.getColumnIndex(Telephony.Sms.ADDRESS)
+            val bodyIndex = it.getColumnIndex(Telephony.Sms.BODY)
+            val dateIndex = it.getColumnIndex(Telephony.Sms.DATE)
+            val typeIndex = it.getColumnIndex(Telephony.Sms.TYPE)
+            while (it.moveToNext()) {
+                val address = if (addressIndex >= 0) it.getString(addressIndex).orEmpty() else ""
+                val body = if (bodyIndex >= 0) it.getString(bodyIndex).orEmpty() else ""
+                val date = if (dateIndex >= 0) it.getLong(dateIndex).coerceAtLeast(0L) else 0L
+                val type = if (typeIndex >= 0) {
+                    SmsRestoreSupport.normalizedMessageType(it.getInt(typeIndex))
+                } else {
+                    Telephony.Sms.MESSAGE_TYPE_INBOX
+                }
+                identities += SmsRestoreIdentity(address, body, date, type)
+            }
+        }
+        return identities
     }
 
     /**
@@ -1725,22 +1817,6 @@ class ExtendedDataBackupService(
          */
         internal fun isBatchRestoreSuccessful(totalRows: Int, restoredRows: Int): Boolean =
             totalRows == 0 || restoredRows > 0
-
-        /**
-         * 构造短信归档已校验但没有写入系统短信库的结果，避免界面将只读检查显示为恢复成功。
-         *
-         * @param file 已验证的短信 JSON 归档文件；文件内容不会被修改。
-         * @param archivedCount 归档中记录的短信条数。
-         * @return 明确标记为恢复失败并保留归档路径的结果。
-         */
-        internal fun buildSmsNotRestoredResult(file: File, archivedCount: Int): ExtendedBackupResult =
-            ExtendedBackupResult(
-                type = ExtendedDataType.SMS,
-                success = false,
-                itemCount = 0,
-                filePath = file.absolutePath,
-                message = "已校验 $archivedCount 条短信备份，但当前版本未写入系统短信库；原备份文件已保留"
-            )
 
         /**
          * 生成备份系统 Wi-Fi 配置的特权 Shell 脚本。

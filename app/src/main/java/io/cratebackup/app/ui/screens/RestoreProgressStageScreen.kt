@@ -1,5 +1,8 @@
 package io.cratebackup.app.ui.screens
 
+import android.content.Intent
+import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -38,6 +41,7 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -58,6 +62,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.ExtendedDataType
@@ -89,6 +94,7 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
  *    体素切片逐块向上沿抛物线飞入顶部 4×4 图标框重建真实应用图标！
  * 3. 当后端已全部恢复完毕（`restoreState.isEngineFinished`）而视觉编排仍在收尾时，
  *    显示「后台已全部恢复 · 跳过动画」胶囊按钮。
+ * 4. 短信恢复成功后提供系统默认短信应用设置入口，方便用户立即切回原短信应用。
  *
  * @param uiState 全局 UI 状态快照。
  * @param onCancelRestore 取消正在进行的批量恢复任务回调。
@@ -102,6 +108,7 @@ fun RestoreProgressStageScreen(
     onFinishGoHome: () -> Unit,
     onFinishBackToVault: () -> Unit
 ) {
+    val context = LocalContext.current
     val restore = uiState.restoreState
     val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
     val reducedMotion = rememberReducedMotionEnabled()
@@ -112,6 +119,11 @@ fun RestoreProgressStageScreen(
         selectedArchives
     } else {
         remember(restore.currentArchive?.id) { listOfNotNull(restore.currentArchive) }
+    }
+    val smsRestoreCompleted = remember(batchArchives, restore.completedIds) {
+        batchArchives.any { archive ->
+            archive.id in restore.completedIds && resolveArchiveExtendedType(archive) == ExtendedDataType.SMS
+        }
     }
 
     // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与反向拆箱舞台同步刷新。
@@ -414,6 +426,25 @@ fun RestoreProgressStageScreen(
                                 containerColor = CrateColors.AcrylicMint,
                                 modifier = Modifier.weight(1f),
                                 onClick = onFinishBackToVault
+                            )
+                        }
+                        if (smsRestoreCompleted) {
+                            CartoonButton(
+                                text = "切回原短信应用",
+                                leadingIcon = Icons.Rounded.Sms,
+                                containerColor = CrateColors.AcrylicMint,
+                                modifier = Modifier.fillMaxWidth(),
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "无法打开默认应用设置，请在系统设置中切回原短信应用",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
                             )
                         }
                     }

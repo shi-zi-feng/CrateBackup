@@ -1954,7 +1954,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 启动当前还原批次内已勾选归档的满速批量还原任务。
      *
      * 按顺序解包并执行 Root 全量还原或非 Root 安装器还原，实时推送 `currentArchive`、`completedIds`、
-     * `failedIds`、`bytesRestored`、`totalBytes`，全部结束后标记 `isEngineFinished = true` 以供前端决定是否跳过追赶动画。
+     * `failedIds`、`bytesRestored`、`totalBytes`。SMS 归档要求调用方已通过系统默认短信应用角色确认，服务在 IO 协程中写入 Provider，
+     * 并将短信恢复结果并入最终状态；全部结束后标记 `isEngineFinished = true` 以供前端决定是否跳过追赶动画。
      *
      * @param passphraseOverride 可选本次临时覆盖解密口令（为空时回落设置中的默认口令；严禁记录日志）。
      * @param fileRestoreTarget 本批次文件归档另选的 SAF 目录，留空时尝试原目录。
@@ -2034,6 +2035,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val completedIds = LinkedHashSet<String>()
             val failedIds = LinkedHashMap<String, String>()
             val fileRestoreMessages = ArrayList<String>()
+            val smsRestoreMessages = ArrayList<String>()
             val liveRestoreFrames = ConcurrentHashMap<String, List<ExtendedVisualFrame>>(initialRestoreFrames)
             var bytesRestored = 0L
             var cancelled = false
@@ -2137,6 +2139,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         if (archive.extendedDataType == ExtendedDataType.FILES && outcome.message.isNotBlank()) {
                             fileRestoreMessages.add(outcome.message)
                         }
+                        if (archive.extendedDataType == ExtendedDataType.SMS && outcome.message.isNotBlank()) {
+                            smsRestoreMessages.add(outcome.message)
+                        }
                     } else {
                         failedIds[archive.id] = outcome.message
                     }
@@ -2152,12 +2157,18 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 } else {
                     ""
                 }
+                val smsRestoreSuffix = if (smsRestoreMessages.isNotEmpty()) {
+                    " · ${smsRestoreMessages.joinToString("；")}"
+                } else {
+                    ""
+                }
                 val finalMessage = when {
                     cancelled -> "已取消批量还原（已完成 ${completedIds.size}/$totalCount）"
                     totalCount == 1 && fileRestoreMessages.size == 1 -> fileRestoreMessages.first()
-                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）$fileRestoreSuffix"
+                    totalCount == 1 && smsRestoreMessages.size == 1 -> smsRestoreMessages.first()
+                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）$fileRestoreSuffix$smsRestoreSuffix"
                     completedIds.isEmpty() -> "批量还原失败：${failedIds.values.firstOrNull() ?: "请检查权限"}"
-                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个$fileRestoreSuffix"
+                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个$fileRestoreSuffix$smsRestoreSuffix"
                 }
 
                 _uiState.update { state ->
