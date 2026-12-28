@@ -631,7 +631,50 @@ fn commit_chunk_temp(temp_path: &Path, final_path: &Path) -> std::io::Result<boo
     }
 }
 
-/// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3。
+/// 根据 CDC 快照文件绝对路径推导并校验所属去重仓库根目录。
+///
+/// 严格要求快照文件位于 `<vaultDir>/snapshots/` 目录下，且 `snapshots`、`vaultDir`
+/// 及 `chunks` 均为真实目录（非符号链接），禁止猜测或回退到无关目录。
+///
+/// # 参数
+/// - `snapshot_path`: 快照文件绝对路径。
+///
+/// # 返回
+/// 校验通过的去重仓库根目录路径；目录结构不合法或含符号链接时返回 `CoreError::InvalidArgument`。
+pub fn resolve_cdc_vault_from_snapshot(snapshot_path: &Path) -> CoreResult<PathBuf> {
+    let snapshots_dir = snapshot_path
+        .parent()
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("snapshots"))
+        .ok_or_else(|| CoreError::InvalidArgument("CDC 快照目录无效".into()))?;
+    let snapshots_meta = fs::symlink_metadata(snapshots_dir)
+        .map_err(|_| CoreError::InvalidArgument("CDC 快照目录不可访问".into()))?;
+    if snapshots_meta.file_type().is_symlink() || !snapshots_meta.is_dir() {
+        return Err(CoreError::InvalidArgument("CDC 快照目录无效".into()));
+    }
+
+    let vault_dir = snapshots_dir
+        .parent()
+        .ok_or_else(|| CoreError::InvalidArgument("CDC 仓库根目录无效".into()))?;
+    let vault_meta = fs::symlink_metadata(vault_dir)
+        .map_err(|_| CoreError::InvalidArgument("CDC 仓库根目录不可访问".into()))?;
+    if vault_meta.file_type().is_symlink() || !vault_meta.is_dir() {
+        return Err(CoreError::InvalidArgument("CDC 仓库根目录无效".into()));
+    }
+
+    let chunks_dir = vault_dir.join("chunks");
+    let chunks_meta = fs::symlink_metadata(&chunks_dir)
+        .map_err(|_| CoreError::InvalidArgument("CDC 分块目录缺失".into()))?;
+    if chunks_meta.file_type().is_symlink() || !chunks_meta.is_dir() {
+        return Err(CoreError::InvalidArgument("CDC 分块目录无效".into()));
+    }
+
+    Ok(vault_dir.to_path_buf())
+}
+
+/// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3 与文件长度。
+///
+/// 仅读取快照实际引用的分块，通过 `sanitize_relative_path`、`ensure_dir_no_symlink` 与
+/// `create_file_no_symlink` 阻断目录穿越与符号链接逃逸，且不对恢复目标执行 `chown`。
 pub fn cdc_restore_snapshot(
     vault_dir: &str,
     snapshot_path: &str,
@@ -656,6 +699,9 @@ pub fn cdc_restore_snapshot(
     )?;
     let text = String::from_utf8(raw)?;
     let snapshot: CdcSnapshot = serde_json::from_str(&text)?;
+    if snapshot.schema_version != 1 {
+        return Err(CoreError::InvalidArgument("不支持的 CDC 版本".into()));
+    }
 
     let vault_root = Path::new(vault_dir);
     let target_root = Path::new(target_dir);
@@ -672,18 +718,29 @@ pub fn cdc_restore_snapshot(
             continue;
         }
         if record.is_dir {
+            if !record.chunk_hashes.is_empty() || record.size != 0 {
+                return Err(CoreError::InvalidArchive("CDC 目录条目无效".into()));
+            }
             ensure_dir_no_symlink(target_root, &safe_rel)?;
             continue;
         }
 
         let file = create_file_no_symlink(target_root, &safe_rel)?;
         let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
+        let mut remaining = record.size;
         for hash in &record.chunk_hashes {
             tracker.check_cancelled()?;
             let chunk_bytes = read_and_verify_chunk(vault_root, hash)?;
+            let chunk_len = chunk_bytes.len() as u64;
+            remaining = remaining
+                .checked_sub(chunk_len)
+                .ok_or_else(|| CoreError::InvalidArchive("CDC 分块超出文件长度".into()))?;
             writer.write_all(&chunk_bytes)?;
-            bytes_restored = bytes_restored.saturating_add(chunk_bytes.len() as u64);
-            tracker.advance(chunk_bytes.len() as u64)?;
+            bytes_restored = bytes_restored.saturating_add(chunk_len);
+            tracker.advance(chunk_len)?;
+        }
+        if remaining != 0 {
+            return Err(CoreError::InvalidArchive("CDC 文件缺少分块".into()));
         }
         writer.flush()?;
         files_restored = files_restored.saturating_add(1);
