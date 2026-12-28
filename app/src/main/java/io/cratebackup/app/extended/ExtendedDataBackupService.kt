@@ -319,7 +319,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 在 IO 协程中执行单项备份，Wi-Fi 操作跨实例互斥，失败时隐藏敏感异常，取消继续传播。
+     * 在 IO 协程中执行单项备份，Wi-Fi 和桌面操作分别跨实例互斥，失败时隐藏敏感异常，取消继续传播。
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
@@ -345,7 +345,7 @@ class ExtendedDataBackupService(
                 ExtendedDataType.SMS -> backupSms(extendedDir)
                 ExtendedDataType.CALL_LOGS -> backupCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> wifiMutex.withLock { backupWifiConfig(extendedDir) }
-                ExtendedDataType.LAUNCHER_LAYOUT -> backupLauncherLayout(extendedDir)
+                ExtendedDataType.LAUNCHER_LAYOUT -> launcherMutex.withLock { backupLauncherLayout(extendedDir) }
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.backupSelectedFolder(context, type, extendedDir, isCancelled)
                     .toBackupResult(type, extendedDir)
@@ -381,8 +381,8 @@ class ExtendedDataBackupService(
                 success = false,
                 itemCount = 0,
                 filePath = "",
-                message = if (type == ExtendedDataType.WIFI_CONFIG) {
-                    "Wi-Fi 配置备份失败，请检查文件和存储权限"
+                message = if (type == ExtendedDataType.WIFI_CONFIG || type == ExtendedDataType.LAUNCHER_LAYOUT) {
+                    "${type.label}备份失败，请检查文件和存储权限"
                 } else {
                     "${type.label}备份失败：${t.message ?: t.javaClass.simpleName}"
                 }
@@ -408,7 +408,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 在 IO 协程中执行单项恢复，Wi-Fi 操作跨实例互斥，失败时隐藏敏感异常，取消继续传播。
+     * 在 IO 协程中执行单项恢复，Wi-Fi 和桌面操作分别跨实例互斥，失败时隐藏敏感异常，取消继续传播。
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
@@ -437,7 +437,7 @@ class ExtendedDataBackupService(
                 ExtendedDataType.SMS -> restoreSms(extendedDir)
                 ExtendedDataType.CALL_LOGS -> restoreCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> wifiMutex.withLock { restoreWifiConfig(extendedDir) }
-                ExtendedDataType.LAUNCHER_LAYOUT -> restoreLauncherLayout(extendedDir)
+                ExtendedDataType.LAUNCHER_LAYOUT -> launcherMutex.withLock { restoreLauncherLayout(extendedDir) }
                 ExtendedDataType.FILES -> UserFileBackup.restore(context, extendedDir, fileRestoreTarget, rootShellHelper, isCancelled)
                     .toBackupResult(type, extendedDir)
                 ExtendedDataType.NOTES,
@@ -478,8 +478,8 @@ class ExtendedDataBackupService(
                 success = false,
                 itemCount = 0,
                 filePath = "",
-                message = if (type == ExtendedDataType.WIFI_CONFIG) {
-                    "Wi-Fi 配置恢复失败，请检查文件和存储权限"
+                message = if (type == ExtendedDataType.WIFI_CONFIG || type == ExtendedDataType.LAUNCHER_LAYOUT) {
+                    "${type.label}恢复失败，请检查文件和存储权限"
                 } else {
                     "${type.label}恢复失败：${t.message ?: t.javaClass.simpleName}"
                 }
@@ -1257,51 +1257,50 @@ class ExtendedDataBackupService(
             )
         }
 
-        val layoutRoot = File(extendedDir, "launcher_layout").apply { mkdirs() }
+        val layoutRoot = File(extendedDir, "launcher_layout")
         val pkgDir = File(layoutRoot, launcherPkg)
-        // 先复制到独立暂存目录，避免特权复制失败时提前清空既有桌面布局备份。
+        require(!Files.isSymbolicLink(extendedDir.toPath()) && !Files.isSymbolicLink(layoutRoot.toPath()))
+        Files.createDirectories(layoutRoot.toPath())
         val stageDir = Files.createTempDirectory(layoutRoot.toPath(), ".${launcherPkg}.stage-").toFile()
-        val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-        val script = buildBackupLauncherLayoutScript(launcherPkg, stageDir.absolutePath, callerUid)
-        val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
-
-        val fileCount = countRegularFiles(stageDir)
-        if (!result.isSuccess || fileCount == 0) {
-            runCatching { stageDir.deleteRecursively() }
+        try {
+            val script = buildBackupLauncherLayoutScript(launcherPkg, stageDir.absolutePath, Process.myUid())
+            val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
+            // 失败目录可能残留链接或不完整数据库，禁止继续统计或发布。
+            val fileCount = if (result.isSuccess) countLauncherFiles(stageDir) else 0
+            if (fileCount == 0) {
+                return ExtendedBackupResult(
+                    type = ExtendedDataType.LAUNCHER_LAYOUT,
+                    success = false,
+                    filePath = pkgDir.absolutePath,
+                    message = when {
+                        result.timedOut -> "桌面布局复制超时，请稍后重试"
+                        result.exitCode == 7 -> "桌面布局正在变化，请停止调整布局后重试"
+                        !result.isSuccess -> "桌面布局复制失败，请检查 Root 授权（退出码 ${result.exitCode}）"
+                        else -> "默认桌面的 CE 和 DE 目录中均未找到可备份的布局文件"
+                    }
+                )
+            }
+            val meta = JSONObject().apply {
+                put("launcherPackage", launcherPkg)
+                put("exportedAtEpochMs", System.currentTimeMillis())
+                put("fileCount", fileCount)
+            }
+            publishLauncherLayout(stageDir, pkgDir, meta.toString(2))
             return ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
-                success = false,
+                success = true,
+                itemCount = fileCount,
                 filePath = pkgDir.absolutePath,
-                message = when {
-                    result.timedOut -> "桌面布局复制超时，请稍后重试"
-                    result.exitCode == 7 -> "桌面数据库正在变化，请停止调整布局后重试"
-                    !result.isSuccess -> "桌面布局复制失败，请检查 Root 授权（退出码 ${result.exitCode}）"
-                    else -> "默认桌面（$launcherPkg）的 CE 和 DE 目录中均未找到可备份的布局文件"
-                }
+                message = "已备份默认桌面（$launcherPkg）布局配置，共 $fileCount 个文件"
             )
+        } finally {
+            deleteLauncherTree(stageDir)
         }
-        swapDirectorySafely(stageDir, pkgDir)
-
-        val metaFile = File(layoutRoot, LAUNCHER_META_FILE_NAME)
-        val metaObj = JSONObject().apply {
-            put("launcherPackage", launcherPkg)
-            put("exportedAtEpochMs", System.currentTimeMillis())
-            put("fileCount", fileCount)
-        }
-        writeFileAtomicallyUtf8(metaFile, metaObj.toString(2))
-
-        return ExtendedBackupResult(
-            type = ExtendedDataType.LAUNCHER_LAYOUT,
-            success = true,
-            itemCount = fileCount,
-            filePath = pkgDir.absolutePath,
-            message = "已备份默认桌面（$launcherPkg）布局配置，共 $fileCount 个文件"
-        )
     }
 
     /**
      * 在调用方 IO 协程中恢复默认桌面的 CE 和 DE 布局，并修复属主与 SELinux 上下文。
-     * 目标包名不匹配时拒绝写入，脚本失败返回错误，元数据读取异常由上层处理。
+     * 核对当前桌面、非空文件及元数据计数后才执行 Root 暂存，读取异常由上层脱敏处理。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @return 桌面布局恢复结果。
@@ -1317,7 +1316,9 @@ class ExtendedDataBackupService(
 
         val layoutRoot = File(extendedDir, "launcher_layout")
         val metaFile = File(layoutRoot, LAUNCHER_META_FILE_NAME)
-        if (!metaFile.exists() || !metaFile.isFile) {
+        if (Files.isSymbolicLink(extendedDir.toPath()) || Files.isSymbolicLink(layoutRoot.toPath()) ||
+            !Files.isRegularFile(metaFile.toPath(), LinkOption.NOFOLLOW_LINKS) || metaFile.length() !in 1L..65536L
+        ) {
             return ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
@@ -1326,7 +1327,11 @@ class ExtendedDataBackupService(
             )
         }
 
-        val meta = JSONObject(metaFile.readText(Charsets.UTF_8))
+        val meta = try {
+            JSONObject(metaFile.readText(Charsets.UTF_8))
+        } catch (_: Exception) {
+            return ExtendedBackupResult(type = ExtendedDataType.LAUNCHER_LAYOUT, success = false, message = "桌面布局备份记录损坏")
+        }
         val launcherPkg = meta.optString("launcherPackage", "").trim()
         if (!RootShellHelper.isValidPackageName(launcherPkg)) {
             return ExtendedBackupResult(
@@ -1346,18 +1351,23 @@ class ExtendedDataBackupService(
             )
         }
         val srcDir = File(layoutRoot, launcherPkg)
-        if (!srcDir.exists() || !srcDir.isDirectory) {
+        val restoredFiles = if (Files.isDirectory(srcDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            countLauncherFiles(srcDir)
+        } else {
+            0
+        }
+        // 老归档可以没有计数；提供了计数就必须匹配，避免部分解包后清空设备布局。
+        if (restoredFiles == 0 || (meta.has("fileCount") && meta.optInt("fileCount", -1) != restoredFiles)) {
             return ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
                 filePath = srcDir.absolutePath,
-                message = "未找到对应桌面（$launcherPkg）的布局数据目录"
+                message = "桌面布局文件缺失或数量不符，已停止恢复"
             )
         }
 
         val script = buildRestoreLauncherLayoutScript(launcherPkg, srcDir.absolutePath)
         val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
-        val restoredFiles = countRegularFiles(srcDir)
         return if (result.isSuccess) {
             ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
@@ -1371,23 +1381,29 @@ class ExtendedDataBackupService(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
                 filePath = srcDir.absolutePath,
-                message = if (result.timedOut) "恢复桌面布局超时" else "恢复桌面布局失败（退出码 ${result.exitCode}）"
+                message = when {
+                    result.timedOut -> "恢复桌面布局超时，请检查当前桌面"
+                    result.exitCode == 9 -> "无法确认桌面布局回滚或清理结果，请检查当前桌面"
+                    else -> "恢复桌面布局失败（退出码 ${result.exitCode}）"
+                }
             )
         }
     }
 
     /**
-     * 解析当前设备默认桌面（Home Launcher）的应用包名。
+     * 在调用方 IO 协程中仅解析主用户默认桌面，拒绝选择器和本应用，避免跨用户操作或强停自身。
      *
-     * @return 默认桌面应用包名；无法解析或返回系统选择器占位名时返回 `null`。
+     * @return 默认桌面应用包名，无法安全识别时返回 `null`。
      */
     private fun resolveDefaultLauncherPackage(): String? {
+        // 脚本固定访问用户 0 的 CE 和 DE，不能将其他用户解析出的默认桌面套用到这两个目录。
+        if (Process.myUid() / 100_000 != 0) return null
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val resolved = runCatching {
             context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
         }.getOrNull()
         val pkg = resolved?.activityInfo?.packageName?.trim()
-        if (pkg.isNullOrBlank() || pkg == "android") return null
+        if (pkg.isNullOrBlank() || pkg == "android" || pkg == context.packageName) return null
         return pkg
     }
 
@@ -1432,31 +1448,56 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过同级目录重命名将新备份暂存目录切换至正式目录，切换失败时自动回滚旧副本。
+     * 在布局互斥锁内发布目录和 UTF-8 元数据。先写好临时元数据，保留旧目录直到元数据切换成功。
      *
-     * @param stageDir 已完整写入且文件数非零的新暂存目录。
-     * @param targetDir 正式备份目录。
-     * @throws java.io.IOException 当目录重命名失败时抛出。
+     * @param stageDir 本次已完成核验的暂存目录，由调用方清理。
+     * @param targetDir 默认桌面包对应的正式目录，不影响其他包。
+     * @param metadata 已序列化的布局元数据。
+     * @return 成功时正常返回，移动失败时尝试还原旧目录并抛出异常，回滚失败保留旧副本。
      */
-    private fun swapDirectorySafely(stageDir: File, targetDir: File) {
-        val backupOldDir = if (targetDir.exists()) {
-            File(targetDir.parentFile, ".${targetDir.name}.bak-${UUID.randomUUID()}")
-        } else {
-            null
-        }
-        if (backupOldDir != null) {
-            movePathAtomically(targetDir, backupOldDir)
-        }
+    private fun publishLauncherLayout(stageDir: File, targetDir: File, metadata: String) {
+        val root = requireNotNull(targetDir.parentFile)
+        val old = File(root, ".${targetDir.name}.bak-${UUID.randomUUID()}")
+        val temporary = Files.createTempFile(root.toPath(), ".launcher-", ".tmp")
         try {
-            movePathAtomically(stageDir, targetDir)
-        } catch (failure: Exception) {
-            // 新暂存目录切换失败时回滚既有备份，避免丢失上一份可用桌面布局。
-            if (backupOldDir != null && backupOldDir.exists() && !targetDir.exists()) {
-                runCatching { movePathAtomically(backupOldDir, targetDir) }
+            temporary.toFile().writeText(metadata, Charsets.UTF_8)
+            val existing = Files.exists(targetDir.toPath(), LinkOption.NOFOLLOW_LINKS)
+            if (existing) {
+                require(Files.isDirectory(targetDir.toPath(), LinkOption.NOFOLLOW_LINKS))
+                movePathAtomically(targetDir, old)
             }
-            throw failure
+            try {
+                movePathAtomically(stageDir, targetDir)
+                Files.move(
+                    temporary,
+                    File(root, LAUNCHER_META_FILE_NAME).toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            } catch (failure: Exception) {
+                if (!stageDir.exists()) movePathAtomically(targetDir, stageDir)
+                if (existing && !targetDir.exists()) movePathAtomically(old, targetDir)
+                throw failure
+            }
+            if (existing) deleteLauncherTree(old)
+        } finally {
+            temporary.toFile().delete()
         }
-        backupOldDir?.deleteRecursively()
+    }
+
+    /**
+     * 在调用方 IO 协程中清理私有暂存或旧副本，使用默认不跟随符号链接的遍历，避免越界删除。
+     *
+     * @param dir 本次创建并独占的临时目录。
+     * @return 无返回值，已移走或权限不足时结束清理，保留原操作结果。
+     */
+    private fun deleteLauncherTree(dir: File) {
+        if (!Files.exists(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        runCatching {
+            Files.walk(dir.toPath()).use { paths ->
+                paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
     }
 
     /**
@@ -1474,28 +1515,34 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 递归统计目录内的常规文件数量。
+     * 在调用方 IO 协程内按旧 CE 路径及可选 user_de 路径统计布局，忽略无关目录，拒绝链接和特殊文件。
      *
-     * @param dir 目标目录。
-     * @return 文件总数。
+     * @param dir 包名对应的归档或暂存根目录。
+     * @return 允许恢复的常规文件总数，全部为空文件时返回零，不安全路径或读取异常阻止提交。
      */
-    private fun countRegularFiles(dir: File): Int {
-        if (!dir.exists() || !dir.isDirectory) return 0
+    private fun countLauncherFiles(dir: File): Int {
+        require(Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS))
         var count = 0
-        val stack = ArrayDeque<File>()
-        stack.addLast(dir)
-        while (stack.isNotEmpty()) {
-            val current = stack.removeLast()
-            val children = current.listFiles() ?: continue
-            for (child in children) {
-                if (child.isDirectory) {
-                    stack.addLast(child)
-                } else if (child.isFile) {
-                    count++
+        var hasData = false
+        for (base in listOf(dir, File(dir, "user_de"))) {
+            if (Files.notExists(base.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            require(Files.isDirectory(base.toPath(), LinkOption.NOFOLLOW_LINKS))
+            for (folder in launcherFolders) {
+                val path = File(base, folder).toPath()
+                if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) continue
+                require(Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS))
+                Files.walk(path).use { paths ->
+                    paths.forEach { entry ->
+                        if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) {
+                            require(Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS))
+                            if (!hasData && Files.size(entry) > 0L) hasData = true
+                            count++
+                        }
+                    }
                 }
             }
         }
-        return count
+        return if (hasData) count else 0
     }
 
     /**
@@ -1831,6 +1878,9 @@ class ExtendedDataBackupService(
         /** 跨服务实例串行执行本进程内的 Wi-Fi 备份和恢复，避免多个操作互相覆盖回滚副本。 */
         private val wifiMutex = Mutex()
 
+        /** 防止本进程多实例并发切换桌面目录或交叉读取归档元数据。 */
+        private val launcherMutex = Mutex()
+
         /**
          * 判断联系人或通话记录批量恢复是否可视为成功。
          *
@@ -1979,12 +2029,23 @@ class ExtendedDataBackupService(
          * CE 保留旧归档的相对路径，DE 使用独立子目录，两个区域的同名文件互不覆盖。
          *
          * @param launcherPkg 已校验的默认桌面包名。
-         * @return 系统目录的 Shell 安全字面量与归档相对后缀，不执行 I/O。
+         * @return 系统目录的 Shell 安全字面量与归档相对后缀，不执行 I/O，包名非法时抛出异常。
          */
-        private fun launcherLocations(launcherPkg: String) = listOf(
-            RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg") to "",
-            RootShellHelper.quoteShellArg("/data/user_de/0/$launcherPkg") to "/user_de"
-        )
+        private fun launcherLocations(launcherPkg: String): List<Pair<String, String>> {
+            require(RootShellHelper.isValidPackageName(launcherPkg))
+            return listOf(
+                RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg") to "",
+                RootShellHelper.quoteShellArg("/data/user_de/0/$launcherPkg") to "/user_de"
+            )
+        }
+
+        /**
+         * 供 Root 脚本在复制、比较和递归修改权限前验证目录。
+         * 参数为已引用的绝对目录，find 不跟随链接，遍历失败或含特殊文件时返回非零退出码。
+         */
+        private const val launcherTreeGuard =
+            $$"""check_tree() { [ -d "$1" ] && [ ! -L "$1" ] || exit 6; """ +
+                $$"""BAD=$(find "$1" ! -type d ! -type f -print) || exit 6; [ -z "$BAD" ] || exit 6; }; """
 
         /** 仅允许数据库及偏好设置参与布局迁移，不复制桌面缓存和其他私有文件。 */
         private val launcherFolders = listOf("databases", "shared_prefs")
@@ -2003,8 +2064,8 @@ class ExtendedDataBackupService(
         }
 
         /**
-         * 生成从 CE、DE 导出布局的脚本，随数据库复制 WAL 等伴随文件。
-         * 复制期间发生变化时在新暂存目录内重试一次，持续变化则退出，防止提交不完整快照。
+         * 生成从 CE、DE 导出布局的命令，随数据库复制 WAL 等伴随文件。
+         * 复制后比较数据库和偏好设置，变化时重试一次，全部复制后再检查两个区域。
          *
          * @param launcherPkg 已校验的桌面包名。
          * @param stageDirPath 应用为本次备份独占的新建空目录。
@@ -2016,74 +2077,93 @@ class ExtendedDataBackupService(
             stageDirPath: String,
             callerUid: Int
         ): String = buildString {
+            require(callerUid > 0)
             val stage = RootShellHelper.quoteShellArg(stageDirPath)
-            append("set -e; umask 077; mkdir -p $stage; ")
-            // ColorOS 上仅递归修复顶层目录可能漏掉子文件的应用标签，因此逐批传入完整路径。
-            // 失败时也归还已复制文件，保证应用能清理私有暂存目录。
-            append("cleanup() { chown -R $callerUid:$callerUid $stage 2>/dev/null || true; ")
+            val locations = launcherLocations(launcherPkg)
+            append("set -e; umask 077; [ -d $stage ] && [ ! -L $stage ] || exit 6; ")
+            append("EXISTING=\$(find $stage -mindepth 1 -print); [ -z \"\$EXISTING\" ] || exit 6; ")
+            append(launcherTreeGuard)
+            // 失败时只归还不含链接和特殊文件的暂存目录，避免以 Root 递归修改链接目标。
+            append("cleanup() { check_tree $stage; chown -R $callerUid:$callerUid $stage 2>/dev/null || true; ")
             append("find $stage -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true; }; trap cleanup EXIT; ")
-            for ((base, suffix) in launcherLocations(launcherPkg)) {
+            for ((base, suffix) in locations) {
+                append("[ ! -L $base ] || exit 6; ")
                 for (folder in launcherFolders) {
                     val src = "$base/$folder"
                     val dst = "$stage$suffix/$folder"
-                    // 不保留桌面 UID 和安全标签，也不允许通过符号链接引入其他应用的数据。
-                    append("if [ -d $src ]; then mkdir -p $stage$suffix; ")
-                    append("[ ! -L $src ] || exit 6; cp -RP $src $dst; ")
-                    if (folder == "databases") {
-                        append("if ! diff -qr $src $dst >/dev/null 2>&1; then ")
-                        append("rm -rf $dst; cp -RP $src $dst; diff -qr $src $dst >/dev/null 2>&1 || exit 7; fi; ")
-                    }
-                    append("fi; ")
+                    append("[ ! -L $src ] || exit 6; if [ -d $src ]; then mkdir -p $stage$suffix; ")
+                    append("check_tree $src; cp -RP $src $dst; check_tree $dst; ")
+                    append("if ! diff -qr $src $dst >/dev/null 2>&1; then ")
+                    append("rm -rf $dst; check_tree $src; cp -RP $src $dst; check_tree $dst; ")
+                    append("diff -qr $src $dst >/dev/null 2>&1 || exit 7; fi; fi; ")
                 }
             }
-            append("links=\$(find $stage -type l -print); [ -z \"\$links\" ] || exit 6; ")
-            append("chmod -R u+rwX,go-rwx $stage; ")
+            // 复制 DE 时 CE 也可能变化，整个快照发布前再次确认目录集合及内容。
+            for ((base, suffix) in locations) {
+                for (folder in launcherFolders) {
+                    val src = "$base/$folder"
+                    val dst = "$stage$suffix/$folder"
+                    append("if [ -d $src ] || [ -d $dst ]; then check_tree $src; ")
+                    append("diff -qr $src $dst >/dev/null 2>&1 || exit 7; fi; ")
+                }
+            }
+            append("check_tree $stage; chmod -R u+rwX,go-rwx $stage; ")
             append("(chown -R $callerUid:$callerUid $stage || exit 8); trap - EXIT; ")
             append("find $stage -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true")
         }
 
         /**
          * 为旧版仅含 CE 的布局和新版 CE、DE 布局生成恢复脚本。每个区域在自己的文件系统中暂存，
-         * 全部复制完成后才开始替换。任一替换失败时回滚两个区域，回滚失败保留旧目录供恢复。
+         * 全部非空目录复制核验后才停止桌面。替换、权限或标签修复失败则回滚，回滚失败保留旧目录。
          *
          * @param launcherPkg 已与当前默认桌面核对的包名。
          * @param srcDirPath 本次解包出的桌面目录，归档内容不得指定系统目标路径。
-         * @return 由调用方在 Root 进程执行的脚本，未发现可恢复目录或替换失败时返回非零退出码。
+         * @return 由调用方在 Root 进程执行的脚本，无可恢复文件或替换失败时返回非零退出码。
          */
         internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String = buildString {
             val pkg = RootShellHelper.quoteShellArg(launcherPkg)
             val src = RootShellHelper.quoteShellArg(srcDirPath)
             val locations = launcherLocations(launcherPkg)
-            append("set -e; umask 077; COMMITTED=0; FOUND=0; ")
-            append("links=\$(find $src -type l -print); [ -z \"\$links\" ] || exit 6; ")
-            // 只清理本次成功创建的目录，不能接管上一次意外退出留下的备份。
-            append("cleanup() { set +e; ")
+            append("set -e; set -o pipefail; umask 077; COMMITTED=0; FOUND=0; READY0=0; READY1=0; ")
+            append(launcherTreeGuard)
+            append("check_tree $src; ")
+            // 仅清理本次创建的目录。若桌面自行重启并重建了目录，保留旧副本并报告回滚异常。
+            append("cleanup() { STATUS=\$?; trap - EXIT HUP INT TERM; set +e; ")
             for ((index, location) in locations.withIndex()) {
                 val dst = location.first
                 append("if [ \"\$READY$index\" = 1 ]; then ")
                 append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
                 append("if [ \"\$COMMITTED\" = 0 ]; then ")
                 for (folder in launcherFolders) {
-                    // 只有已移走原目录或已标记原目录不存在的项才需要回滚。
-                    append("if [ -e \"\$BAK/$folder\" ] || [ -L \"\$BAK/$folder\" ] || [ -f \"\$BAK/.$folder.absent\" ]; then ")
-                    append("if [ ! -e \"\$STAGE/$folder\" ]; then mv $dst/$folder \"\$STAGE/$folder\"; fi; ")
-                    append("if [ -f \"\$BAK/.$folder.absent\" ]; then rm -f \"\$BAK/.$folder.absent\"; ")
-                    append("elif [ ! -e $dst/$folder ] && [ ! -L $dst/$folder ]; then mv \"\$BAK/$folder\" $dst/$folder; fi; fi; ")
+                    val id = "ID${index}_$folder"
+                    append("if [ -d \"\$BAK/$folder\" ] || [ -f \"\$BAK/.$folder.absent\" ]; then ")
+                    append("if [ ! -e \"\$STAGE/$folder\" ] && [ \"\$(stat -c '%d:%i' $dst/$folder)\" = \"\$$id\" ]; then ")
+                    append("mv $dst/$folder \"\$STAGE/$folder\" || STATUS=9; fi; ")
+                    append("if [ -e $dst/$folder ] || [ -L $dst/$folder ]; then STATUS=9; ")
+                    append("elif [ -f \"\$BAK/.$folder.absent\" ]; then rm -f \"\$BAK/.$folder.absent\"; ")
+                    append("else mv \"\$BAK/$folder\" $dst/$folder || STATUS=9; fi; fi; ")
                 }
-                append("rmdir \"\$BAK\"; else rm -rf \"\$BAK\"; fi; rm -rf \"\$STAGE\"; fi; ")
+                append("rmdir \"\$BAK\" || STATUS=9; else rm -rf \"\$BAK\" || STATUS=9; fi; rm -rf \"\$STAGE\"; fi; ")
             }
-            append("}; trap cleanup EXIT; ")
+            append("exit \"\$STATUS\"; }; trap cleanup EXIT; trap 'exit 8' HUP INT TERM; ")
             for ((index, location) in locations.withIndex()) {
                 val (dst, suffix) = location
                 val source = "$src$suffix"
                 append("if [ -d $source/databases ] || [ -d $source/shared_prefs ]; then ")
-                append("[ -d $dst ] || exit 3; OWNER=\$(stat -c '%u:%g' $dst); [ -n \"\$OWNER\" ] || exit 4; ")
+                append("check_tree $source; ")
+                append("[ -d $dst ] && [ ! -L $dst ] || exit 3; ")
+                append("OWNER=\$(stat -c '%u:%g' $dst); [ -n \"\$OWNER\" ] || exit 4; ")
                 append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
                 append("mkdir -m 700 \"\$STAGE\"; mkdir -m 700 \"\$BAK\" || { rmdir \"\$STAGE\"; exit 4; }; ")
-                append("READY$index=1; FOUND=1; ")
+                append("READY$index=1; ")
                 for (folder in launcherFolders) {
-                    append("if [ -d $source/$folder ]; then cp -RP $source/$folder \"\$STAGE/$folder\"; ")
-                    append("chown -R \"\$OWNER\" \"\$STAGE/$folder\"; fi; ")
+                    // 旧归档可能包含空的偏好设置目录，不能用它覆盖设备上已有的非空目录。
+                    append("if [ -d $source/$folder ]; then ")
+                    append("FILES=\$(find $source/$folder -type f -size +0c -print); if [ -n \"\$FILES\" ]; then ")
+                    append("cp -RP $source/$folder \"\$STAGE/$folder\"; check_tree \"\$STAGE/$folder\"; ")
+                    append("diff -qr $source/$folder \"\$STAGE/$folder\" >/dev/null 2>&1 || exit 7; ")
+                    append("chmod -R u+rwX,go-rwx \"\$STAGE/$folder\"; chown -R \"\$OWNER\" \"\$STAGE/$folder\"; ")
+                    append("ID${index}_$folder=\$(stat -c '%d:%i' \"\$STAGE/$folder\"); FOUND=1; fi; fi; ")
                 }
                 append("fi; ")
             }
@@ -2092,11 +2172,19 @@ class ExtendedDataBackupService(
                 val dst = location.first
                 append("if [ \"\$READY$index\" = 1 ]; then ")
                 append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
+                append("CTX=\$(ls -Zd $dst 2>/dev/null | awk '{print \$1}') || CTX=; ")
                 for (folder in launcherFolders) {
                     append("if [ -d \"\$STAGE/$folder\" ]; then ")
-                    append("if [ -e $dst/$folder ] || [ -L $dst/$folder ]; then mv $dst/$folder \"\$BAK/$folder\"; ")
-                    append("else touch \"\$BAK/.$folder.absent\"; fi; mv \"\$STAGE/$folder\" $dst/$folder; ")
-                    append("(find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi; ")
+                    append("check_tree \"\$STAGE/$folder\"; [ ! -L $dst/$folder ] || exit 6; ")
+                    append("if [ -e $dst/$folder ]; then [ -d $dst/$folder ] || exit 6; mv $dst/$folder \"\$BAK/$folder\"; ")
+                    append("else touch \"\$BAK/.$folder.absent\"; fi; ")
+                    append("[ ! -e $dst/$folder ] && [ ! -L $dst/$folder ] || exit 7; ")
+                    append("mv \"\$STAGE/$folder\" $dst/$folder; ")
+                    append("[ \"\$(stat -c '%d:%i' $dst/$folder)\" = \"\$ID${index}_$folder\" ] || exit 7; ")
+                    // 优先沿用应用独有的 MCS 标签，若不可用则要求逐批 restorecon 成功。
+                    append("if [ -n \"\$CTX\" ] && chcon -R \"\$CTX\" $dst/$folder 2>/dev/null; then ")
+                    append("(find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); ")
+                    append("else find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || exit 8; fi; fi; ")
                 }
                 append("fi; ")
             }
