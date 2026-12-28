@@ -716,6 +716,10 @@ class BackupPipelineRepository(
                 return@withContext SingleBackupOutcome(cancelled = true)
             }
 
+            if (settings.encryptionEnabled && effectivePassphrase.isNullOrEmpty()) {
+                return@withContext SingleBackupOutcome(error = "加密口令不可用，已停止备份")
+            }
+
             // 1. SCANNING：采集 APK 与 Root 批处理暂存（实时汇报暂存子阶段并响应取消标志）
             emit(
                 stage = BackupStage.SCANNING,
@@ -898,6 +902,8 @@ class BackupPipelineRepository(
                 val baseArchive = existingRecords.firstOrNull { rec ->
                     rec.userId == app.userId &&
                         rec.packageName == app.packageName &&
+                        rec.encrypted == encrypted &&
+                        !rec.isCdcSnapshot && File(rec.archivePath).parentFile == outputDir &&
                         !rec.indexPath.isNullOrBlank() &&
                         (File(rec.indexPath).exists() ||
                             RootStoragePathResolver.isRootManagedPath(rec.indexPath))
@@ -1172,6 +1178,9 @@ class BackupPipelineRepository(
         iconPixelGrid: List<Int> = ExtendedAnimationVisualProvider.defaultPixelGrid(type),
         onStateUpdate: (ActiveBackupState) -> Unit
     ): SingleBackupOutcome = withContext(Dispatchers.IO) {
+        if (settings.encryptionEnabled && effectivePassphrase.isNullOrEmpty()) {
+            return@withContext SingleBackupOutcome(error = "加密口令不可用，已停止备份")
+        }
         val service = extendedDataBackupService
             ?: return@withContext SingleBackupOutcome(error = "扩展数据备份服务未初始化")
 
@@ -1460,6 +1469,8 @@ class BackupPipelineRepository(
                 val baseArchive = existing.firstOrNull { rec ->
                     rec.isExtendedData &&
                         rec.extendedDataType == type &&
+                        rec.encrypted == encrypted &&
+                        !rec.isCdcSnapshot && File(rec.archivePath).parentFile == outputDir &&
                         !rec.indexPath.isNullOrBlank() &&
                         (File(rec.indexPath).exists() ||
                             RootStoragePathResolver.isRootManagedPath(rec.indexPath))
@@ -1898,6 +1909,14 @@ class BackupPipelineRepository(
             } else if (archive.isIncremental) {
                 val allRecords = catalogStore.loadRecords(pruneMissing = true)
                 val chain = resolveIncrementalChain(archive, allRecords)
+                // 回溯遇到缺失父节点或循环会提前结束，不能把残缺链交给原生引擎覆盖现有数据。
+                val base = chain.firstOrNull()
+                if (base == null || base.isIncremental || !base.parentArchiveId.isNullOrBlank() ||
+                    chain.any { it.isCdcSnapshot || it.userId != archive.userId ||
+                        it.packageName != archive.packageName || it.extendedDataType != archive.extendedDataType }
+                ) {
+                    return@withContext RestoreOutcome(success = false, message = "增量备份依赖缺失或不匹配，已停止恢复")
+                }
                 val chainCacheDir = File(restoreDir, "root_incremental_cache")
                 val chainPaths = chain.map { chainRecord ->
                     if (chainRecord.id == archive.id) {

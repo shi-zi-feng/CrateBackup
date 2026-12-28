@@ -24,7 +24,6 @@ import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import io.cratebackup.app.nativebridge.RustBackupBridge
 import io.cratebackup.app.service.KeepAliveForegroundService
-import io.cratebackup.app.shizuku.ShizukuShellHelper
 import io.cratebackup.app.widget.CrateBackupWidgetProvider
 import java.io.File
 import java.text.SimpleDateFormat
@@ -41,9 +40,8 @@ import kotlinx.coroutines.flow.first
  * 1. 校验触发条件：若非强制执行（[ScheduleBackupManager.INPUT_FORCE_RUN]），则检查定时开关与夜间时段（`00:00..05:59`）；
  * 2. 尝试通过 [setForeground] 提升为 `dataSync` 前台任务以绕过 WorkManager 10 分钟限制（Android 12+ 后台受限时安全降级）；
  * 3. 确定目标应用集合：优先对历史已备份应用执行增量更新，若仓库为空则备份全部第三方用户应用；
- * 4. 注入 [RootShellHelper] 与 [ShizukuShellHelper]，调用 [BackupPipelineRepository] 逐个执行增量打包；
- * 5. 未被停止时执行版本保留清理：仅保留最新 `maxRetainedSnapshots` 份**未锁定**（`!record.isLocked`）会话，
- *    校验删除结果并对 Root 托管路径委托 `rootShellHelper.deleteRootPath`，**严禁删除任何已锁定快照**；
+ * 4. 确认 Root 与加密凭据可用后，由 [BackupPipelineRepository] 逐个执行增量打包；
+ * 5. 全部目标完成才允许清理，保护锁定记录及所有保留版本依赖的增量链；
  *    若存在 CDC 去重仓则同步调用 `nativeCdcPruneVault` 回收孤立数据块；
  * 6. 在 `finally` 中释放临时取消标记、刷新桌面小组件统计并恢复后台守护通知文案。
  *
@@ -58,7 +56,7 @@ class ScheduledBackupWorker(
     /**
      * 执行定时或一键触发的后台增量备份与过期快照清理。
      *
-     * @return 成功或条件不满足跳过均返回 [Result.success]；协程取消时严格向上抛出 [CancellationException]。
+     * @return 缺少 Root 或加密凭据时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
      */
     override suspend fun doWork(): Result {
         val forceRun = inputData.getBoolean(ScheduleBackupManager.INPUT_FORCE_RUN, false)
@@ -79,7 +77,6 @@ class ScheduledBackupWorker(
         }
 
         val rootShellHelper = RootShellHelper()
-        val shizukuShellHelper = ShizukuShellHelper()
         val nativeEngine = DefaultRustNativeEngine()
         val catalogStore = ArchiveCatalogStore(
             File(applicationContext.filesDir, CATALOG_FILE_NAME)
@@ -96,7 +93,6 @@ class ScheduledBackupWorker(
             rootShellHelper = rootShellHelper,
             catalogStore = catalogStore,
             safMirrorHelper = safMirrorHelper,
-            shizukuShellHelper = shizukuShellHelper,
             nativeLibraryDir = applicationContext.applicationInfo.nativeLibraryDir?.let(::File)
         )
 
@@ -114,9 +110,14 @@ class ScheduledBackupWorker(
 
         try {
             val rootAvailable = settings.mode == BackupMode.ROOT && rootShellHelper.isRootAvailable()
-            val shizukuAvailable = settings.mode == BackupMode.SHIZUKU && shizukuShellHelper.hasShizukuPermission()
-            if (settings.mode == BackupMode.SHIZUKU && !shizukuAvailable) {
-                Log.w(TAG, "当前为 Shizuku 模式但服务未就绪或未授权，本次定时备份仅尝试可用部分")
+            // ColorOS 可能在任务排队期间回收授权；此时不能继续生成缺失私有数据的备份。
+            if (!rootAvailable) {
+                Log.w(TAG, "后台备份已停止，请检查 Root 授权")
+                return Result.failure()
+            }
+            if (settings.encryptionEnabled && settings.defaultPassphrase.isEmpty()) {
+                Log.w(TAG, "后台备份已停止，请重新设置加密口令")
+                return Result.failure()
             }
 
             val scanResult = appScanner.scanInstalledApps(
@@ -203,8 +204,8 @@ class ScheduledBackupWorker(
                 }
             }
 
-            // 任务已取消/停止时跳过版本保留清理，避免在中断状态下误删历史归档或触发长时间 GC。
-            if (!isStopped) {
+            // 部分成功的会话不能替代上一次完整会话，尤其不能触发过期基线删除。
+            if (!isStopped && failed.isEmpty() && completed.size == targetApps.size) {
                 val maxRetained = settings.scheduleConfig.maxRetainedSnapshots.coerceAtLeast(1)
                 pruneExpiredUnlockedSessions(
                     catalogStore = catalogStore,
@@ -423,7 +424,7 @@ class ScheduledBackupWorker(
          * 规则：
          * - 所有 `isLocked == true` 的记录受永久保护，绝不会出现在待删除列表中；
          * - 未锁定记录按会话（`sessionId`，兼容空值时回退 `id`）分组，并按会话最新时间戳降序排列；
-         * - 保留最新的 `maxRetainedSnapshots` 个未锁定会话，返回其余更旧未锁定会话中的全部记录。
+         * - 先保留最新会话与锁定记录，再递归保护它们依赖的全部父归档，索引有歧义时放弃本次清理。
          *
          * @param records 当前仓库全部归档记录。
          * @param maxRetainedSnapshots 允许保留的最新未锁定会话份数。
@@ -448,9 +449,24 @@ class ScheduledBackupWorker(
                 return emptyList()
             }
 
-            return sessionsNewestFirst
-                .drop(safeLimit)
-                .flatMap { it.value }
+            val byId = records.associateBy { it.id }
+            if (byId.size != records.size) return emptyList()
+            val candidates = sessionsNewestFirst.drop(safeLimit).flatMap { it.value }
+            val candidateIds = candidates.mapTo(HashSet()) { it.id }
+            val keptIds = HashSet<String>()
+            for (record in records) {
+                if (record.id in candidateIds) continue
+                var current = record
+                while (keptIds.add(current.id)) {
+                    val parent = current.parentArchiveId
+                    if (parent.isNullOrBlank()) {
+                        if (current.isIncremental) return emptyList()
+                        break
+                    }
+                    current = byId[parent] ?: return emptyList()
+                }
+            }
+            return candidates.filterNot { it.id in keptIds }
         }
     }
 }
