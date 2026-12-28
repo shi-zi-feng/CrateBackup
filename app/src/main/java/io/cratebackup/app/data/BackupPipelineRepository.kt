@@ -1924,17 +1924,19 @@ class BackupPipelineRepository(
      * @param expected 历史快照 ID 或当前快照摘要。
      * @param asRoot 由调用方校验路径后决定是否读取特权卷。
      * @param cancelFlag 用户取消信号，在 IO 协程轮询。
+     * @param progress 从 CLI 管道接收已读和总字节数。
      * @return 结构化校验结果，无法执行或用户取消返回空，父协程取消向上传播。
      */
     private suspend fun verifyCdcForRestore(
         snapshot: File,
         expected: String?,
         asRoot: Boolean,
-        cancelFlag: File
+        cancelFlag: File,
+        progress: (Long, Long) -> Unit
     ): NativeVerifyArchiveResult? = kotlinx.coroutines.coroutineScope {
         val cli = resolveRootCliExecutable() ?: return@coroutineScope null
         val task = async(Dispatchers.IO) {
-            verifyWithCli(cli, snapshot, expected, null, true, asRoot, false)
+            verifyWithCli(cli, snapshot, expected, null, true, asRoot, false, progress)
         }
         while (!task.isCompleted) {
             if (cancelFlag.exists()) {
@@ -1968,7 +1970,73 @@ class BackupPipelineRepository(
         onExtendedMediaExtracted: (suspend (File) -> Unit)? = null,
         fileRestoreTarget: Uri? = null,
         onProgress: (Float, String) -> Unit
-    ): RestoreOutcome = ArchiveOperationGate.exclusive withContext@{
+    ): RestoreOutcome = ArchiveOperationGate.exclusive {
+        restoreLocked(archive, activeMode, passphrase, externalCancelFlag, onExtendedMediaExtracted, fileRestoreTarget, onProgress)
+    }
+
+    /**
+     * 让不同应用在同一次仓库独占期间并行校验、解包及切换各自的数据目录。
+     * @param scheduler 负责取得仓库锁和等待所有子任务结束的批次调度器。
+     * @param archives 按归档 ID 去重的队列。
+     * @param passphrase 本次解密口令，不落盘。
+     * @param cancelFlag 提供给原生引擎和事务层的共享取消文件，调用方负责在全部任务结束后删除。
+     * @param stop 内存取消信号，避免文件写入前领取新任务。
+     * @param fileRestoreTarget 用户指定的文件恢复目录，为空时使用原目录。
+     * @param onMedia 仅在扩展数据解包后采样，失败降级为静态图标。
+     * @param onProgress 从工作线程回传归档、进度和阶段。
+     * @param onResult 从工作线程报告单项结果，回调须支持乱序与并发。
+     * @return 用户取消后等待在途操作退出；单项异常隔离，父协程取消向上传播。
+     */
+    internal suspend fun restoreBatch(
+        scheduler: RestoreBatchScheduler,
+        archives: List<ArchiveRecord>,
+        passphrase: String?,
+        cancelFlag: File,
+        stop: kotlinx.coroutines.Deferred<Unit>,
+        fileRestoreTarget: Uri?,
+        onMedia: suspend (ArchiveRecord, File) -> Unit,
+        onProgress: (ArchiveRecord, Float, String) -> Unit,
+        onResult: (ArchiveRecord, RestoreOutcome) -> Unit
+    ) = scheduler.execute(archives, stop) { archive ->
+        if (stop.isCompleted || cancelFlag.exists()) return@execute
+        onProgress(archive, 0f, "正在准备恢复")
+        val result = try {
+            restoreLocked(
+                archive, BackupMode.ROOT, passphrase, cancelFlag,
+                { directory -> onMedia(archive, directory) }, fileRestoreTarget
+            ) { fraction, message -> onProgress(archive, fraction, message) }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            RestoreOutcome(false, "已取消还原")
+        } catch (_: Exception) {
+            RestoreOutcome(false, "还原失败，请检查归档、Root 授权与可用空间")
+        }
+        onResult(archive, result)
+    }
+
+    /** 仅约束系统包安装阶段，其他包的解包与目录事务仍可继续。单批独占仓库，锁不跨批次竞争。 */
+    private val installerMutex = Mutex()
+
+    /**
+     * 在调用方已取得的仓库独占权内执行单项恢复，使用独立暂存目录及按用户和包名隔离的事务。
+     * @param archive 待恢复归档。
+     * @param activeMode 当前运行模式，批量入口固定为 Root。
+     * @param passphrase 可选解密口令。
+     * @param externalCancelFlag 共享取消文件，空时在私有暂存区创建。
+     * @param onExtendedMediaExtracted 扩展媒体解包后可选的预览采样回调。
+     * @param fileRestoreTarget 文件恢复的可选 SAF 目标。
+     * @param onProgress 当前项实时阶段进度，可从原生回调线程调用。
+     * @return 单项恢复结果；取消向上传播，退出时清理暂存并等待事务收尾。
+     */
+    private suspend fun restoreLocked(
+        archive: ArchiveRecord,
+        activeMode: BackupMode,
+        passphrase: String?,
+        externalCancelFlag: File?,
+        onExtendedMediaExtracted: (suspend (File) -> Unit)?,
+        fileRestoreTarget: Uri?,
+        onProgress: (Float, String) -> Unit
+    ): RestoreOutcome = kotlinx.coroutines.coroutineScope withContext@{
         if (archive.userId < 0 || !RootShellHelper.isValidPackageName(archive.packageName) ||
             archive.isExtendedData != (archive.extendedDataType != null)
         ) return@withContext RestoreOutcome(false, "归档身份无效，已停止恢复")
@@ -1991,7 +2059,13 @@ class BackupPipelineRepository(
             for ((index, layer) in chain.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
-                onProgress(0.04f * index / chain.size, "正在校验归档及依赖 (${index + 1}/${chain.size})")
+                val phase = "正在校验归档及依赖 (${index + 1}/${chain.size})"
+                /** 按链中层次折算校验进度，原生总量未知时停留在该层起点。 */
+                val reportCheck: (Long, Long) -> Unit = { read, total ->
+                    val portion = if (total > 0L) (read.toDouble() / total).coerceIn(0.0, 1.0) else 0.0
+                    onProgress((0.25 * (index + portion) / chain.size).toFloat(), phase)
+                }
+                reportCheck(0, 0)
                 val expected = layer.blake3Hash.takeIf { it.isNotBlank() }
                 val file: File
                 val verified: NativeVerifyArchiveResult?
@@ -1999,19 +2073,27 @@ class BackupPipelineRepository(
                     // 快照文件可见并不代表 FUSE 允许读取所有分块。以完整验证判断 JNI 是否可用。
                     file = File(layer.archivePath)
                     val direct = if (file.isFile && file.canRead()) {
-                        verifyCdcForRestore(file, expected, false, cancelFlag)
+                        verifyCdcForRestore(file, expected, false, cancelFlag, reportCheck)
                     } else null
                     if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                     useRootCdc = (direct == null || !direct.ok || !direct.valid) &&
                         activeMode == BackupMode.ROOT && canReadCdcAsRoot(file) &&
                         verificationOutcome(direct, true).verifyState != VerifyState.CORRUPTED
-                    verified = if (useRootCdc) verifyCdcForRestore(file, expected, true, cancelFlag) else direct
+                    verified = if (useRootCdc) verifyCdcForRestore(file, expected, true, cancelFlag, reportCheck) else direct
                 } else {
                     file = materializeRootArchive(layer.archivePath, cache, activeMode == BackupMode.ROOT) { cancelFlag.exists() }
                     if (!file.isFile || !file.canRead()) {
                         return@withContext RestoreOutcome(false, "无法读取归档或依赖，请检查授权与可用空间")
                     }
-                    verified = nativeEngine.verifyArchive(file.absolutePath, expected, passphrase)
+                    verified = nativeEngine.verifyArchive(file.absolutePath, expected, passphrase,
+                        object : BackupProgressCallback {
+                            /** JNI 逐段回调，除字节数外的分片及速度不参与校验进度计算。 */
+                            override fun onProgress(
+                                chunkIndex: Int, totalChunks: Int, bytesProcessed: Long,
+                                totalBytes: Long, speedBytesPerSec: Long
+                            ) = reportCheck(bytesProcessed, totalBytes)
+                        }
+                    )
                 }
                 if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 val outcome = verificationOutcome(verified, layer.isCdcSnapshot)
@@ -2029,7 +2111,7 @@ class BackupPipelineRepository(
             currentCoroutineContext().ensureActive()
             if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
             val archiveFile = files.last()
-            onProgress(0.05f, "正在解包 ${archive.appName}...")
+            onProgress(0.25f, "正在解包 ${archive.appName}...")
 
             val callback = object : BackupProgressCallback {
                 override fun onProgress(
@@ -2044,7 +2126,7 @@ class BackupPipelineRepository(
                     } else {
                         0f
                     }
-                    onProgress((ratio * 0.55f).coerceIn(0.05f, 0.55f), "正在解包数据 ($chunkIndex/$totalChunks)...")
+                    onProgress(0.25f + ratio.coerceIn(0f, 1f) * 0.35f, "正在解包数据 ($chunkIndex/$totalChunks)...")
                 }
             }
 
@@ -2220,8 +2302,12 @@ class BackupPipelineRepository(
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 if (includesApk && apkFiles.isNotEmpty()) {
-                    onProgress(0.65f, "正在为 ${archive.userLabel} 安装 ${archive.appName}...")
-                    val installRes = rootShellHelper.installApksAsRoot(targetUserId, apkFiles)
+                    val installRes = installerMutex.withLock {
+                        // 等待系统安装队列时可能已取消，必须在持锁后再次检查。
+                        if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                        onProgress(0.65f, "正在为 ${archive.userLabel} 安装 ${archive.appName}...")
+                        rootShellHelper.installApksAsRoot(targetUserId, apkFiles)
+                    }
                     if (!installRes.isSuccess && (!isSystemApp || sources.isEmpty())) {
                         return@withContext RestoreOutcome(false, "Root 安装 APK 失败，请检查签名、版本和剩余空间")
                     }
