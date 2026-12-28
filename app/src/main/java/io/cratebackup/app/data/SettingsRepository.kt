@@ -176,7 +176,7 @@ class SettingsRepository(private val context: Context) {
     )
 
     /**
-     * 在 DataStore 事务内按最新值更新单项，连续调整两条滑杆时避免旧快照覆盖新值。
+     * 在 DataStore 事务内按最新值更新单项，连续调整多条滑杆或切换模式时保留三项独立上限且避免旧快照覆盖新值。
      *
      * @param change 不含 I/O 的偏好变换，写入失败交由调用者提示。
      */
@@ -186,11 +186,12 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_PERFORMANCE] = next.mode.name
             prefs[KEY_BACKUP_LIMIT] = next.customBackup.coerceIn(1, 8)
             prefs[KEY_VERIFY_LIMIT] = next.customVerify.coerceIn(1, 8)
+            prefs[KEY_RESTORE_LIMIT] = next.customRestore.coerceIn(1, 8)
         }
     }
 
     /**
-     * 从同一偏好快照恢复配置，不触发解密或文件访问。
+     * 从同一偏好快照恢复性能配置，不触发解密或文件访问。
      *
      * @param prefs 当前偏好。
      * @return 缺失或无效的配置按智能模式及默认上限处理。
@@ -198,7 +199,8 @@ class SettingsRepository(private val context: Context) {
     private fun readPerformance(prefs: Preferences): PerformanceConfig = PerformanceConfig(
         mode = PerformanceMode.entries.firstOrNull { it.name == prefs[KEY_PERFORMANCE] } ?: PerformanceMode.SMART,
         customBackup = prefs[KEY_BACKUP_LIMIT]?.takeIf { it in 1..8 } ?: 4,
-        customVerify = prefs[KEY_VERIFY_LIMIT]?.takeIf { it in 1..8 } ?: 4
+        customVerify = prefs[KEY_VERIFY_LIMIT]?.takeIf { it in 1..8 } ?: 4,
+        customRestore = prefs[KEY_RESTORE_LIMIT]?.takeIf { it in 1..8 } ?: 4
     )
 
     /**
@@ -454,12 +456,14 @@ class SettingsRepository(private val context: Context) {
         private val KEY_BACKUP_DIR_PATH = stringPreferencesKey("backup_dir_path")
         private val KEY_BACKUP_DIR_TREE_URI = stringPreferencesKey("backup_dir_tree_uri")
         private val KEY_COMPRESSION_LEVEL = stringPreferencesKey("compression_level")
-        /** 持久化性能预设及两项互相独立的自定义上限。 */
+        /** 持久化性能预设及三项互相独立的自定义上限。 */
         private val KEY_PERFORMANCE = stringPreferencesKey("performance_mode")
         /** 自定义应用备份上限。 */
         private val KEY_BACKUP_LIMIT = intPreferencesKey("performance_backup_limit")
         /** 自定义完整性校验上限。 */
         private val KEY_VERIFY_LIMIT = intPreferencesKey("performance_verify_limit")
+        /** 自定义应用恢复上限。 */
+        private val KEY_RESTORE_LIMIT = intPreferencesKey("performance_restore_limit")
         /** 舞台渲染模式。 */
         private val KEY_WORKSHOP = stringPreferencesKey("workshop_mode")
         /** 工位上限独立于真实并发数。 */

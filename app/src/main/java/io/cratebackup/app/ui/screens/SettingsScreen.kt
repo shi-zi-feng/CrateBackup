@@ -131,7 +131,11 @@ import kotlinx.coroutines.launch
 private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit) {
     var draft by remember(value) { mutableFloatStateOf(value.toFloat()) }
     Column {
-        Text("$title · 最多 ${draft.roundToInt()} 个", style = MaterialTheme.typography.titleSmall)
+        Text(
+            text = "$title · 最多 ${draft.roundToInt()} 个",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
         Slider(
             value = draft,
             onValueChange = { draft = it },
@@ -370,7 +374,7 @@ fun SettingsScreen(
                             WorkshopMode.SMART -> "任务较多时自动简化纸箱。工位只影响显示，不改变实际并发。"
                             WorkshopMode.FULL -> "保留体素、纸箱表情和扫描光效，耗电较高。"
                             WorkshopMode.SIMPLE -> "减少体素和光效，保留纸箱与进度。"
-                            WorkshopMode.OFF -> "备份和校验仅显示进度列表，恢复动画保持不变。"
+                            WorkshopMode.OFF -> "备份、恢复和校验仅显示进度列表，不绘制工坊动画。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant
@@ -378,7 +382,10 @@ fun SettingsScreen(
                     if (config.mode != WorkshopMode.OFF) {
                         var draft by remember(config.stations) { mutableFloatStateOf(config.stations.toFloat()) }
                         val count = draft.roundToInt()
-                        Text(if (count == 0) "最大动画工位数 · 自动" else "最大动画工位数 · $count")
+                        Text(
+                            text = if (count == 0) "最大动画工位数 · 自动" else "最大动画工位数 · $count",
+                            color = scheme.onSurface
+                        )
                         Slider(
                             value = draft,
                             onValueChange = { draft = it },
@@ -401,7 +408,7 @@ fun SettingsScreen(
                     }
                     SettingsSwitchRow(
                         title = "显示单项进度百分比",
-                        subtitle = "备份和校验始终跟随真实进度",
+                        subtitle = "备份、恢复和校验均始终跟随真实进度",
                         checked = config.showPercent,
                         onCheckedChange = { enabled -> onUpdateWorkshop { it.copy(showPercent = enabled) } }
                     )
@@ -460,7 +467,12 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(14.dp)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("性能与并发", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                    Text(
+                        text = "性能与并发",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = scheme.onSurface
+                    )
                     PerformanceMode.entries.chunked(2).forEach { modes ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             modes.forEach { mode ->
@@ -478,14 +490,21 @@ fun SettingsScreen(
                         ConcurrencySlider("同时备份应用", config.customBackup) { limit ->
                             onUpdatePerformance { it.copy(customBackup = limit) }
                         }
+                        ConcurrencySlider("同时恢复应用", config.customRestore) { limit ->
+                            onUpdatePerformance { it.copy(customRestore = limit) }
+                        }
                         ConcurrencySlider("同时校验归档", config.customVerify) { limit ->
                             onUpdatePerformance { it.copy(customVerify = limit) }
                         }
                     } else {
-                        Text("同时备份最多 ${config.backupLimit} 个应用，校验最多 ${config.verifyLimit} 个归档。")
+                        Text(
+                            text = "同时备份最多 ${config.backupLimit} 个应用，恢复最多 ${config.restoreLimit} 个应用，校验最多 ${config.verifyLimit} 个归档。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurface
+                        )
                     }
                     Text(
-                        "下批任务生效，含定时备份。大文件、设备发热或内存紧张时会降低并发。去重仓写入逐项进行。",
+                        text = "下批任务生效，含定时备份。恢复时仅不同包名的应用可并发，同包名互斥，系统扩展数据独占执行，APK 安装短阶段串行；其余并发均受大文件、设备发热或内存等资源限制，去重仓写入逐项进行。",
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant
                     )
