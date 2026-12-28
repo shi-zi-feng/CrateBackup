@@ -171,9 +171,11 @@ fun VerifyProgressStageScreen(
                 val titleText = when {
                     !isEngineFinished -> "正在校验"
                     verifyState.stage == VerifyStage.CANCELLED -> "完整性校验已取消"
-                    verifyState.corruptedIds.isNotEmpty() -> "部分归档未通过校验"
-                    verifyState.passedIds.size < verifyState.totalCount -> "校验未完成"
-                    else -> "完整性校验全部通过"
+                    verifyState.hasDamaged -> "发现归档内容损坏"
+                    verifyState.hasUnconfirmed -> "部分归档未能确认"
+                    verifyState.totalCount == 0 || verifyState.passedIds.size < verifyState.totalCount -> "校验未完成"
+                    verifyState.dependencyWarningCount > 0 -> "文件通过·依赖需核查"
+                    else -> "文件校验全部通过"
                 }
                 AnimatedContent(
                     targetState = titleText,
@@ -232,6 +234,7 @@ fun VerifyProgressStageScreen(
                         progress = progress,
                         isPassed = archive.id in verifyState.passedIds,
                         issue = verifyState.issues[archive.id],
+                        isBatchFinished = isEngineFinished,
                         showPercent = config.showPercent,
                         reducedMotion = reducedMotion
                     )
@@ -299,17 +302,34 @@ fun VerifyProgressStageScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val passedCount = verifyState.passedIds.size
-                    val corruptedCount = verifyState.corruptedIds.size
-                    val hasCorrupted = verifyState.issues.containsValue(VerifyIssue.DAMAGED)
-                    val corruptedTargetBg = if (hasCorrupted) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    val hasDamaged = verifyState.hasDamaged
+                    val hasUnconfirmed = verifyState.hasUnconfirmed
+                    val statusChipText = when {
+                        hasDamaged && hasUnconfirmed -> "损坏 ${verifyState.damagedCount} · 待确认 ${verifyState.unconfirmedCount}"
+                        hasDamaged -> "损坏 ${verifyState.damagedCount}"
+                        verifyState.authFailedCount > 0 && verifyState.unreadableCount == 0 ->
+                            "认证失败 ${verifyState.authFailedCount}"
+                        verifyState.unreadableCount > 0 && verifyState.authFailedCount == 0 ->
+                            "读取失败 ${verifyState.unreadableCount}"
+                        hasUnconfirmed -> "待确认 ${verifyState.unconfirmedCount}"
+                        isEngineFinished && verifyState.pendingOrSkippedCount > 0 ->
+                            "未检 ${verifyState.pendingOrSkippedCount}"
+                        else -> "异常 0"
                     }
-                    val corruptedTargetFg = if (hasCorrupted) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    val statusChipIcon = when {
+                        !hasDamaged && verifyState.authFailedCount > 0 && verifyState.unreadableCount == 0 ->
+                            Icons.Rounded.Lock
+                        else -> Icons.Rounded.Error
+                    }
+                    val corruptedTargetBg = when {
+                        hasDamaged -> MaterialTheme.colorScheme.errorContainer
+                        hasUnconfirmed -> semantics.accentContainer
+                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                    val corruptedTargetFg = when {
+                        hasDamaged -> MaterialTheme.colorScheme.onErrorContainer
+                        hasUnconfirmed -> semantics.onAccentContainer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val corruptedBg by animateColorAsState(
                         targetValue = corruptedTargetBg,
@@ -334,13 +354,13 @@ fun VerifyProgressStageScreen(
                         )
                     }
                     AnimatedContent(
-                        targetState = if (hasCorrupted) "未通过 $corruptedCount" else "未确认 $corruptedCount",
+                        targetState = statusChipText,
                         transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
                         label = "verifyCorruptedChip"
                     ) { text ->
                         CartoonChip(
                             text = text,
-                            icon = Icons.Rounded.Error,
+                            icon = statusChipIcon,
                             containerColor = corruptedBg,
                             contentColor = corruptedFg
                         )
@@ -364,9 +384,11 @@ fun VerifyProgressStageScreen(
                             " · ${formatBytes(verifyState.speedBytesPerSec)}/s"
                         } else ""
                     val targetMessageColor = when {
-                        verifyState.issues.containsValue(VerifyIssue.DAMAGED) -> MaterialTheme.colorScheme.error
+                        verifyState.hasDamaged || !verifyState.persistWarning.isNullOrBlank() ->
+                            MaterialTheme.colorScheme.error
                         isEngineFinished && verifyState.stage == VerifyStage.COMPLETED &&
-                            verifyState.passedIds.size == verifyState.totalCount -> semantics.onSuccessContainer
+                            verifyState.allFilesPassed && verifyState.dependencyWarningCount == 0 ->
+                            semantics.onSuccessContainer
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val messageColor by animateColorAsState(
@@ -430,11 +452,15 @@ fun VerifyProgressStageScreen(
 /**
  * 质检舞台顶部待校验队列中的单个归档卡片（带蓝青色 X 光扫频光束与通过/未通过角标）。
  *
+ * 严格区分“文件完好”“单文件完好（增量）”“内容损坏”“认证失败”“读取失败”与未检出的“待校验”状态，
+ * 避免将被跳过或未能确认的归档误显示为校验通过。
+ *
  * @param archive 归档记录元数据。
  * @param isCurrent 是否为当前正在 X 光扫描的归档。
  * @param progress 当前归档的实际进度，非运行项为空。
- * @param isPassed 后端是否已判定校验通过。
- * @param issue 仅明确损坏使用红章，无法确认的归档显示其他提示。
+ * @param isPassed 后端是否已判定单文件校验通过。
+ * @param issue 仅明确损坏使用红章，认证与读取失败显示对应提示。
+ * @param isBatchFinished 整批校验引擎是否已结束，用于将未执行项标注为待校验。
  * @param showPercent 是否展示单项百分比。
  * @param reducedMotion 系统或用户是否关闭动效。
  */
@@ -445,6 +471,7 @@ private fun VerifyQueueCard(
     progress: Float?,
     isPassed: Boolean,
     issue: VerifyIssue?,
+    isBatchFinished: Boolean,
     showPercent: Boolean,
     reducedMotion: Boolean
 ) {
@@ -547,6 +574,8 @@ private fun VerifyQueueCard(
                     text = when {
                         issue != null -> issue.label
                         progress != null && showPercent -> "校验中 ${(progress * 100).toInt()}%"
+                        isPassed -> if (archive.isIncremental) "单文件完好" else "文件完好"
+                        isBatchFinished -> "待校验"
                         archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"
                         else -> formatBytes(archive.archiveSizeBytes)
                     },

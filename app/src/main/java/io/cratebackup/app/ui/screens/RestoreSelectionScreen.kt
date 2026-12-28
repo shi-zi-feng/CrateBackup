@@ -99,6 +99,9 @@ import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.ArchiveDependencyInspection
+import io.cratebackup.app.domain.ArchiveDependencyInspector
+import io.cratebackup.app.domain.ArchiveDependencyStatus
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
@@ -270,12 +273,20 @@ private fun matchesRestoreCategory(archive: ArchiveRecord, category: RestoreCate
 }
 
 /**
- * 将单条 [ArchiveRecord] 预计算为轻量、不可变的 [RestoreArchiveRowModel]。
+ * 将单条 [ArchiveRecord] 及其跨批次依赖诊断结果预计算为轻量、不可变的 [RestoreArchiveRowModel]。
+ *
+ * 徽章按风险与校验优先级排序，确保文件校验状态（`文件已校验` / `单文件已检` / `待校验` / `文件损坏`）
+ * 与依赖有效性（`父链缺失` / `父链循环` / `父链不匹配` / `父链损坏` / `父链待校验`）始终优先呈现，
+ * 避免被次要标签挤出单行显示范围。
  *
  * @param archive 原始归档记录。
+ * @param dependency 该归档对应的跨批次依赖诊断结果，缺省时按单条记录退化展示。
  * @return 供 `LazyColumn` 直接渲染的不可变行模型。
  */
-private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel {
+private fun buildRestoreRowModel(
+    archive: ArchiveRecord,
+    dependency: ArchiveDependencyInspection? = null
+): RestoreArchiveRowModel {
     val isMedia = archive.isMediaArchive()
     val folderLabel = archive.extractFolderGroupLabel()
     val subtitleLine = when {
@@ -292,6 +303,11 @@ private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel
                 append(" · ")
             }
             append(if (archive.includesPrivateData) "本体+完整数据" else "本体/外部数据")
+            if (archive.isIncremental && archive.skippedFilesCount > 0) {
+                append(" · 增量跳过")
+                append(archive.skippedFilesCount)
+                append("项")
+            }
             if (archive.packageName.isNotBlank()) {
                 append(" · ")
                 append(archive.packageName)
@@ -299,8 +315,56 @@ private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel
         }
     }
 
-    // 仅保留最具决策价值的最多 3 个状态徽章，单行 Row 一次性测量完毕，避免 FlowRow 多遍折行卡顿。
-    val badges = buildList(capacity = 4) {
+    // 优先展示文件校验状态与依赖有效性（最多 3 个高价值微徽章），单行 Row 一次性测量完毕。
+    val badges = buildList(capacity = 6) {
+        if (archive.verifiedState == VerifyState.CORRUPTED) {
+            add(RestoreRowBadge("文件损坏", RestoreBadgeTone.DANGER))
+        }
+        when (dependency?.status) {
+            ArchiveDependencyStatus.CHAIN_MISSING_PARENT ->
+                add(RestoreRowBadge("父链缺失", RestoreBadgeTone.DANGER))
+            ArchiveDependencyStatus.CHAIN_CYCLE ->
+                add(RestoreRowBadge("父链循环", RestoreBadgeTone.DANGER))
+            ArchiveDependencyStatus.CHAIN_MISMATCH ->
+                add(RestoreRowBadge("父链不匹配", RestoreBadgeTone.DANGER))
+            ArchiveDependencyStatus.CHAIN_CORRUPTED_ANCESTOR ->
+                add(RestoreRowBadge("父链损坏", RestoreBadgeTone.DANGER))
+            else -> Unit
+        }
+
+        when (archive.verifiedState) {
+            VerifyState.VALID -> {
+                val label = when {
+                    archive.isIncremental -> "单文件已检"
+                    archive.isCdcSnapshot -> "快照已校验"
+                    else -> "文件已校验"
+                }
+                add(RestoreRowBadge(label, RestoreBadgeTone.SUCCESS))
+            }
+            VerifyState.VERIFYING -> add(RestoreRowBadge("校验中", RestoreBadgeTone.CYAN))
+            VerifyState.UNKNOWN -> add(RestoreRowBadge("待校验", RestoreBadgeTone.NEUTRAL))
+            VerifyState.CORRUPTED -> Unit
+        }
+
+        when {
+            dependency?.status == ArchiveDependencyStatus.CHAIN_UNVERIFIED_ANCESTOR ->
+                add(RestoreRowBadge("父链待校验", RestoreBadgeTone.ACCENT))
+            dependency?.status == ArchiveDependencyStatus.CHAIN_VERIFIED ->
+                add(RestoreRowBadge("父链已校验", RestoreBadgeTone.SUCCESS))
+            archive.isCdcSnapshot ->
+                add(RestoreRowBadge("块去重", RestoreBadgeTone.CYAN))
+            archive.isIncremental -> {
+                val incText = if (archive.skippedFilesCount > 0) "增量·跳过${archive.skippedFilesCount}项" else "增量"
+                add(RestoreRowBadge(incText, RestoreBadgeTone.ACCENT))
+            }
+        }
+
+        if (archive.isLocked) {
+            add(RestoreRowBadge("已锁定", RestoreBadgeTone.ACCENT))
+        }
+        if (archive.encrypted) {
+            add(RestoreRowBadge("加密", RestoreBadgeTone.CYAN))
+        }
         if (isMedia) {
             add(RestoreRowBadge("照片与视频", RestoreBadgeTone.CYAN))
         } else if (archive.isExtendedData) {
@@ -308,29 +372,10 @@ private fun buildRestoreRowModel(archive: ArchiveRecord): RestoreArchiveRowModel
         } else if (archive.includesPrivateData && archive.preservesLoginMeta) {
             add(RestoreRowBadge("保登录态", RestoreBadgeTone.SUCCESS))
         }
-
-        if (archive.isLocked) {
-            add(RestoreRowBadge("已锁定", RestoreBadgeTone.ACCENT))
-        }
         if (archive.userId != 0 && !archive.isExtendedData) {
             add(RestoreRowBadge(archive.userLabel, RestoreBadgeTone.VIOLET))
         } else if (archive.isSystemApp && !archive.isExtendedData) {
             add(RestoreRowBadge("系统", RestoreBadgeTone.NEUTRAL))
-        }
-        if (archive.encrypted) {
-            add(RestoreRowBadge("加密", RestoreBadgeTone.CYAN))
-        }
-        if (archive.isCdcSnapshot) {
-            add(RestoreRowBadge("块去重", RestoreBadgeTone.SUCCESS))
-        } else if (archive.isIncremental) {
-            val incText = if (archive.skippedFilesCount > 0) "增量·省${archive.skippedFilesCount}项" else "增量"
-            add(RestoreRowBadge(incText, RestoreBadgeTone.ACCENT))
-        }
-        when (archive.verifiedState) {
-            VerifyState.VALID -> add(RestoreRowBadge("校验完好", RestoreBadgeTone.SUCCESS))
-            VerifyState.CORRUPTED -> add(RestoreRowBadge("校验异常", RestoreBadgeTone.DANGER))
-            VerifyState.VERIFYING -> add(RestoreRowBadge("校验中", RestoreBadgeTone.CYAN))
-            VerifyState.UNKNOWN -> Unit
         }
     }.take(3)
 
@@ -509,8 +554,13 @@ fun RestoreSelectionScreen(
         }
     }
 
+    val dependencyById = remember(uiState.archives) {
+        ArchiveDependencyInspector.inspectAll(uiState.archives)
+    }
+
     val visibleRowModels = remember(
         scopedArchives,
+        dependencyById,
         searchTerm,
         effectiveCategory,
         selectedFolderFilter,
@@ -545,7 +595,7 @@ fun RestoreSelectionScreen(
                 filtered.sortedBy { it.appName.lowercase() }
             }
         }
-        sorted.map(::buildRestoreRowModel)
+        sorted.map { archive -> buildRestoreRowModel(archive, dependencyById[archive.id]) }
     }
 
     val visibleFailedApps = remember(failedApps, searchTerm, effectiveCategory, restoreScope) {

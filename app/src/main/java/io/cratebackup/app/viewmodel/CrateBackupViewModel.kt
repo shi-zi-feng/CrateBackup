@@ -35,6 +35,7 @@ import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveBrowserUiState
+import io.cratebackup.app.domain.ArchiveDependencyInspector
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
@@ -1597,7 +1598,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     bytesVerified = 0L,
                     totalBytes = totalBytes,
                     isEngineFinished = false,
-                    persistWarning = null
+                    persistWarning = null,
+                    dependencyWarningCount = 0
                 )
             )
         }
@@ -1794,11 +1796,45 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     "校验结果写入归档索引失败，重启后状态可能未保存"
                 }
                 val (passedSnapshot, corruptedSnapshot, issuesSnapshot) = snapshotOutcomeSets()
+                val dependencyById = ArchiveDependencyInspector.inspectAll(reconciled)
+                var brokenDepCount = 0
+                var unverifiedDepCount = 0
+                for (targetId in targetArchiveIds) {
+                    val inspection = dependencyById[targetId] ?: continue
+                    if (inspection.isDependencyInvalid) {
+                        brokenDepCount++
+                    } else if (inspection.requiresParentVerification) {
+                        unverifiedDepCount++
+                    }
+                }
+                val dependencyWarningCount = brokenDepCount + unverifiedDepCount
+                val hasIncrementalTarget = archives.any { it.isIncremental }
+                val authFailedCount = corruptedSnapshot.keys.count { issuesSnapshot[it] == VerifyIssue.AUTHENTICATION }
+                val unreadableCount = corruptedSnapshot.keys.count { id ->
+                    val issue = issuesSnapshot[id]
+                    issue == VerifyIssue.UNREADABLE || issue == null
+                }
                 val baseSummary = if (invalidCount == 0) {
-                    "完整性校验通过：$validCount 个归档完好"
+                    when {
+                        brokenDepCount > 0 ->
+                            "文件校验通过 $validCount 项，但有 $brokenDepCount 个增量归档父链异常，暂无法直接恢复"
+                        unverifiedDepCount > 0 ->
+                            "本批 $validCount 个文件校验通过；有 $unverifiedDepCount 个增量归档的父链仍待校验"
+                        hasIncrementalTarget ->
+                            "文件与增量父链校验通过：$validCount 个归档完好"
+                        else ->
+                            "文件完整性校验通过：$validCount 个归档完好"
+                    }
                 } else {
                     val reason = corruptedSnapshot.values.firstOrNull().orEmpty()
-                    "通过 $validCount，内容异常 $damagedCount，未能校验 ${invalidCount - damagedCount}。$reason"
+                    val parts = buildList {
+                        add("文件通过 $validCount")
+                        if (damagedCount > 0) add("内容损坏 $damagedCount")
+                        if (authFailedCount > 0) add("认证失败 $authFailedCount（待校验）")
+                        if (unreadableCount > 0) add("读取失败 $unreadableCount（待校验）")
+                    }
+                    val headline = parts.joinToString("，")
+                    if (reason.isNotBlank()) "$headline。$reason" else headline
                 }
                 val summary = if (persistWarning != null) "$baseSummary（$persistWarning）" else baseSummary
                 updateArchivesState(reconciled)
@@ -1825,7 +1861,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             bytesVerified = totalBytes,
                             message = summary,
                             isEngineFinished = true,
-                            persistWarning = persistWarning
+                            persistWarning = persistWarning,
+                            dependencyWarningCount = dependencyWarningCount
                         ),
                         toastMessage = summary
                     )
