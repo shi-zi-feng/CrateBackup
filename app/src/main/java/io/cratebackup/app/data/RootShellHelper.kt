@@ -66,14 +66,16 @@ data class ExternalStageResult(
  * @property hasDe 是否成功暂存 DE 私有数据（`data_de`）。
  * @property external 外部存储目录（`data`、`obb`、`media`）暂存结果。
  * @property grantedPermissions 提取出的目标用户已授予运行时权限列表。
- * @property plaintextSsaid 可读明文 XML 下的 SSAID；若为 Android 12+ ABX 二进制格式或不存在则为 `null`。
+ * @property plaintextSsaid 可读明文 XML 下的 SSAID，二进制格式或不存在时为空。
+ * @property probeFailed 是否因 Root 授权、进程或目录读取失败而无法可靠确定源数据范围。
  */
 data class BatchedRootStageResult(
     val hasCe: Boolean = false,
     val hasDe: Boolean = false,
     val external: ExternalStageResult = ExternalStageResult(),
     val grantedPermissions: List<String> = emptyList(),
-    val plaintextSsaid: String? = null
+    val plaintextSsaid: String? = null,
+    val probeFailed: Boolean = false
 )
 
 /**
@@ -222,7 +224,7 @@ open class RootShellHelper {
      * @param metaDir 仅存放几十 KB 权限与 SSAID 元信息的轻量目录。
      * @param callerUid 当前 CrateBackup 进程的 UID。
      * @param cancelCheck 可选取消检测回调。
-     * @return 探测到的非空目录标记及权限/SSAID 元信息 [BatchedRootStageResult]。
+     * @return 探测结果，命令失败时标记 probeFailed，禁止继续提交不完整的备份。
      */
     open suspend fun prepareRootDirectMetadata(
         userId: Int,
@@ -238,7 +240,6 @@ open class RootShellHelper {
             metaDirPath = metaDir.absolutePath,
             callerUid = callerUid
         )
-        val probeStartMs = System.currentTimeMillis()
         var hasCe = false
         var hasDe = false
         var hasExtData = false
@@ -262,6 +263,8 @@ open class RootShellHelper {
         if (cancelCheck?.invoke() == true) {
             return BatchedRootStageResult()
         }
+        // ColorOS 可能在预热下一应用时撤销授权，不能把探测失败当作没有数据。
+        if (!result.isSuccess) return BatchedRootStageResult(probeFailed = true)
 
         val dumpsysFile = File(metaDir, "dumpsys_package.txt")
         val grantedPerms = if (dumpsysFile.exists() && dumpsysFile.canRead()) {
@@ -289,15 +292,6 @@ open class RootShellHelper {
             if (!plaintextSsaid.isNullOrBlank()) {
                 File(metaDir, "ssaid.txt").writeText(plaintextSsaid, Charsets.UTF_8)
             }
-        }
-
-        val elapsedMs = (System.currentTimeMillis() - probeStartMs).coerceAtLeast(0L)
-        runCatching {
-            Log.i(
-                "CrateBackup.RootDirect",
-                "probed u$userId:$packageName elapsed=${elapsedMs}ms exit=${result.exitCode} " +
-                    "hasCe=$hasCe hasDe=$hasDe ext=($hasExtData,$hasExtObb,$hasExtMedia) perms=${grantedPerms.size}"
-            )
         }
 
         return BatchedRootStageResult(
@@ -1514,7 +1508,7 @@ open class RootShellHelper {
         }
 
         /**
-         * 构造零暂存 Root 直读模式的轻量前置探测脚本（不拷贝任何应用数据，仅强停、判空与导出轻量元信息）。
+         * 构造 Root 直读前置探测脚本，已有目录无法枚举时终止并通知上层放弃本次归档。
          *
          * @param userId 目标用户 ID。
          * @param packageName 目标应用包名。
@@ -1540,13 +1534,16 @@ open class RootShellHelper {
             val qSsaidOut = quoteShellArg("$metaDirPath/ssaid.xml")
 
             return buildString {
-                append("mkdir -p $qMetaDir ; ")
+                append("mkdir -p $qMetaDir || exit 6; ")
                 append("am force-stop --user $userId $qPkg 2>/dev/null || true ; ")
-                append("if [ -d $qCeSrc ] && [ -n \"\$(ls -A $qCeSrc 2>/dev/null)\" ]; then echo '@@HAS:ce'; fi ; ")
-                append("if [ -d $qDeSrc ] && [ -n \"\$(ls -A $qDeSrc 2>/dev/null)\" ]; then echo '@@HAS:de'; fi ; ")
-                append("if [ -d $qExtDataSrc ] && [ -n \"\$(ls -A $qExtDataSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_data'; fi ; ")
-                append("if [ -d $qExtObbSrc ] && [ -n \"\$(ls -A $qExtObbSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_obb'; fi ; ")
-                append("if [ -d $qExtMediaSrc ] && [ -n \"\$(ls -A $qExtMediaSrc 2>/dev/null)\" ]; then echo '@@HAS:ext_media'; fi ; ")
+                // 目录不存在可能只是应用尚未初始化；已存在但不可读时，保护增量基线，避免误报删除。
+                for ((source, marker) in listOf(
+                    qCeSrc to "ce", qDeSrc to "de", qExtDataSrc to "ext_data",
+                    qExtObbSrc to "ext_obb", qExtMediaSrc to "ext_media"
+                )) {
+                    append("if [ -d $source ]; then contents=\$(ls -A $source 2>/dev/null) || exit 7; ")
+                    append("if [ -n \"\$contents\" ]; then echo '@@HAS:$marker'; fi; fi; ")
+                }
                 append("dumpsys package $qPkg > $qDumpsysOut 2>/dev/null || true ; ")
                 append("if [ -f $qSsaidSrc ]; then head -c 4 $qSsaidSrc | grep -q '<?xm' && cp $qSsaidSrc $qSsaidOut; fi ; ")
                 append("chown -R $callerUid:$callerUid $qMetaDir 2>/dev/null || true ; chmod -R u+rwX $qMetaDir 2>/dev/null || true")

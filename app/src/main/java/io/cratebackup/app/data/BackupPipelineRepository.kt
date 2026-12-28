@@ -522,6 +522,12 @@ class BackupPipelineRepository(
                     )
                 }
 
+                if (batched.probeFailed) {
+                    return@withContext PreparedAppStaging(
+                        stagingRoot = stagingRoot,
+                        error = "无法读取应用数据目录，请检查 Root 授权及用户空间是否已解锁"
+                    )
+                }
                 if (batched.hasCe) {
                     sourcePaths.add(
                         if (useRootDirectCli) "/data/user/${app.userId}/${app.packageName}"

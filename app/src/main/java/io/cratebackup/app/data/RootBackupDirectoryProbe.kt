@@ -41,9 +41,20 @@ internal object RootBackupDirectoryProbe {
             if (!request.endsWith('\u0000')) return
             val path = request.dropLast(1).trimEnd('/')
             val root = RootStoragePathResolver.managedVolumeRoot(path) ?: return
-            openDirectory(root, path, deadline).use { directory ->
+            if (path == root) return
+            openDirectory(root, path, deadline).use { publicDirectory ->
                 check(SystemClock.elapsedRealtime() < deadline)
-                probe("/proc/self/fd/${directory.fd}")
+                // 与 Rust CLI 的 resolve_direct_storage_path 保持一致。经共享卷创建目录以沿用
+                // 系统属主，再逐段打开已存在的底层目录，绝不根据外部输入自行补建 /data 路径。
+                if (root.startsWith("/storage/emulated/") && java.io.File("/data/media").isDirectory) {
+                    val backing = "/data/media/" + path.removePrefix("/storage/emulated/")
+                    openDirectory(backing, backing, deadline).use { directory ->
+                        check(SystemClock.elapsedRealtime() < deadline)
+                        probe("/proc/self/fd/${directory.fd}")
+                    }
+                } else {
+                    probe("/proc/self/fd/${publicDirectory.fd}")
+                }
             }
             System.out.println(SUCCESS)
         } catch (_: Exception) {
@@ -55,7 +66,7 @@ internal object RootBackupDirectoryProbe {
      * 在当前进程内逐级固定父目录，始终只相对已打开的描述符解析一个路径段。
      * 只允许补建卷根之后的选定子目录，不因卷未挂载而在空挂载点创建替代目录。
      *
-     * @param root 已通过白名单校验的完整挂载根。
+     * @param root 不允许创建的路径前缀，底层存储使用完整目标路径以禁止补建任意一级。
      * @param path 位于该卷的规范绝对路径。
      * @param deadline 与调用进程共享的单调时钟截止毫秒值，过期后不再补建目录。
      * @return 由调用方关闭的目标目录描述符。遇到链接、非目录或其他 I/O 错误时关闭中间描述符并抛出异常。
