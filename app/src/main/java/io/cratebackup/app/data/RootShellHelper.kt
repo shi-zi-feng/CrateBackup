@@ -275,6 +275,41 @@ open class RootShellHelper {
     }
 
     /**
+     * 以当前模式允许的身份只读校验归档。IO 协程负责启动进程，取消时由进程执行器关闭管道。
+     *
+     * @param cli 应用随包提供的可执行文件。
+     * @param request 私有 UTF-8 请求文件，调用方在返回后清理。
+     * @param asRoot 仅限已核对的 Root 备份目录，普通模式绝不调用 su。
+     * @param onProgress 管道读取协程串行回传已处理字节和总量，不输出请求或清单。
+     * @return 结构化结果，启动失败、超时或无结果时返回 null。
+     */
+    open suspend fun runArchiveVerifyCli(
+        cli: File,
+        request: File,
+        asRoot: Boolean,
+        onProgress: (Long, Long) -> Unit
+    ): String? = withContext(Dispatchers.IO) {
+        val args = listOf(cli.absolutePath, "--verify", "--request", request.absolutePath)
+        var json: String? = null
+        /** 仅解析约定的进度和终态行，忽略 su 实现的额外输出。 */
+        val receive: (String) -> Unit = { line ->
+            when {
+                line.startsWith("@@RESULT:") -> json = line.removePrefix("@@RESULT:")
+                line.startsWith("@@PROGRESS:") -> {
+                    val event = JSONObject(line.removePrefix("@@PROGRESS:"))
+                    onProgress(event.optLong("bytesProcessed"), event.optLong("totalBytes"))
+                }
+            }
+        }
+        val result = if (asRoot) {
+            execSu(args.joinToString(" ") { quoteShellArg(it) }, 1_800_000L, null, receive)
+        } else {
+            runProcess(args, 1_800_000L, null, receive)
+        }
+        json.takeIf { result.isSuccess }
+    }
+
+    /**
      * 以 `uid=0`（`su --mount-master`）直接启动 Rust 原生零暂存打包 CLI，
      * 实时解析 `@@PROGRESS:` 进度行并在落盘后将目标文件属主归还给调用方应用。
      *
@@ -790,7 +825,7 @@ open class RootShellHelper {
      * 通过 Root 将外置存储卷上的单个文件复制到应用私有暂存目录。
      *
      * 该方法只用于外置卷直写归档在校验或还原前的短时读取，源文件始终保留在原位置。
-     * 复制脚本在 Root 进程中执行，完成后把目标文件属主交还给当前应用；失败或取消时清理半成品副本。
+     * IO 协程执行复制脚本后归还属主，限制文件权限并尝试修复 SELinux 标签，失败或取消时清理副本。
      *
      * @param sourcePath Root 可读的源文件绝对路径。
      * @param destination 私有暂存目录中的目标文件。
@@ -810,9 +845,10 @@ open class RootShellHelper {
         val qSource = quoteShellArg(sourcePath)
         val qDestination = quoteShellArg(destination.absolutePath)
         val script = "test -f $qSource && test ! -L $qSource || exit 2; cp -f -- $qSource $qDestination || exit 3; " +
-            "chown $uid:$uid -- $qDestination 2>/dev/null || true; chmod u+rw -- $qDestination 2>/dev/null || true"
+            "chown $uid:$uid -- $qDestination && chmod 600 -- $qDestination || exit 4; " +
+            "(restorecon -F $qDestination 2>/dev/null || true)"
         val result = execSu(script, timeoutMs = 180_000L, cancelCheck = cancelCheck, onStdoutLine = null)
-        val ok = result.isSuccess && destination.isFile
+        val ok = result.isSuccess && destination.isFile && destination.canRead()
         if (!ok) {
             runCatching { destination.delete() }
         }
@@ -823,7 +859,7 @@ open class RootShellHelper {
      * 通过 Root 将外置存储卷上的目录复制到应用私有暂存目录。
      *
      * CDC 去重归档需要同时读取快照和块仓，本方法用于把整个去重仓临时复制到还原工作目录。
-     * 源目录不会被删除，复制失败或取消时立即清理不完整的目标目录。
+     * IO 协程保留源目录，归还副本属主并逐批修复标签，复制失败或取消时清理目标目录。
      *
      * @param sourceDir Root 可读的源目录绝对路径。
      * @param destinationDir 应用私有暂存目标目录。
@@ -844,7 +880,8 @@ open class RootShellHelper {
         val qDestination = quoteShellArg(destinationDir.absolutePath)
         val script = "test -d $qSource && test ! -L $qSource || exit 2; rm -rf -- $qDestination || exit 3; " +
             "mkdir -p -- $qDestination || exit 4; cp -R -- $qSource/. $qDestination/ || exit 5; " +
-            "chown -R $uid:$uid -- $qDestination 2>/dev/null || true; chmod -R u+rwX -- $qDestination 2>/dev/null || true"
+            "chown -R $uid:$uid -- $qDestination && chmod -R u+rwX,go-rwx -- $qDestination || exit 6; " +
+            "(find $qDestination -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"
         val result = execSu(script, timeoutMs = 300_000L, cancelCheck = cancelCheck, onStdoutLine = null)
         val ok = result.isSuccess && destinationDir.isDirectory
         if (!ok) {

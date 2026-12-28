@@ -528,7 +528,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     /**
      * 在 IO 协程中刷新历史归档和备份批次；无传输任务时扫描本地目录及已授权的 SAF 目录，将遗漏的 `.cbak` 纳入恢复仓库。
-     * 接收或传输仍在进行时只读现有索引，避免登记尚未写完的文件；索引、授权及目录访问失败由底层存储逻辑降级处理。
+     * 传输中只读现有索引。Root 模式按当前选定目录直接枚举和校验，失败时回退到普通可读文件。
      *
      * @return 无返回值；异步任务由 ViewModel 作用域管理。
      */
@@ -545,7 +545,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 // 优先扫描本地备份目录，确保本地主归档先于 SAF 缓存副本进入索引，避免产生双份记录。
                 pipelineRepository.importUnindexedArchives(
                     directory = File(settings.backupDirPath),
-                    passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+                    passphrase = settings.defaultPassphrase.takeIf { it.isNotEmpty() },
+                    settings = settings
                 )
                 val currentRecords = catalogStore.loadRecords(pruneMissing = true)
                 // Root 直写外置卷时，归档已在目标卷就地登记；跳过 SAF 复制导入避免产生双份大文件与重复索引。
@@ -1605,7 +1606,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 为指定批次启动 BLAKE3 完整性校验任务，实时驱动 2.5D X 光质检舞台 [VerifyUiState] 与兼容摘要状态。
      *
      * 启动时立即将 [CrateBackupUiState.verifyState] 置为 [VerifyStage.SCANNING] 并预填待检列表，
-     * 逐个归档执行真实 BLAKE3 校验，同步更新 `currentArchive`、`passedIds`、`corruptedIds`、
+     * 在本批次的目录和模式下逐项执行 IO 校验，区分内容异常和暂时无法验证，同步更新 `currentArchive`、`passedIds`、`corruptedIds`、
      * `bytesVerified` 与 `progressFraction`；全部完成后置 `isEngineFinished = true` 并刷新仓库状态。
      *
      * @param archives 本批次待校验的归档记录列表。
@@ -1615,6 +1616,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         if (archives.isEmpty() || verificationJob?.isActive == true) return
         val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+        val verificationSettings = _uiState.value.settings
         val totalBytes = archives.sumOf { it.archiveSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
         val completedBytes = AtomicLong(0L)
         val targetArchiveIds = archives.mapTo(HashSet()) { it.id }
@@ -1651,6 +1653,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         verificationJob = viewModelScope.launch {
             var validCount = 0
             var invalidCount = 0
+            var damagedCount = 0
             var completedCount = 0
             val passedIds = LinkedHashSet<String>()
             val corruptedIds = LinkedHashMap<String, String>()
@@ -1675,9 +1678,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         )
                     }
                     val outcome = runCatching {
-                        pipelineRepository.verifyArchive(archive, effectivePassphrase) { bytesProcessed, totalArchiveBytes ->
-                            val denominator = maxOf(itemBytes, totalArchiveBytes).coerceAtLeast(1L)
-                            val currentBytes = bytesProcessed.coerceIn(0L, denominator)
+                        pipelineRepository.verifyArchive(archive, effectivePassphrase, verificationSettings) { bytesProcessed, totalArchiveBytes ->
+                            // CDC 报告解压后逻辑字节，换算回本项权重，避免单项提前占满整批进度。
+                            val ratio = bytesProcessed.toDouble() / totalArchiveBytes.coerceAtLeast(1L)
+                            val currentBytes = (itemBytes * ratio.coerceIn(0.0, 1.0)).toLong()
                             val monotonicBytes = itemProgress.updateAndGet { previous -> maxOf(previous, currentBytes) }
                             val verifiedNow = (completedBytes.get() + monotonicBytes).coerceAtMost(totalBytes)
                             val overall = (verifiedNow.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
@@ -1698,18 +1702,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         }
                     }.getOrElse { error ->
                         if (error is CancellationException) throw error
-                        runCatching { catalogStore.updateVerifyState(archive.id, VerifyState.CORRUPTED) }
-                        io.cratebackup.app.data.VerifyOutcome(
-                            verifyState = VerifyState.CORRUPTED,
-                            message = error.message?.takeIf { it.isNotBlank() } ?: "校验失败，归档无法读取"
-                        )
+                        runCatching { catalogStore.updateVerifyState(archive.id, VerifyState.UNKNOWN) }
+                        BackupPipelineRepository.verificationOutcome(null, archive.isCdcSnapshot)
                     }
                     if (outcome.verifyState == VerifyState.VALID) {
                         validCount++
                         passedIds.add(archive.id)
                     } else {
                         invalidCount++
-                        corruptedIds[archive.id] = outcome.message.ifBlank { "BLAKE3 摘要校验未通过" }
+                        if (outcome.verifyState == VerifyState.CORRUPTED) damagedCount++
+                        corruptedIds[archive.id] = outcome.message
                     }
                     completedCount++
                     completedBytes.addAndGet(itemBytes)
@@ -1740,7 +1742,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 val summary = if (invalidCount == 0) {
                     "完整性校验通过：$validCount 个归档完好"
                 } else {
-                    "完整性校验完成：$validCount 个完好，$invalidCount 个损坏或无法读取"
+                    val reason = corruptedIds.values.firstOrNull().orEmpty()
+                    "通过 $validCount，内容异常 $damagedCount，未能校验 ${invalidCount - damagedCount}。$reason"
                 }
                 val refreshed = catalogStore.loadRecords(pruneMissing = true)
                 updateArchivesState(refreshed)
@@ -1797,8 +1800,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     throw error
                 }
-                val detail = error.message?.takeIf { it.isNotBlank() } ?: "读取归档索引失败"
-                val summary = "完整性校验未能完成：$detail"
+                val summary = "完整性校验未能完成，请检查备份目录与归档索引"
                 _uiState.update { state ->
                     state.copy(
                         verification = state.verification.copy(

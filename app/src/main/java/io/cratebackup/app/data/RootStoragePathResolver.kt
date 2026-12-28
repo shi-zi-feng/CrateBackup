@@ -52,6 +52,22 @@ object RootStoragePathResolver {
     }
 
     /**
+     * 仅将旧版 Root CLI 返回的主存储 CDC 快照位置映射回公开挂载路径，无文件读写。
+     *
+     * @param path 索引保存的原路径。
+     * @param cdc 是否为去重快照。
+     * @return 规范且符合仓库结构的路径映射结果，其余保留原值。
+     */
+    internal fun catalogPath(path: String, cdc: Boolean): String {
+        if (!cdc || !path.startsWith("/data/media/") || !path.endsWith(".json")) return path
+        val mapped = "/storage/emulated/" + path.removePrefix("/data/media/")
+        return mapped.takeIf {
+            isRootManagedPath(it) && File(it).parentFile?.parentFile?.name == "cdc_vault" &&
+                File(it).parentFile?.name == "snapshots"
+        } ?: path
+    }
+
+    /**
      * 判断路径是否属于合法且不含路径穿越的 Root 直写外置存储范围。
      *
      * 采用纯 POSIX 词法校验，严格拒绝空字节、反斜杠及 `.` / `..` 路径段，避免特权拷贝或删除脚本被越界路径劫持，

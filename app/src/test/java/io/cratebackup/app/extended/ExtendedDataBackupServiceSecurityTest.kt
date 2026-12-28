@@ -24,6 +24,7 @@ class ExtendedDataBackupServiceSecurityTest {
         assertTrue(backupScript.contains("(chown 10240:10240 "))
         assertTrue(backupScript.contains("|| true)"))
         assertTrue(backupScript.contains("chmod 600 "))
+        assertTrue(backupScript.contains("restorecon -F "))
         assertFalse(backupScript.contains("chmod 644"))
 
         val restoreScript = ExtendedDataBackupService.buildRestoreWifiConfigScript(
@@ -63,6 +64,49 @@ class ExtendedDataBackupServiceSecurityTest {
         assertFalse(restoreScript.contains("rm -rf '/data/user/0/com.example.launcher'/databases"))
         assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/databases -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
         assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/shared_prefs -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
+    }
+
+    /**
+     * 验证 ColorOS 将桌面放在 DE 时仍能预估及导出，且双区同名文件与旧版 CE 归档互不冲突。
+     * 防止遗漏数据库伴随文件、复制时数据变化仍提交或误将两个区域合并。
+     */
+    @Test
+    fun launcherEstimateAndBackupKeepBothStorageAreasSeparate() {
+        val pkg = "com.android.launcher"
+        val estimate = ExtendedDataBackupService.buildEstimateLauncherLayoutScript(pkg)
+        val backup = ExtendedDataBackupService.buildBackupLauncherLayoutScript(pkg, "/stage", 10240)
+        for (folder in listOf("databases", "shared_prefs")) {
+            val ce = "'/data/user/0/$pkg'/$folder"
+            val de = "'/data/user_de/0/$pkg'/$folder"
+            assertTrue(estimate.contains(ce))
+            assertTrue(estimate.contains(de))
+            assertTrue(backup.contains("cp -RP $ce '/stage'/$folder"))
+            assertTrue(backup.contains("cp -RP $de '/stage'/user_de/$folder"))
+        }
+        assertTrue(backup.contains("diff -qr '/data/user_de/0/$pkg'/databases"))
+        assertTrue(backup.contains("|| exit 7"))
+        assertTrue(backup.contains("find '/stage' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertFalse(backup.contains("force-stop"))
+    }
+
+    /**
+     * 验证恢复只替换归档实际包含的区域，双区都暂存完毕后才操作桌面，避免 DE 复制失败破坏 CE。
+     * 旧版归档没有 user_de 子目录时不得覆盖设备上的 DE 数据。
+     */
+    @Test
+    fun launcherRestoreStagesBothAreasBeforeSwitching() {
+        val script = ExtendedDataBackupService.buildRestoreLauncherLayoutScript("com.android.launcher", "/stage")
+        val stop = script.indexOf("am force-stop --user 0")
+        val firstSwap = script.indexOf("mv \"\$STAGE/databases\"")
+        assertTrue(stop > 0 && firstSwap > stop)
+        for (suffix in listOf("", "/user_de")) {
+            val source = "'/stage'$suffix"
+            assertTrue(script.contains("if [ -d $source/databases ] || [ -d $source/shared_prefs ]"))
+            assertTrue(script.indexOf("cp -RP $source/shared_prefs") in 0 until stop)
+        }
+        assertTrue(script.contains("STAGE='/data/user_de/0/com.android.launcher'/.cb_launcher_stage_\$\$"))
+        assertTrue(script.contains("mv \"\$BAK/databases\" '/data/user_de/0/com.android.launcher'/databases"))
+        assertTrue(script.endsWith("COMMITTED=1"))
     }
 
     /**

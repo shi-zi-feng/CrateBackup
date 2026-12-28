@@ -22,6 +22,7 @@ import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.extended.ExtendedExportProgressCallback
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
+import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
 import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.note.CrossBrandNoteRestore
 import io.cratebackup.app.note.NoteMigrationException
@@ -171,9 +172,26 @@ class BackupPipelineRepository(
      * @return 成功登记的归档记录；文件类型不符或验证失败时返回 `null`。
      */
     suspend fun importArchiveFile(file: File, passphrase: String? = null): ArchiveRecord? =
+        registerArchive(file, passphrase, null, null)
+
+    /**
+     * 在 IO 协程的导入互斥锁内合并同名和镜像记录，Root 枚举时沿用同一文件的校验结果。
+     *
+     * @param file 原始归档位置，不保存临时路径。
+     * @param passphrase 普通 JNI 校验使用的可选口令。
+     * @param rootVerification 已完成的特权校验结果，为空时执行普通校验。
+     * @param rootSize 特权枚举得到的文件长度。
+     * @return 已登记的记录，无法识别时返回 null，索引异常交给调用方处理。
+     */
+    private suspend fun registerArchive(
+        file: File,
+        passphrase: String?,
+        rootVerification: NativeVerifyArchiveResult?,
+        rootSize: Long?
+    ): ArchiveRecord? =
         withContext(Dispatchers.IO) {
             archiveImportMutex.withLock {
-                if (!file.isFile || !file.extension.equals("cbak", ignoreCase = true)) {
+                if ((rootSize == null && !file.isFile) || !file.extension.equals("cbak", ignoreCase = true)) {
                     return@withLock null
                 }
                 val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
@@ -181,12 +199,12 @@ class BackupPipelineRepository(
                 val existing = existingRecords.firstOrNull { record ->
                     runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath) == canonicalPath
                 }
-                val verification = nativeEngine.verifyArchive(
+                val verification = rootVerification ?: nativeEngine.verifyArchive(
                     archivePath = canonicalPath,
                     expectedBlake3 = null,
                     passphrase = passphrase?.takeIf { it.isNotEmpty() }
                 )
-                val importedRecord = ArchiveImportSupport.createRecord(file, verification)
+                val importedRecord = ArchiveImportSupport.createRecord(file, verification, rootSize)
                     ?: return@withLock null
                 val incomingIsSafCache = ArchiveImportSupport.isSafCachePath(canonicalPath)
                 // 检查逻辑重复（例如本地主归档与 saf_archive_cache 镜像副本），避免同一份备份在索引中出现双份记录。
@@ -212,29 +230,61 @@ class BackupPipelineRepository(
         }
 
     /**
-     * 扫描备份目录中尚未登记的 `.cbak` 文件并刷新归档目录。
-     * 文件枚举、校验与索引读取在 IO 协程中执行；单个无法验证的文件不会阻止其余文件导入。
+     * 在 IO 协程枚举所选目录。Root 模式先按普通文件类型读取大小与路径，避免分区存储
+     * 只返回部分条目；失败时仍可扫描应用能读取的文件。不会递归进入其他目录。
      *
-     * @param directory 要扫描的备份目录。
-     * @param passphrase 用于验证加密归档的口令；为空时按无口令验证。
-     * @return 清理失效路径后的完整归档目录记录。
+     * @param directory 备份目录。
+     * @param passphrase 导入时使用的可选口令。
+     * @param settings 本次刷新使用的设置，未提供时不启动特权进程。
+     * @return 保留有效索引并登记新归档后的列表，单项无法校验不影响其他归档。
      */
-    suspend fun importUnindexedArchives(directory: File, passphrase: String? = null): List<ArchiveRecord> =
-        withContext(Dispatchers.IO) {
-            val knownPaths = catalogStore.loadRecords(pruneMissing = false)
-                .mapTo(HashSet()) { record ->
-                    runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath)
+    suspend fun importUnindexedArchives(
+        directory: File,
+        passphrase: String? = null,
+        settings: BackupSettings? = null
+    ): List<ArchiveRecord> = withContext(Dispatchers.IO) {
+        val knownPaths = catalogStore.loadRecords(pruneMissing = false)
+            .mapTo(HashSet()) { record ->
+                runCatching { File(record.archivePath).canonicalPath }.getOrDefault(record.archivePath)
+            }
+        val cli = if (settings != null && isRootDirectOutput(settings) && directory == File(settings.backupDirPath)) {
+            resolveRootCliExecutable()
+        } else null
+        val candidates = linkedMapOf<File, Long?>()
+        directory.listFiles()?.filter { it.isFile && it.extension.equals("cbak", true) }
+            ?.forEach { candidates[it] = null }
+        if (cli != null) {
+            val dir = RootShellHelper.quoteShellArg(directory.absolutePath)
+            val listing = rootShellHelper.execSu(
+                "find $dir -maxdepth 1 -type f -iname '*.cbak' -exec stat -c '%s %n' {} +"
+            )
+            if (listing.isSuccess) {
+                for (line in listing.stdout.lineSequence()) {
+                    val size = line.substringBefore(' ').toLongOrNull() ?: continue
+                    val file = File(line.substringAfter(' '))
+                    if (file.parentFile == directory && file.extension.equals("cbak", true) &&
+                        RootStoragePathResolver.isRootManagedPath(file.path)
+                    ) candidates[file] = size
                 }
-            directory.listFiles()
-                ?.asSequence()
-                ?.filter { it.isFile && it.extension.equals("cbak", ignoreCase = true) }
-                ?.filter { file ->
-                    runCatching { file.canonicalPath }.getOrDefault(file.absolutePath) !in knownPaths
-                }
-                ?.sortedBy { it.name.lowercase(Locale.ROOT) }
-                ?.forEach { importArchiveFile(it, passphrase) }
-            catalogStore.loadRecords(pruneMissing = true)
+            }
         }
+        for ((file, size) in candidates.entries.sortedBy { it.key.name.lowercase(Locale.ROOT) }) {
+            val path = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+            if (path in knownPaths || file.absolutePath in knownPaths) continue
+            try {
+                if (size != null && cli != null) {
+                    val verified = verifyWithCli(cli, file, null, passphrase, false, true, true)
+                    if (verified != null) registerArchive(file, passphrase, verified, size)
+                    else if (file.canRead()) importArchiveFile(file, passphrase)
+                } else importArchiveFile(file, passphrase)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: java.io.IOException) {
+                // 可移动卷可能在扫描过程中被拔出，保留原索引以便重新挂载后重试。
+            }
+        }
+        catalogStore.loadRecords(pruneMissing = true)
+    }
 
     /**
      * 多线程并发备份下用于生成全局唯一暂存目录、请求文件与防冲突归档后缀的原子自增序号。
@@ -296,15 +346,20 @@ class BackupPipelineRepository(
      *
      * @param sourcePath 外置卷上的归档绝对路径。
      * @param cacheDir 当前任务的私有暂存目录。
+     * @param allowRoot 当前模式是否允许访问 Root 归档。
+     * @param cancelCheck 复制期间的取消检查。
      * @return 应用可读取的归档文件，或无法准备时的原始路径。
      */
     private suspend fun materializeRootArchive(
         sourcePath: String,
         cacheDir: File,
+        allowRoot: Boolean,
         cancelCheck: (() -> Boolean)? = null
     ): File {
         val source = File(sourcePath)
-        if (source.isFile || !RootStoragePathResolver.isRootManagedPath(sourcePath)) return source
+        if (!allowRoot || !RootStoragePathResolver.isRootManagedPath(sourcePath)) return source
+        // FUSE 允许 stat 并不保证能打开文件，只有实际打开成功才交给普通 JNI。
+        if (source.isFile && runCatching { source.inputStream().use { } }.isSuccess) return source
         if (!cacheDir.exists() && !cacheDir.mkdirs()) return source
         val target = File(
             cacheDir,
@@ -581,7 +636,8 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 以无人工睡眠阻塞的 100% 原生满速模式执行单个应用的完整备份流水线。
+     * 在 IO 协程执行应用备份。即使仅选 APK，也按输出目录决定是否由 Root 写入；
+     * 失败或取消时在 finally 中释放路径预占并清理本次暂存。
      *
      * 仅发射真实的 `SCANNING` 与 `SLICING`（Rust 0..64 实时分片进度）并在落盘后立即返回，
      * 由前端独立动画队列平滑衔接封箱、盖章与出库编排，彻底避免 UI 睡眠拖慢备份吞吐。
@@ -776,7 +832,11 @@ class BackupPipelineRepository(
             var skippedFilesCount = 0
             var isCdcSnapshot = false
 
-            val rootCliExec = if (prepared.useRootDirectCli) resolveRootCliExecutable() else null
+            val rootDirectOutput = isRootDirectOutput(settings)
+            val rootCliExec = if (prepared.useRootDirectCli || rootDirectOutput) resolveRootCliExecutable() else null
+            if (rootDirectOutput && rootCliExec == null && !outputDir.canWrite()) {
+                return@withContext SingleBackupOutcome(error = "Root 打包工具不可用，无法写入当前备份目录")
+            }
             val callerUid = if (rootCliExec != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
 
             if (settings.cdcDedupeEnabled && !encrypted) {
@@ -830,7 +890,7 @@ class BackupPipelineRepository(
                 }
                 finalArchivePath = cdcResult.snapshotPath
                 finalSize = cdcResult.newChunkBytes.coerceAtLeast(File(cdcResult.snapshotPath).length())
-                blake3Hash = cdcResult.snapshotId
+                blake3Hash = cdcResult.snapshotBlake3.ifBlank { cdcResult.snapshotId }
                 finalEncrypted = false
                 isCdcSnapshot = true
             } else if (settings.incrementalEnabled) {
@@ -902,7 +962,9 @@ class BackupPipelineRepository(
                 finalEncrypted = incResult.encrypted || encrypted
                 isIncrementalArchive = incResult.isIncremental
                 parentArchiveId = if (incResult.isIncremental) baseArchive?.id else null
-                savedIndexPath = indexOutputFile.absolutePath.takeIf { indexOutputFile.exists() }
+                savedIndexPath = indexOutputFile.absolutePath.takeIf {
+                    (rootDirectOutput && rootCliExec != null) || indexOutputFile.exists()
+                }
                 skippedFilesCount = incResult.skippedFiles
             } else {
                 val nativeResult = if (rootCliExec != null) {
@@ -980,7 +1042,7 @@ class BackupPipelineRepository(
             )
 
             // Root 直写外置卷时归档已经在目标设备上提交，跳过 SAF 镜像以避免再次完整复制。
-            if (!isRootDirectOutput(settings) && !settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
+            if (!rootDirectOutput && !settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
@@ -1073,6 +1135,8 @@ class BackupPipelineRepository(
     /**
      * 将单项扩展数据（联系人/短信/通话记录/Wi-Fi/桌面布局/相册照片/相册视频）作为一等归档项接入统一 Rust 打包流水线。
      *
+     * 在 IO 协程中独立选择数据来源和写入进程。普通扩展项先导出到私有缓存，Root 外置目录由 CLI 写入，
+     * 避免普通 JNI 误用仅授予 SAF 的目录权限。CLI 缺失且目录不可写时提前报错，取消和失败均清理本次暂存。
      * 针对相册照片与相册视频提供双轨优化：
      * - **Root 模式**：当 `libcratebackup_cli.so` 可用时，调用 [ExtendedDataBackupService.prepareRootDirectMediaPlan]
      *   仅生成轻量 `gallery_manifest.json`，再经 [runDirectRootCliBackup] 以 `uid=0` 零暂存直读压缩所选目录，
@@ -1168,10 +1232,10 @@ class BackupPipelineRepository(
             }
 
             val mediaKind = MediaKind.fromExtendedDataType(type)
-            val rootCliExec = if (settings.mode == BackupMode.ROOT && mediaKind != null) {
-                resolveRootCliExecutable()
-            } else {
-                null
+            val rootDirectOutput = isRootDirectOutput(settings)
+            val rootCliExec = if (settings.mode == BackupMode.ROOT) resolveRootCliExecutable() else null
+            if (rootDirectOutput && rootCliExec == null && !outputDir.canWrite()) {
+                return@withContext SingleBackupOutcome(error = "Root 打包工具不可用，无法写入当前备份目录")
             }
 
             var useRootDirectMediaCli = false
@@ -1337,7 +1401,8 @@ class BackupPipelineRepository(
             var skippedFilesCount = 0
             var isCdcSnapshot = false
 
-            val activeRootCli = if (useRootDirectMediaCli) rootCliExec else null
+            // 媒体直读失败后即使改为暂存导出，也必须保留目标卷所需的写入权限。
+            val activeRootCli = selectExtendedBackupCli(rootCliExec, rootDirectOutput, useRootDirectMediaCli)
             val callerUid = if (activeRootCli != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
 
             if (settings.cdcDedupeEnabled && !encrypted) {
@@ -1387,7 +1452,7 @@ class BackupPipelineRepository(
                 if (!cdcRes.ok) return@withContext SingleBackupOutcome(error = cdcRes.error ?: "创建去重快照失败")
                 finalArchivePath = cdcRes.snapshotPath
                 finalSize = cdcRes.newChunkBytes.coerceAtLeast(File(cdcRes.snapshotPath).length())
-                blake3Hash = cdcRes.snapshotId
+                blake3Hash = cdcRes.snapshotBlake3.ifBlank { cdcRes.snapshotId }
                 finalEncrypted = false
                 isCdcSnapshot = true
             } else if (settings.incrementalEnabled) {
@@ -1453,7 +1518,10 @@ class BackupPipelineRepository(
                 finalEncrypted = incRes.encrypted || encrypted
                 isIncrementalArchive = incRes.isIncremental
                 parentArchiveId = if (incRes.isIncremental) baseArchive?.id else null
-                savedIndexPath = indexOutputFile.absolutePath.takeIf { indexOutputFile.exists() }
+                // 共享存储上的索引可能仅对刚完成写入的 Root 进程可见，下一次增量仍由它读取。
+                savedIndexPath = indexOutputFile.absolutePath.takeIf {
+                    (activeRootCli != null && rootDirectOutput) || indexOutputFile.exists()
+                }
                 skippedFilesCount = incRes.skippedFiles
             } else {
                 val nativeRes = if (activeRootCli != null) {
@@ -1519,7 +1587,7 @@ class BackupPipelineRepository(
                 statusMessage = "已完成归档写入 · ${type.label}"
             )
 
-            if (!isRootDirectOutput(settings) && !settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
+            if (!rootDirectOutput && !settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
             }
 
@@ -1611,57 +1679,97 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 校验指定归档文件的 BLAKE3 完整性（及可选加密口令验证），并更新仓库索引状态。
-     * Root 外置卷归档若无法由应用 UID 直接读取，会在 IO 协程中临时复制到私有缓存，完成后立即清理。
+     * 在 IO 协程中只读校验普通归档或 CDC 快照。选定的 Root 目录优先直读，普通归档可回退到
+     * JNI，CDC 必须使用分块校验。读取和认证失败记为未确认，避免标记为内容损坏。
      *
-     * @param archive 待校验的归档记录。
-     * @param passphrase 可选解密口令（严禁输出到日志）。
-     * @return 校验结果与提示文案。
+     * @param archive 本次校验的索引记录。
+     * @param passphrase 可选解密口令，仅通过应用私有请求文件或 JNI 传递。
+     * @param settings 当前模式和选定目录，缺失时不请求 Root。
+     * @param onProgress 在工作线程回传已读字节与总量。
+     * @return 终态和脱敏提示，协程取消时向上抛出并清理暂存。
      */
     suspend fun verifyArchive(
         archive: ArchiveRecord,
         passphrase: String?,
+        settings: BackupSettings? = null,
         onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): VerifyOutcome = withContext(Dispatchers.IO) {
+        val source = File(archive.archivePath)
+        val cdc = archive.isCdcSnapshot
+        val directory = if (cdc) resolveCdcVaultDir(archive.archivePath)?.parentFile else source.parentFile
+        val asRoot = settings != null && isRootDirectOutput(settings) &&
+            directory == File(settings.backupDirPath) && RootStoragePathResolver.isRootManagedPath(archive.archivePath)
+        val expected = archive.blake3Hash.takeIf { it.isNotBlank() }
         val temporaryRoot = File(workCacheDir, "verify_root_${System.nanoTime()}")
-        val file = materializeRootArchive(archive.archivePath, temporaryRoot)
-        if (!file.exists()) {
-            catalogStore.updateVerifyState(archive.id, VerifyState.CORRUPTED)
-            temporaryRoot.deleteRecursively()
-            return@withContext VerifyOutcome(
-                verifyState = VerifyState.CORRUPTED,
-                message = "归档文件不存在，可能已被移动或删除"
-            )
-        }
-
         try {
-            val result = nativeEngine.verifyArchive(
-                archivePath = file.absolutePath,
-                expectedBlake3 = archive.blake3Hash.takeIf { it.isNotBlank() },
-                passphrase = passphrase,
-                callback = object : BackupProgressCallback {
-                    override fun onProgress(
-                        chunkIndex: Int,
-                        totalChunks: Int,
-                        bytesProcessed: Long,
-                        totalBytes: Long,
-                        speedBytesPerSec: Long
-                    ) {
-                        onProgress(bytesProcessed, totalBytes)
-                    }
-                }
-            )
-            val state = if (result.ok && result.valid) VerifyState.VALID else VerifyState.CORRUPTED
-            catalogStore.updateVerifyState(archive.id, state)
-
-            val message = if (state == VerifyState.VALID) {
-                "归档文件完好，校验通过"
-            } else {
-                result.error ?: "归档文件已损坏或密码错误"
+            val cli = if (asRoot || cdc) resolveRootCliExecutable() else null
+            val direct = cli?.let {
+                verifyWithCli(it, source, expected, passphrase, cdc, asRoot, false, onProgress)
             }
-            VerifyOutcome(verifyState = state, message = message)
+            // 快照是 JSON，旧索引还可能仅保存快照 ID，必须交给专用分块校验器。
+            val result = if (direct != null || cdc) direct else {
+                val file = materializeRootArchive(source.absolutePath, temporaryRoot, asRoot)
+                if (!file.isFile || !file.canRead()) null else nativeEngine.verifyArchive(
+                    archivePath = file.absolutePath,
+                    expectedBlake3 = expected,
+                    passphrase = passphrase,
+                    callback = object : BackupProgressCallback {
+                        /** 在原生回调线程仅转发字节进度，不阻塞或持有索引锁。 */
+                        override fun onProgress(
+                            chunkIndex: Int,
+                            totalChunks: Int,
+                            bytesProcessed: Long,
+                            totalBytes: Long,
+                            speedBytesPerSec: Long
+                        ) = onProgress(bytesProcessed, totalBytes)
+                    }
+                )
+            }
+            val outcome = verificationOutcome(result, cdc)
+            catalogStore.updateVerifyState(archive.id, outcome.verifyState)
+            outcome
         } finally {
             temporaryRoot.deleteRecursively()
+        }
+    }
+
+    /**
+     * 在调用方 IO 协程中创建独占 UTF-8 请求，子进程结束或取消后立即删除，不把口令写入命令行。
+     *
+     * @param cli 已校验可执行性的随包工具。
+     * @param file 待检文件，特权路径已由调用方检查。
+     * @param expected 预期摘要或旧索引中的快照 ID，首次导入为空。
+     * @param passphrase 可选口令，未加密的快照不传递。
+     * @param cdc 是否按去重快照校验。
+     * @param asRoot 是否使用 Root 访问所选目录。
+     * @param includeManifest 仅首次导入需要读取清单。
+     * @param onProgress 管道读取线程上的字节进度回调。
+     * @return 结构化结果，子进程未返回结果时为 null。
+     */
+    private suspend fun verifyWithCli(
+        cli: File,
+        file: File,
+        expected: String?,
+        passphrase: String?,
+        cdc: Boolean,
+        asRoot: Boolean,
+        includeManifest: Boolean,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): NativeVerifyArchiveResult? {
+        val request = File.createTempFile("verify_", ".json", ensureDirExists(workCacheDir))
+        try {
+            val payload = JSONObject().apply {
+                put("archivePath", file.absolutePath)
+                put("expected", expected)
+                put("cdc", cdc)
+                put("includeManifest", includeManifest)
+                if (!cdc && !passphrase.isNullOrEmpty()) put("passphrase", passphrase)
+            }
+            request.writeText(payload.toString(), Charsets.UTF_8)
+            return rootShellHelper.runArchiveVerifyCli(cli, request, asRoot, onProgress)
+                ?.let(RustJsonResultParser::parseVerifyArchive)
+        } finally {
+            request.delete()
         }
     }
 
@@ -1713,12 +1821,13 @@ class BackupPipelineRepository(
             val archiveFile = materializeRootArchive(
                 sourcePath = archive.archivePath,
                 cacheDir = File(restoreDir, "root_archive_cache"),
+                allowRoot = activeMode == BackupMode.ROOT,
                 cancelCheck = { cancelFlag.exists() }
             )
-            if (!archiveFile.exists()) {
+            if (!archiveFile.isFile || !archiveFile.canRead()) {
                 return@withContext RestoreOutcome(
                     success = false,
-                    message = "归档文件不存在，无法还原"
+                    message = "无法读取归档，请检查备份位置、目录授权及可用空间"
                 )
             }
             if (cancelFlag.exists()) {
@@ -1753,7 +1862,9 @@ class BackupPipelineRepository(
                         success = false,
                         message = "去重快照路径无效：未找到 $CDC_VAULT_DIR_NAME 目录"
                     )
-                val vaultDir = if (sourceVaultDir.isDirectory) {
+                val vaultDir = if (activeMode != BackupMode.ROOT ||
+                    (sourceVaultDir.isDirectory && archiveFile.absolutePath == archive.archivePath)
+                ) {
                     sourceVaultDir
                 } else {
                     val localVaultDir = File(restoreDir, CDC_VAULT_DIR_NAME)
@@ -1792,7 +1903,7 @@ class BackupPipelineRepository(
                     if (chainRecord.id == archive.id) {
                         archiveFile.absolutePath
                     } else {
-                        materializeRootArchive(chainRecord.archivePath, chainCacheDir) { cancelFlag.exists() }.absolutePath
+                        materializeRootArchive(chainRecord.archivePath, chainCacheDir, activeMode == BackupMode.ROOT) { cancelFlag.exists() }.absolutePath
                     }
                 }
                 val incRestore = nativeEngine.restoreIncrementalChain(
@@ -2157,6 +2268,40 @@ class BackupPipelineRepository(
          * 省空间块级去重仓（FastCDC）子目录名称。
          */
         const val CDC_VAULT_DIR_NAME = "cdc_vault"
+
+        /**
+         * 将原生校验结果转为可持久化的状态及脱敏文案，不回显摘要、原始错误或路径。
+         *
+         * @param result 原生结果，缺失表示无法读取或执行。
+         * @param cdc 是否校验去重块。
+         * @return 仅明确的格式或摘要错误可标记损坏，其他失败留待重试。
+         */
+        internal fun verificationOutcome(result: NativeVerifyArchiveResult?, cdc: Boolean): VerifyOutcome {
+            val error = result?.error.orEmpty()
+            return when {
+                result?.ok == true && result.valid -> VerifyOutcome(VerifyState.VALID, "归档校验通过")
+                error.startsWith("BLAKE3 checksum mismatch") ->
+                    VerifyOutcome(VerifyState.CORRUPTED, "BLAKE3 摘要不一致")
+                error.startsWith("Invalid archive:") ->
+                    VerifyOutcome(VerifyState.CORRUPTED, "归档格式异常或数据不完整")
+                error.startsWith("Authentication failed:") ->
+                    VerifyOutcome(VerifyState.UNKNOWN, "认证未通过，请核对备份口令")
+                cdc -> VerifyOutcome(VerifyState.UNKNOWN, "无法读取去重快照或分块，请检查备份目录和权限")
+                else -> VerifyOutcome(VerifyState.UNKNOWN, "无法读取归档，请检查文件、目录授权和可用空间")
+            }
+        }
+
+        /**
+         * 按源读取或目标写入所需的权限选择扩展数据打包进程，三种归档模式共享判断。
+         * 纯函数不访问文件系统，也不启动进程。
+         *
+         * @param rootCli 仅在 Root 模式下解析出的可执行文件，缺失时为 null。
+         * @param rootDirectOutput 目标是否为已校验的 Root 直写路径。
+         * @param directMediaInput 是否使用需要特权读取的媒体源。
+         * @return 任一端需要特权时返回可用的 CLI，否则返回 null 交给 JNI。
+         */
+        internal fun selectExtendedBackupCli(rootCli: File?, rootDirectOutput: Boolean, directMediaInput: Boolean): File? =
+            rootCli?.takeIf { rootDirectOutput || directMediaInput }
 
         /**
          * 从 CDC 快照路径向上解析并校验去重仓目录，仅当祖父目录名严格等于 [CDC_VAULT_DIR_NAME] 时返回。
