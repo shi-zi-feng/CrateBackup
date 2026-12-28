@@ -4,6 +4,12 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -48,7 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.font.FontWeight
@@ -58,9 +64,8 @@ import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.VerifyStage
 import io.cratebackup.app.domain.VerifyUiState
 import io.cratebackup.app.domain.VerifyIssue
-import io.cratebackup.app.domain.WorkshopConfig
-import io.cratebackup.app.domain.WorkshopMode
-import io.cratebackup.app.ui.animation.LiveWorkshop
+import io.cratebackup.app.ui.animation.BackupStageCanvas
+import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
@@ -80,8 +85,9 @@ import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
  * 2. 已通过显示绿章，明确损坏显示红章，认证及读取失败分别显示锁和警告。
  * 3. 底部呈现实时通过/未通过统计胶囊、校验数据量进度，以及「跳过动画」「取消校验」「返回首页 / 返回仓库」操作按钮。
  *
+ * 舞台按固定队列逐箱播放，进度与结果按归档 ID 取自并发校验快照。页面离开后停止动画。
+ *
  * @param verifyState 完整性校验任务状态快照。
- * @param config 仅影响舞台和队列的动画偏好。
  * @param onCancelVerify 取消正在进行的批量完整性校验回调。
  * @param onFinishGoHome 校验结束或用户返回首页回调。
  * @param onFinishBackToVault 校验结束返回纸箱仓库回调。
@@ -89,7 +95,6 @@ import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 @Composable
 fun VerifyProgressStageScreen(
     verifyState: VerifyUiState,
-    config: WorkshopConfig,
     onCancelVerify: () -> Unit,
     onFinishGoHome: () -> Unit,
     onFinishBackToVault: () -> Unit
@@ -119,12 +124,23 @@ fun VerifyProgressStageScreen(
 
     var skipAnimation by remember(verifyState.isRunning) { mutableStateOf(false) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var visualActiveId by remember { mutableStateOf<String?>(null) }
     var lastNonBlankMessage by remember { mutableStateOf(verifyState.message) }
 
     val carouselState = rememberLazyListState()
-    val highlightId = verifyState.currentArchive?.id
+    val highlightId = visualActiveId ?: verifyState.currentArchive?.id
+    val visualFraction = highlightId?.let { verifyState.activeFractions[it] } ?: 0f
     val semantics = LocalCrateSemanticColors.current
-    val reducedMotion = rememberReducedMotionEnabled() || config.mode == WorkshopMode.OFF
+    val reducedMotion = rememberReducedMotionEnabled()
+    val isCancelledEnd = verifyState.stage == VerifyStage.CANCELLED
+    val hasUnfinished = isEngineFinished && verifyState.pendingOrSkippedCount > 0
+    // 认证与读取失败可结束本轮扫描，但只有明确的内容损坏允许盖红章。
+    val damagedIds = remember(verifyState.corruptedIds, verifyState.issues) {
+        verifyState.corruptedIds.keys.filterTo(mutableSetOf()) { verifyState.issues[it] == VerifyIssue.DAMAGED }
+    }
+    val unconfirmedIds = remember(verifyState.corruptedIds, damagedIds) {
+        verifyState.corruptedIds.keys - damagedIds
+    }
 
     // 保留退场前最后一次有效状态文案，避免收起动画期间文本先被清空。
     LaunchedEffect(verifyState.message) {
@@ -227,22 +243,20 @@ fun VerifyProgressStageScreen(
                     items = batchArchives,
                     key = { it.id }
                 ) { archive ->
-                    val rawProgress = verifyState.activeFractions[archive.id]
-                    val isCurrent = verifyState.isRunning && rawProgress != null
-                    // 量化为整数百分比后再传入卡片，降低高并发校验下顶部队列的重组频率。
-                    val progressPercent = if (isCurrent && rawProgress != null) {
-                        (rawProgress.coerceIn(0f, 1f) * 100f).toInt()
-                    } else {
-                        -1
-                    }
+                    val isPassed = archive.id in verifyState.passedIds
+                    val issue = verifyState.issues[archive.id]
+                        ?: VerifyIssue.UNREADABLE.takeIf { archive.id in unconfirmedIds }
+                    val isCurrent = !isVisuallyFinished && !isCancelledEnd && highlightId == archive.id
+                    val progressPercent = verifyState.activeFractions[archive.id]
+                        ?.takeIf { !isEngineFinished && !isPassed && issue == null }
+                        ?.let { (it.coerceIn(0f, 1f) * 100f).toInt() } ?: -1
                     VerifyQueueCard(
                         archive = archive,
                         isCurrent = isCurrent,
                         progressPercent = progressPercent,
-                        isPassed = archive.id in verifyState.passedIds,
-                        issue = verifyState.issues[archive.id],
+                        isPassed = isPassed,
+                        issue = issue,
                         isBatchFinished = isEngineFinished,
-                        showPercent = config.showPercent,
                         reducedMotion = reducedMotion
                     )
                 }
@@ -255,24 +269,30 @@ fun VerifyProgressStageScreen(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            LiveWorkshop(
+            BackupStageCanvas(
+                direction = ChoreographyDirection.VERIFY,
                 items = choreographyItems,
-                progress = verifyState.activeFractions,
-                passed = verifyState.passedIds,
-                failed = verifyState.corruptedIds.keys,
-                issues = verifyState.issues,
-                verify = true,
-                ended = isEngineFinished,
-                cancelled = verifyState.stage == VerifyStage.CANCELLED,
-                config = config,
-                skip = skipAnimation,
-                onSettled = { isVisuallyFinished = it },
+                completedKeys = verifyState.passedIds,
+                failedKeys = damagedIds,
+                neutralTerminalKeys = unconfirmedIds,
+                liveChunkIndex = (visualFraction.coerceIn(0f, 1f) * 64).toInt(),
+                liveActiveKey = highlightId,
+                isEngineFinished = isEngineFinished,
+                skipAnimation = skipAnimation || isCancelledEnd || hasUnfinished,
+                showBatchResult = !isCancelledEnd && !hasUnfinished &&
+                    verifyState.dependencyWarningCount == 0 && verifyState.persistWarning.isNullOrBlank(),
+                statusMessage = verifyState.message,
+                onVisualStateChanged = { key, _, done ->
+                    visualActiveId = key
+                    isVisuallyFinished = done
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
             // 后台已全部完成校验但质检动画仍在收尾时，提供一键跳过动画胶囊。
             androidx.compose.animation.AnimatedVisibility(
-                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation && !reducedMotion,
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation &&
+                    !reducedMotion && !isCancelledEnd && !hasUnfinished,
                 enter = stageSkipChipEnter(reducedMotion = reducedMotion),
                 exit = stageSkipChipExit(reducedMotion = reducedMotion),
                 modifier = Modifier
@@ -463,12 +483,11 @@ fun VerifyProgressStageScreen(
  * 避免将被跳过或未能确认的归档误显示为校验通过。
  *
  * @param archive 归档记录元数据。
- * @param isCurrent 是否为当前正在 X 光扫描的归档。
+ * @param isCurrent 是否为单队列正在演示的归档，只有该卡片播放 X 光扫频。
  * @param progressPercent 当前归档的整数百分比（`0..100`），非运行项为 `-1`。
  * @param isPassed 后端是否已判定单文件校验通过。
  * @param issue 仅明确损坏使用红章，认证与读取失败显示对应提示。
  * @param isBatchFinished 整批校验引擎是否已结束，用于将未执行项标注为待校验。
- * @param showPercent 是否展示单项百分比。
  * @param reducedMotion 系统或用户是否关闭动效。
  */
 @Composable
@@ -479,11 +498,23 @@ private fun VerifyQueueCard(
     isPassed: Boolean,
     issue: VerifyIssue?,
     isBatchFinished: Boolean,
-    showPercent: Boolean,
     reducedMotion: Boolean
 ) {
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
-    val scanProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
+    // 仅当前扫描项且未开启减弱动效时启用无限扫频，避免静止卡片或无障碍模式下消耗帧回调。
+    val scanProgress = if (isCurrent && !reducedMotion) {
+        val transition = rememberInfiniteTransition(label = "verifyXrayScan")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 820, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "verifyBeamY"
+        )
+        value
+    } else 0f
     val issueColor = when (issue) {
         VerifyIssue.DAMAGED -> CrateColors.DangerRed
         VerifyIssue.AUTHENTICATION -> CrateColors.TapeAmberDark
@@ -536,22 +567,18 @@ private fun VerifyQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent && progressPercent >= 0 && !reducedMotion) {
+                    if (isCurrent && !reducedMotion) {
                         val beamY = size.height * scanProgress
-                        val outerTop = (beamY - 16f).coerceAtLeast(0f)
-                        val outerBottom = (beamY + 16f).coerceAtMost(size.height)
-                        val innerTop = (beamY - 7f).coerceAtLeast(0f)
-                        val innerBottom = (beamY + 7f).coerceAtMost(size.height)
-                        // 双层纯色光带替代每帧 Brush.verticalGradient 分配，保持 X 光扫描质感同时降低开销。
                         drawRect(
-                            color = CrateColors.LaserCyan.copy(alpha = 0.16f),
-                            topLeft = Offset(0f, outerTop),
-                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
-                        )
-                        drawRect(
-                            color = CrateColors.LaserCyan.copy(alpha = 0.26f),
-                            topLeft = Offset(0f, innerTop),
-                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    CrateColors.LaserCyan.copy(alpha = 0.50f),
+                                    Color.Transparent
+                                ),
+                                startY = (beamY - 16f).coerceAtLeast(0f),
+                                endY = (beamY + 16f).coerceAtMost(size.height)
+                            )
                         )
                         drawLine(
                             color = CrateColors.LaserCyan,
@@ -584,7 +611,7 @@ private fun VerifyQueueCard(
                 Text(
                     text = when {
                         issue != null -> issue.label
-                        progressPercent >= 0 && showPercent -> "校验中 $progressPercent%"
+                        progressPercent >= 0 -> "校验中 $progressPercent%"
                         isPassed -> if (archive.isIncremental) "单文件完好" else "文件完好"
                         isBatchFinished -> "待校验"
                         archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"

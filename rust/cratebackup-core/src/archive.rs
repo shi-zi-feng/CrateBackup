@@ -838,9 +838,36 @@ pub fn create_backup_with_options(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
-    // 预扫描所有源文件与目录，计算精确总字节数以支撑 64 分片平滑进度
-    let planned =
-        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
+    with_rescanned_plan(
+        source_paths,
+        archive_entries,
+        filter,
+        &cancel_checker,
+        |planned| {
+            create_full_from_plan(
+                manifest_json,
+                planned,
+                output_path,
+                compression_level,
+                passphrase,
+                &cancel_checker,
+                callback,
+            )
+        },
+    )
+}
+
+/// 按给定扫描计划流式提交一次全量归档。参数为 UTF-8 清单、计划、输出路径、压缩级别、可选口令及取消和进度回调。
+/// 当前线程内写入临时归档，完成后才原子提交；任何源文件变动均先清理临时结果，再把错误交还重扫入口。
+fn create_full_from_plan(
+    manifest_json: &str,
+    planned: &[PlannedEntry],
+    output_path: &str,
+    compression_level: i32,
+    passphrase: Option<&str>,
+    cancel_checker: &CancelChecker,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<CreateBackupResult> {
     let manifest_bytes = manifest_json.as_bytes();
     let total_bytes: u64 = planned
         .iter()
@@ -857,15 +884,15 @@ pub fn create_backup_with_options(
     // 清理可能残留的旧临时文件
     let _ = fs::remove_file(&tmp_path);
 
-    let mut tracker = ProgressTracker::new(total_bytes, cancel_checker, callback);
+    let mut tracker = ProgressTracker::new(total_bytes, cancel_checker.clone(), callback);
     let active_passphrase = passphrase.filter(|p| !p.is_empty());
     let encrypted = active_passphrase.is_some();
-    let zstd_level = select_effective_zstd_level(compression_level, &planned);
+    let zstd_level = select_effective_zstd_level(compression_level, planned);
 
     let write_res = write_backup_to_temp(
         &tmp_path,
         manifest_bytes,
-        &planned,
+        planned,
         zstd_level,
         active_passphrase,
         &mut tracker,
@@ -915,7 +942,7 @@ pub(crate) fn compression_workers() -> Option<u32> {
 
 /// 将清单与所有计划条目流式写入临时归档文件并返回 `(blake3_hex, archive_size, files_written)`。
 ///
-/// 仅对明确可忽略的瞬时临时/缓存文件在 `NotFound` 时允许跳过，常规文件消失、权限拒绝或读取前后内容变更均立即中止。
+/// 关键源消失或身份变化时终止本次写入，由上层清理后重扫一次；明确临时项在打开前消失可跳过。
 fn write_backup_to_temp(
     tmp_path: &Path,
     manifest_bytes: &[u8],
@@ -1011,7 +1038,7 @@ fn write_backup_to_temp(
 /// 在读取完文件后校验其内容与元数据未发生变更、截断、扩容或路径原子替换。
 ///
 /// 同时检查实际读取字节数、已打开描述符的 `fstat` 元数据以及磁盘路径的 `lstat` 元数据，
-/// 任一不一致即返回 `CoreError::Io`，防止将撕裂内容或过时摘要写入归档与增量索引。
+/// 任一不一致即返回 `CoreError::SourceUnstable`，防止将撕裂内容或过时摘要写入归档与增量索引。
 ///
 /// # 参数
 /// - `source_path`: 本地磁盘源文件路径。
@@ -1027,16 +1054,7 @@ pub(crate) fn verify_file_unchanged_after_read(
     bytes_read: u64,
 ) -> CoreResult<()> {
     if bytes_read != expected_before.size {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "file size changed during read (expected {} bytes, read {} bytes)",
-                    expected_before.size, bytes_read
-                ),
-            ),
-        ));
+        return Err(CoreError::source_unstable(archive_path));
     }
     let meta_after_fd = open_file
         .metadata()
@@ -1044,27 +1062,15 @@ pub(crate) fn verify_file_unchanged_after_read(
     if !meta_after_fd.is_file()
         || FileSnapshotIdentity::from_metadata(&meta_after_fd) != expected_before
     {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file metadata changed during backup read",
-            ),
-        ));
+        return Err(CoreError::source_unstable(archive_path));
     }
     let meta_after_path = fs::symlink_metadata(source_path)
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+        .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
     if meta_after_path.file_type().is_symlink()
         || !meta_after_path.is_file()
         || FileSnapshotIdentity::from_metadata(&meta_after_path) != expected_before
     {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file was replaced or modified on disk during backup read",
-            ),
-        ));
+        return Err(CoreError::source_unstable(archive_path));
     }
     Ok(())
 }
@@ -1101,7 +1107,7 @@ pub(crate) fn append_file_with_progress<W: Write>(
 /// - `tracker`: 进度与取消追踪器。
 ///
 /// # 返回
-/// `Ok(true)` 表示已完整一致写入；`Ok(false)` 仅在明确可忽略临时文件打开前消失（`NotFound`）时返回。
+/// 完整写入返回真，明确临时项在打开前消失返回假，其他已计划源消失或身份变化返回错误供整轮重扫。
 pub(crate) fn append_planned_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     entry: &PlannedEntry,
@@ -1137,12 +1143,18 @@ fn append_file_with_progress_verified<W: Write>(
         {
             return Ok(false);
         }
+        Err(e) if expected_identity.is_some() => {
+            return Err(CoreError::observed_source_io(archive_path, e))
+        }
         Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
     let meta_before = src_file
         .metadata()
         .map_err(|e| CoreError::io_with_path(archive_path, e))?;
     if !meta_before.is_file() {
+        if expected_identity.is_some() {
+            return Err(CoreError::source_unstable(archive_path));
+        }
         return Err(CoreError::io_with_path(
             archive_path,
             io::Error::new(
@@ -1154,13 +1166,7 @@ fn append_file_with_progress_verified<W: Write>(
     let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
     if let Some(expected) = expected_identity {
         if identity_before != expected {
-            return Err(CoreError::io_with_path(
-                archive_path,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "file changed between scan and pack",
-                ),
-            ));
+            return Err(CoreError::source_unstable(archive_path));
         }
     } else if identity_before.size != expected_size {
         return Err(CoreError::io_with_path(
@@ -1204,8 +1210,7 @@ fn append_file_with_progress_verified<W: Write>(
 /// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次及增量打包一致性校验）。
 ///
 /// 严格核对打开前后的 `FileSnapshotIdentity`：
-/// - 仅当明确可忽略的缓存/瞬时文件在打开前返回 `NotFound` 时返回 `Ok(None)`；
-/// - 任何 `PermissionDenied`、常规文件消失或扫描/读取期间内容变化均立即返回错误，防止写入过时或截断数据。
+/// 成功返回摘要与身份，明确临时项在打开前消失时返回空值。其余源缺失或身份漂移允许重扫，权限等错误直接传递。
 pub(crate) fn append_file_with_progress_and_hash<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
@@ -1215,36 +1220,21 @@ pub(crate) fn append_file_with_progress_and_hash<W: Write>(
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<Option<(String, FileSnapshotIdentity)>> {
     let src_file = match File::open(source_path) {
-        Ok(f) => f,
+        Ok(file) => file,
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 && is_ignorable_ephemeral_or_cache_path(archive_path) =>
         {
-            return Ok(None);
+            return Ok(None)
         }
-        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+        Err(e) => return Err(CoreError::observed_source_io(archive_path, e)),
     };
     let meta_before = src_file
         .metadata()
         .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    if !meta_before.is_file() {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source entry is no longer a regular file",
-            ),
-        ));
-    }
     let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-    if identity_before != expected_identity {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file changed between scan and pack",
-            ),
-        ));
+    if !meta_before.is_file() || identity_before != expected_identity {
+        return Err(CoreError::source_unstable(archive_path));
     }
 
     let (blake3_hex, bytes_read) = {
@@ -1693,6 +1683,82 @@ pub(crate) fn build_backup_scope(
     })
 }
 
+/// 提取数据库轮换日志文件名中的十进制序号，其他名称或溢出返回空值。只解析路径，不访问文件系统。
+fn log_sequence(path: &Path) -> Option<u64> {
+    let digits = path.file_name()?.to_str()?.strip_suffix(".log")?;
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// 扫描并消费一次完整备份计划，仅在已观察到的源消失或变动时允许重新规划一次。
+/// 两个路径列表分别是源及其归档入口；过滤器与取消标志在两轮间共享。
+/// 同步回调必须在失败返回前放弃尚未发布的输出。成功直接返回回调结果，权限、输出、取消等错误原样返回。
+pub(crate) fn with_rescanned_plan<T>(
+    source_paths: &[String],
+    archive_entries: &[String],
+    filter: &BackupFilterOptions,
+    cancel_checker: &CancelChecker,
+    mut attempt: impl FnMut(&[PlannedEntry]) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let scan =
+        || plan_backup_entries_with_options(source_paths, archive_entries, filter, cancel_checker);
+    let (first, changed) = match scan() {
+        Ok(plan) => match attempt(&plan) {
+            Err(CoreError::SourceUnstable(key)) => (plan, key),
+            result => return result,
+        },
+        Err(CoreError::SourceUnstable(key)) => (Vec::new(), key),
+        Err(error) => return Err(error),
+    };
+    cancel_checker.check()?;
+    let changed_source = first
+        .iter()
+        .find(|entry| !entry.is_dir && entry.archive_path == changed)
+        .map(|entry| entry.source_path.clone());
+    let mut required: HashSet<String> = first
+        .into_iter()
+        .filter(|entry| !entry.is_dir)
+        .map(|entry| entry.archive_path)
+        .collect();
+    required.insert(changed.clone());
+    let second = scan()?;
+    // 只有本轮新出现的更高编号日志才可能接替已轮换的日志。同目录的其他新文件不能证明轮换。
+    let rotated = changed_source.as_ref().filter(|source| {
+        let Some(old_number) = log_sequence(source) else {
+            return false;
+        };
+        second.iter().any(|entry| {
+            !entry.is_dir
+                && entry.source_path.parent() == source.parent()
+                && Path::new(&entry.archive_path).parent() == Path::new(&changed).parent()
+                && !required.contains(&entry.archive_path)
+                && log_sequence(&entry.source_path).is_some_and(|number| number > old_number)
+        })
+    });
+    for entry in &second {
+        if !entry.is_dir {
+            required.remove(&entry.archive_path);
+        }
+    }
+    if let Some(source) = rotated.filter(|_| required.contains(&changed)) {
+        // 旧路径若再次出现、变成链接或无法访问，本轮不能把它记为已删除。
+        match fs::symlink_metadata(source) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                required.remove(&changed);
+            }
+            Err(error) => return Err(CoreError::io_with_path(&changed, error)),
+            Ok(_) => {}
+        }
+    }
+    if let Some(missing) = required.into_iter().min() {
+        return Err(CoreError::SourceUnstable(missing));
+    }
+    attempt(&second)
+}
+
 /// 按可选过滤选项展开所有输入源路径，利用多级 Rayon 并行遍历目录树并缓存每个文件的完整一致性元数据。
 ///
 /// 显式传入 `source_paths` 的单文件不受 `include_extensions` 限制（保证 `gallery_manifest.json` 等元数据文件始终保留），
@@ -1935,7 +2001,7 @@ fn collect_directory_walk(
         let meta = match fs::symlink_metadata(&child) {
             Ok(m) => m,
             Err(e) => {
-                // 明确排除目录在元信息不可读时直接跳过；仅对明确可忽略缓存/瞬时文件在 NotFound 时放行。
+                // 明确排除项以及缺失的临时项沿用现有策略，其他已枚举名称的缺失保留归档键以核对重扫。
                 if should_skip_archive_dir(&next_entry)
                     || filter.should_exclude_dir(&next_rel, &next_entry)
                 {
@@ -1946,7 +2012,7 @@ fn collect_directory_walk(
                 {
                     return Ok(Vec::new());
                 }
-                return Err(CoreError::io_with_path(&next_entry, e));
+                return Err(CoreError::observed_source_io(&next_entry, e));
             }
         };
         // 跳过符号链接与 Unix Socket/FIFO/设备节点，仅归档常规文件与真实目录。
@@ -2125,5 +2191,151 @@ impl PlannedEntry {
             dev: None,
             inode: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod rescan_tests {
+    //! 在实际读取的进度回调中修改源文件，确定性覆盖重扫与整次归档的提交边界。
+    use super::*;
+
+    /// 在每次归档流开始写入有效载荷后追加一个字节，模拟备份期间活跃的普通应用文件。
+    struct ChangeDuringRead {
+        /// 受控写入的测试文件。
+        source: PathBuf,
+        /// 尚需触发的变动次数。
+        changes_left: usize,
+        /// 每轮在清单进度处置位，保证同一轮只改一次。
+        armed: bool,
+        /// 已经开始写入清单的总轮数。
+        attempts: usize,
+    }
+
+    impl ProgressCallback for ChangeDuringRead {
+        /// 两字节 UTF-8 清单写入后标记新轮次，在首个数据块回调中同步改写；写入失败令测试失败。
+        fn on_progress(&mut self, _: i32, _: i32, bytes: u64, _: u64, _: u64) {
+            if bytes == 2 {
+                self.armed = true;
+                self.attempts += 1;
+            } else if self.armed && self.changes_left > 0 && bytes > 2 {
+                self.armed = false;
+                self.changes_left -= 1;
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&self.source)
+                    .unwrap()
+                    .write_all(b"+")
+                    .unwrap();
+            }
+        }
+    }
+
+    /// 同步改写普通数据或独立 APK，验证一次漂移能恢复新版本，连续漂移保留旧输出并清理临时归档。
+    #[test]
+    fn full_rescan_commits_only_a_complete_stable_attempt() {
+        for (changes, key) in [
+            (1, "data_ce/.vfs/fs.bin"),
+            (1, "apks/base.apk"),
+            (2, "data_ce/.vfs/fs.bin"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join(Path::new(key).file_name().unwrap());
+            let output = dir.path().join("backup.cbak");
+            let restored = dir.path().join("restored");
+            fs::write(&source, vec![0x5a; 2 * COPY_BUF_SIZE]).unwrap();
+            fs::write(&output, b"old archive").unwrap();
+            let mut change = ChangeDuringRead {
+                source: source.clone(),
+                changes_left: changes,
+                armed: false,
+                attempts: 0,
+            };
+            let result = create_backup(
+                "{}",
+                &[source.to_str().unwrap().to_owned()],
+                &[key.to_owned()],
+                output.to_str().unwrap(),
+                1,
+                None,
+                "",
+                &mut change,
+            );
+            assert_eq!(change.attempts, 2);
+            assert_eq!(change.changes_left, 0);
+            assert!(!dir.path().join("backup.cbak.tmp").exists());
+            if changes == 1 {
+                assert_eq!(result.unwrap().files_count, Some(1));
+                let recovered = restore_backup(
+                    output.to_str().unwrap(),
+                    restored.to_str().unwrap(),
+                    None,
+                    "",
+                    &mut NoopProgressCallback,
+                )
+                .unwrap();
+                assert_eq!(recovered.files_restored, Some(1));
+                assert_eq!(fs::read(restored.join(key)).unwrap(), fs::read(&source).unwrap());
+            } else {
+                assert!(
+                    matches!(result, Err(CoreError::SourceUnstable(path)) if path == key)
+                );
+                assert_eq!(fs::read(&output).unwrap(), b"old archive");
+            }
+        }
+    }
+
+    /// 接收到权限、写出或取消错误后不允许重试；初次就缺失的显式源同样不得进入写出回调。
+    #[test]
+    fn non_source_errors_and_initial_absence_do_not_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("file");
+        let paths = [source.to_str().unwrap().to_owned()];
+        let entries = ["data/file".to_owned()];
+        let filter = BackupFilterOptions::default();
+        let cancel = CancelChecker::new("");
+        let initial =
+            with_rescanned_plan(&paths, &entries, &filter, &cancel, |_| -> CoreResult<()> {
+                panic!("初始缺失的输入不应进入打包")
+            });
+        assert!(matches!(initial, Err(CoreError::Io(_))));
+        fs::write(&source, b"x").unwrap();
+        for error in [
+            CoreError::Cancelled,
+            CoreError::observed_source_io("data/file", io::ErrorKind::PermissionDenied.into()),
+            CoreError::observed_source_io("data/file", io::ErrorKind::StorageFull.into()),
+            CoreError::io_with_path("output.tmp", io::ErrorKind::NotFound.into()),
+            CoreError::Io("写出失败".to_owned()),
+        ] {
+            let mut once = Some(error);
+            let result =
+                with_rescanned_plan(&paths, &entries, &filter, &cancel, |_| -> CoreResult<()> {
+                    Err(once.take().expect("普通错误或取消触发了第二次尝试"))
+                });
+            assert!(result.is_err());
+            assert!(once.is_none());
+        }
+    }
+
+    /// 在另一文件触发重扫时丢失已观察缓存文件，验证第二轮不会把该条目静默遗漏或误作增量删除。
+    #[test]
+    fn rescan_rejects_loss_of_other_previously_planned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("fs.bin"), b"state").unwrap();
+        let missing = dir.path().join("one.tmp");
+        fs::write(&missing, b"cached").unwrap();
+        let mut attempts = 0;
+        let result = with_rescanned_plan(
+            &[dir.path().to_str().unwrap().to_owned()],
+            &["data".to_owned()],
+            &BackupFilterOptions::default(),
+            &CancelChecker::new(""),
+            |_| -> CoreResult<()> {
+                attempts += 1;
+                fs::remove_file(&missing).unwrap();
+                Err(CoreError::source_unstable("data/fs.bin"))
+            },
+        );
+        assert_eq!(attempts, 1);
+        assert!(matches!(result, Err(CoreError::SourceUnstable(path)) if path == "data/one.tmp"));
     }
 }

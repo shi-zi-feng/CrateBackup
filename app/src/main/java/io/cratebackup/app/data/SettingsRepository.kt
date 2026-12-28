@@ -17,8 +17,6 @@ import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.PerformanceConfig
 import io.cratebackup.app.domain.PerformanceMode
-import io.cratebackup.app.domain.WorkshopConfig
-import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.domain.FtpConfig
 import io.cratebackup.app.domain.KeepAliveConfig
 import io.cratebackup.app.domain.ScheduleBackupConfig
@@ -148,36 +146,6 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_FTP_AUTO_UPLOAD] = config.autoUploadAfterBackup
         }
     }
-
-    /**
-     * 在 DataStore 单次事务内应用动画设置，相邻开关不会覆盖彼此，写入失败交给界面提示。
-     *
-     * @param change 只修改用户选中的字段，不执行额外 I/O。
-     */
-    suspend fun updateWorkshop(change: (WorkshopConfig) -> WorkshopConfig) {
-        context.crateBackupDataStore.edit { prefs ->
-            val next = change(readWorkshop(prefs))
-            prefs[KEY_WORKSHOP] = next.mode.name
-            prefs[KEY_STATIONS] = next.stations.coerceIn(0, 8)
-            prefs[KEY_SIMPLIFY] = next.simplifyWhenHot
-            prefs[KEY_PERCENT] = next.showPercent
-            prefs[KEY_DISPATCH] = next.quickDispatch
-        }
-    }
-
-    /**
-     * 从偏好快照读取动画配置，不执行额外文件访问。
-     *
-     * @param prefs 当前事务的偏好快照。
-     * @return 旧安装或损坏字段回退到智能模式与自动工位数。
-     */
-    private fun readWorkshop(prefs: Preferences): WorkshopConfig = WorkshopConfig(
-        mode = WorkshopMode.entries.firstOrNull { it.name == prefs[KEY_WORKSHOP] } ?: WorkshopMode.SMART,
-        stations = prefs[KEY_STATIONS]?.takeIf { it in 0..8 } ?: 0,
-        simplifyWhenHot = prefs[KEY_SIMPLIFY] ?: true,
-        showPercent = prefs[KEY_PERCENT] ?: true,
-        quickDispatch = prefs[KEY_DISPATCH] ?: true
-    )
 
     /**
      * 在 DataStore 事务内按最新值更新单项，连续调整多条滑杆或切换模式时保留三项独立上限且避免旧快照覆盖新值。
@@ -468,7 +436,6 @@ class SettingsRepository(private val context: Context) {
             backupDirTreeUri = prefs[KEY_BACKUP_DIR_TREE_URI],
             compressionLevel = compressionLevel,
             performance = readPerformance(prefs),
-            workshop = readWorkshop(prefs),
             encryptionEnabled = prefs[KEY_ENCRYPTION_ENABLED] ?: false,
             defaultPassphrase = decodedPassphrase,
             includeSystemApps = prefs[KEY_INCLUDE_SYSTEM_APPS] ?: false,
@@ -499,16 +466,6 @@ class SettingsRepository(private val context: Context) {
         private val KEY_VERIFY_LIMIT = intPreferencesKey("performance_verify_limit")
         /** 自定义应用恢复上限。 */
         private val KEY_RESTORE_LIMIT = intPreferencesKey("performance_restore_limit")
-        /** 舞台渲染模式。 */
-        private val KEY_WORKSHOP = stringPreferencesKey("workshop_mode")
-        /** 工位上限独立于真实并发数。 */
-        private val KEY_STATIONS = intPreferencesKey("workshop_stations")
-        /** 系统温控下是否主动简化。 */
-        private val KEY_SIMPLIFY = booleanPreferencesKey("workshop_simplify")
-        /** 单项上是否显示进度数字。 */
-        private val KEY_PERCENT = booleanPreferencesKey("workshop_percent")
-        /** 工位紧张时是否缩短退场。 */
-        private val KEY_DISPATCH = booleanPreferencesKey("workshop_dispatch")
         private val KEY_ENCRYPTION_ENABLED = booleanPreferencesKey("encryption_enabled")
         private val KEY_DEFAULT_PASSPHRASE_B64 = stringPreferencesKey("default_passphrase_b64")
         private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")

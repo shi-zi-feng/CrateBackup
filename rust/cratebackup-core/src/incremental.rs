@@ -18,9 +18,9 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{
     append_file_with_progress_and_hash, atomic_replace_file, build_backup_scope,
     build_payload_reader, is_ignorable_ephemeral_or_cache_path, map_decode_io_error,
-    plan_backup_entries_with_options, sanitize_relative_path, select_effective_zstd_level,
-    verify_file_unchanged_after_read, BackupFilterOptions, FileSnapshotIdentity, HashingWriter,
-    PayloadReader, PayloadWriter, PlannedEntry, TrackingReader, COPY_BUF_SIZE, MANIFEST_ENTRY_PATH,
+    sanitize_relative_path, select_effective_zstd_level, verify_file_unchanged_after_read,
+    with_rescanned_plan, BackupFilterOptions, FileSnapshotIdentity, HashingWriter, PayloadReader,
+    PayloadWriter, PlannedEntry, TrackingReader, COPY_BUF_SIZE, MANIFEST_ENTRY_PATH,
     OUTPUT_BUF_SIZE,
 };
 use crate::crypto::{
@@ -290,13 +290,15 @@ pub fn create_incremental_backup(
 ///
 /// - **范围与完整扫描守卫**：仅在确认目录完整扫描无权限/枚举异常、且本次源范围与过滤规则和旧基线
 ///   完全一致时，才基于旧基线生成增量包与删除清单；范围变更时自动转为新全量基线并保留旧基线；
-///   任何读取不确定或读取前后文件变化均立即中止且绝不提交残缺索引。
+///   已观察的文件变化时丢弃临时归档并重新扫描一次，缺失的旧路径须通过轮换核对才能作为删除记录。
 /// - **首次增量（无基线索引或范围变更降级为新基线）**：采用单遍流式「写 tar 同时算 BLAKE3」管线，
 ///   消除双倍读盘并在 tar 末尾追加 `incremental_delta.json`（与 `restore_incremental_chain` 100% 兼容）。
 /// - **后续增量（有基线索引且范围一致）**：使用纳秒级 `mtime`/`ctime`/`inode` 与 2 秒竞态窗口保护
 ///   执行快路径比对，不满足条件时走 Rayon 分批并行 BLAKE3 慢路径，并在打包阶段再次核验内容一致。
 /// - **明确可忽略缓存规则**：仅对明确可忽略的缓存/瞬时文件在 `NotFound` 时允许跳过，
-///   `PermissionDenied` 或常规文件消失一律中止。
+///   对已有基线条目的消失保留路径并重试，以免将竞态解释为删除。权限错误一律中止。
+/// 参数与 [create_incremental_backup] 相同，`filter` 额外限定备份范围。同步读写归档及 UTF-8
+/// 索引，成功返回已提交归档的统计，失败或取消返回错误并清理未完成的临时输出。
 #[allow(clippy::too_many_arguments)]
 pub fn create_incremental_backup_with_options(
     manifest_json: &str,
@@ -333,7 +335,6 @@ pub fn create_incremental_backup_with_options(
     cancel_checker.check()?;
 
     let active_passphrase = passphrase.filter(|p| !p.is_empty());
-    let encrypted = active_passphrase.is_some();
 
     // 1. 加载基线索引：自动识别 CBK1 加密索引与历史明文 JSON，认证失败或损坏一律中止且绝不静默降级
     let loaded_base_index = load_base_index(base_index_path, active_passphrase)?;
@@ -357,11 +358,51 @@ pub fn create_incremental_backup_with_options(
         }
         None => None,
     };
-    let is_incremental = base_index.is_some();
+    with_rescanned_plan(
+        source_paths,
+        archive_entries,
+        filter,
+        &cancel_checker,
+        |planned| {
+            write_incremental_attempt(
+                manifest_json,
+                planned,
+                base_index.as_ref(),
+                &scope.fingerprint,
+                output_path,
+                index_output_path,
+                compression_level,
+                active_passphrase,
+                cancel_checker.clone(),
+                callback,
+                started_at,
+                current_scan_started_secs,
+            )
+        },
+    )
+}
 
-    // 3. 多级并行完整扫描源目录（任意非可忽略权限拒绝或枚举异常将直接中止，保留旧基线）
-    let all_planned =
-        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
+/// 根据本轮完整扫描计划同步比对并写入一次增量归档，失败由调用方决定是否重扫。
+///
+/// `all_planned`、`base_index` 和 `scope_fingerprint` 决定归档范围；清单、路径、压缩、
+/// 口令和取消进度参数沿用公开入口。两次尝试共享开始时刻，只有成功的尝试发布归档与索引。
+#[allow(clippy::too_many_arguments)]
+fn write_incremental_attempt(
+    manifest_json: &str,
+    all_planned: &[PlannedEntry],
+    base_index: Option<&BackupIndex>,
+    scope_fingerprint: &str,
+    output_path: &str,
+    index_output_path: &str,
+    compression_level: i32,
+    active_passphrase: Option<&str>,
+    cancel_checker: CancelChecker,
+    callback: &mut dyn ProgressCallback,
+    started_at: Instant,
+    current_scan_started_secs: u64,
+) -> CoreResult<IncrementalBackupResult> {
+    let encrypted = active_passphrase.is_some();
+    let is_incremental = base_index.is_some();
     let total_scanned_files = all_planned.iter().filter(|e| !e.is_dir).count() as u64;
     let total_scanned_bytes: u64 = all_planned
         .iter()
@@ -386,7 +427,7 @@ pub fn create_incremental_backup_with_options(
 
     // 分支 A：首次增量备份（或范围变更降级为新全量基线）—— 单遍流式打包并同步计算单文件 BLAKE3
     if !is_incremental {
-        let zstd_level = select_effective_zstd_level(compression_level, &all_planned);
+        let zstd_level = select_effective_zstd_level(compression_level, all_planned);
         let mut tracker = ProgressTracker::new_ranged(
             total_scanned_bytes,
             0,
@@ -400,10 +441,10 @@ pub fn create_incremental_backup_with_options(
         let write_res = write_first_incremental_single_pass(
             &tmp_path,
             manifest_bytes,
-            &all_planned,
+            all_planned,
             &archive_id,
             current_scan_started_secs,
-            &scope.fingerprint,
+            scope_fingerprint,
             zstd_level,
             active_passphrase,
             &mut tracker,
@@ -484,7 +525,7 @@ pub fn create_incremental_backup_with_options(
     let mut current_paths: HashSet<String> = HashSet::new();
     let mut skipped_files: u64 = 0;
     let mut saved_bytes: u64 = 0;
-    let mut slow_candidates: Vec<PlannedEntry> = Vec::new();
+    let mut slow_candidates: Vec<&PlannedEntry> = Vec::new();
 
     {
         let mut compare_tracker = ProgressTracker::new_ranged(
@@ -500,17 +541,25 @@ pub fn create_incremental_backup_with_options(
         for entry in all_planned {
             compare_tracker.check_cancelled()?;
             if entry.is_dir {
-                changed_entries.push(entry);
+                changed_entries.push(entry.clone());
                 continue;
             }
             // 快路径：必须同时匹配大小、纳秒级 mtime、Unix ctime/inode 并避开 2 秒同秒写入窗口
             if let Some(base_entry) = base_map.get(&entry.archive_path) {
                 if can_use_fast_path(
                     base_entry,
-                    &entry,
+                    entry,
                     base_scan_started_secs,
                     current_scan_started_secs,
                 ) {
+                    // 长扫描结束后源可能已轮转。只复查元数据，命中时仍不读取文件内容。
+                    let meta = fs::symlink_metadata(&entry.source_path)
+                        .map_err(|err| CoreError::observed_source_io(&entry.archive_path, err))?;
+                    if !meta.is_file()
+                        || FileSnapshotIdentity::from_metadata(&meta) != entry.snapshot_identity()
+                    {
+                        return Err(CoreError::source_unstable(&entry.archive_path));
+                    }
                     current_paths.insert(entry.archive_path.clone());
                     skipped_files = skipped_files.saturating_add(1);
                     saved_bytes = saved_bytes.saturating_add(entry.size);
@@ -541,7 +590,7 @@ pub fn create_incremental_backup_with_options(
             }
 
             let batch_slice = &slow_candidates[idx..batch_end];
-            let hashed_batch: Vec<CoreResult<Option<(String, FileSnapshotIdentity)>>> = batch_slice
+            let mut hashed_batch: Vec<CoreResult<Option<(String, FileSnapshotIdentity)>>> = batch_slice
                 .par_iter()
                 .map(|entry| {
                     let mut local_buf = vec![0u8; HASH_READ_BUF_SIZE];
@@ -555,14 +604,22 @@ pub fn create_incremental_backup_with_options(
                 })
                 .collect();
 
+            // 同一并行批次可能同时遇到轮换与权限错误，后者必须直接返回，避免被前一项触发的重扫掩盖。
+            if let Some(index) = hashed_batch.iter().position(|result| {
+                matches!(result, Err(error) if !matches!(error, CoreError::SourceUnstable(_)))
+            }) {
+                hashed_batch.swap_remove(index)?;
+            }
             for (offset, hash_res) in hashed_batch.into_iter().enumerate() {
-                let entry = &slow_candidates[idx + offset];
+                let entry = slow_candidates[idx + offset];
                 let hashed_opt = hash_res?;
                 compare_tracker.advance(entry.size)?;
 
-                // 仅明确可忽略的缓存/瞬时文件在 NotFound 时允许返回 None 跳过；
-                // 常规文件消失、PermissionDenied 或内容变化已在 hash_res? 处中止。
+                // 旧基线里的路径已在本轮出现，读不到它时必须中止本轮，防止按删除回放。
                 let Some((file_blake3, verified_identity)) = hashed_opt else {
+                    if base_map.contains_key(&entry.archive_path) {
+                        return Err(CoreError::source_unstable(&entry.archive_path));
+                    }
                     continue;
                 };
 
@@ -615,7 +672,7 @@ pub fn create_incremental_backup_with_options(
         &archive_id,
         base_index.as_ref().map(|b| b.archive_id.as_str()),
         current_scan_started_secs,
-        &scope.fingerprint,
+        scope_fingerprint,
         &base_map,
         updated_entries,
         current_paths,
@@ -944,16 +1001,12 @@ fn write_incremental_to_temp(
         )? {
             if let Some(expected_hash) = expected_changed_hashes.get(&entry.archive_path) {
                 if &packed_blake3 != expected_hash {
-                    return Err(CoreError::io_with_path(
-                        &entry.archive_path,
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "file content changed between incremental compare and pack",
-                        ),
-                    ));
+                    return Err(CoreError::source_unstable(&entry.archive_path));
                 }
             }
             files_written = files_written.saturating_add(1);
+        } else if base_map.contains_key(&entry.archive_path) {
+            return Err(CoreError::source_unstable(&entry.archive_path));
         } else {
             // 仅可能为明确可忽略的瞬时缓存文件在打包前因 NotFound 消失
             skipped_during_pack.insert(entry.archive_path.clone());
@@ -1195,6 +1248,7 @@ pub(crate) fn compute_file_blake3(
 ///
 /// 仅当路径命中明确可忽略的缓存/瞬时文件规则且打开时返回 `NotFound` 时返回 `Ok(None)`；
 /// 任何 `PermissionDenied`、常规文件消失、读取中途异常或并发写入均携带脱敏 `archive_path` 返回错误。
+#[cfg(test)]
 pub(crate) fn compute_file_blake3_tolerant(
     path: &Path,
     archive_path: &str,
@@ -1244,7 +1298,8 @@ pub(crate) fn compute_file_blake3_tolerant(
 /// 增量慢路径专用：核对扫描阶段快照后计算单文件 BLAKE3，并在读取完毕后再次验证磁盘元数据一致。
 ///
 /// 仅对明确可忽略的缓存/瞬时文件在打开前遇到 `NotFound` 时返回 `Ok(None)`；
-/// 其余任何权限拒绝、文件消失或扫描/散列期间内容变更均返回错误中止增量备份，防止误提交残缺索引。
+/// 用 `buf` 读取 `path` 并定期查询 `cancel_checker`。成功返回摘要和已验证的身份；
+/// 已观察源的身份变化或缺失通过 `archive_path` 触发有限重扫，权限和普通 I/O 错误直接上报。
 fn compute_file_blake3_verified(
     path: &Path,
     archive_path: &str,
@@ -1252,7 +1307,7 @@ fn compute_file_blake3_verified(
     buf: &mut [u8],
     cancel_checker: &CancelChecker,
 ) -> CoreResult<Option<(String, FileSnapshotIdentity)>> {
-    let mut file = match File::open(path) {
+    let file = match File::open(path) {
         Ok(f) => f,
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
@@ -1260,37 +1315,24 @@ fn compute_file_blake3_verified(
         {
             return Ok(None);
         }
-        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+        Err(e) => return Err(CoreError::observed_source_io(archive_path, e)),
     };
     let meta_before = file
         .metadata()
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    if !meta_before.is_file() {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source entry is no longer a regular file",
-            ),
-        ));
-    }
+        .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
     let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-    if identity_before != expected_identity {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "file changed between scan and hash",
-            ),
-        ));
+    if !meta_before.is_file() || identity_before != expected_identity {
+        return Err(CoreError::source_unstable(archive_path));
     }
+    // 只散列本轮扫描确认的长度，持续增长留给读后校验处理，避免追读活跃日志。
+    let mut reader = (&file).take(identity_before.size);
     let mut hasher = blake3::Hasher::new();
     let mut total_read: u64 = 0;
     loop {
         cancel_checker.check()?;
-        let n = file
+        let n = reader
             .read(buf)
-            .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+            .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
         if n == 0 {
             break;
         }
@@ -1449,5 +1491,269 @@ pub(crate) fn compute_avg_speed(bytes: u64, elapsed_ms: u64) -> u64 {
         bytes.saturating_mul(1000)
     } else {
         ((bytes as u128).saturating_mul(1000) / (elapsed_ms as u128)) as u64
+    }
+}
+
+/// 通过正常备份入口的阶段回调模拟源文件轮转，验证归档、外置索引和删除记录始终对应。
+#[cfg(test)]
+mod live_input_tests {
+    use super::*;
+    use crate::progress::NoopProgressCallback;
+    use tempfile::tempdir;
+
+    /// 首次收到指定阶段时同步触发一次磁盘改动，避免依赖线程调度或睡眠模拟竞态。
+    struct ChangeOnStage<F> {
+        /// 执行改动的比较或打包阶段。
+        stage: &'static str,
+        /// 消耗后即移除的测试操作。
+        change: Option<F>,
+    }
+
+    impl<F: FnOnce()> ProgressCallback for ChangeOnStage<F> {
+        /// 无阶段的回调只携带统计数据，测试按阶段触发改动，因此直接返回。
+        fn on_progress(&mut self, _: i32, _: i32, _: u64, _: u64, _: u64) {}
+
+        /// 收到目标阶段时在当前线程执行文件操作，后续进度不会重复触发。
+        fn on_stage_progress(&mut self, stage: &str, _: i32, _: i32, _: u64, _: u64, _: u64) {
+            if self.stage == stage {
+                if let Some(change) = self.change.take() {
+                    change();
+                }
+            }
+        }
+    }
+
+    /// 用临时目录中的源与可选基线调用实际增量入口，将归档和 UTF-8 索引写入指定位置。
+    /// `progress` 可在扫描后修改文件，返回生产接口的结果或错误。
+    fn backup(
+        source: &Path,
+        base: Option<&Path>,
+        archive: &Path,
+        index: &Path,
+        progress: &mut dyn ProgressCallback,
+    ) -> CoreResult<IncrementalBackupResult> {
+        create_incremental_backup(
+            "{}",
+            &[source.to_str().unwrap().to_owned()],
+            &["data_ce".to_string()],
+            base.map(|path| path.to_str().unwrap()),
+            archive.to_str().unwrap(),
+            index.to_str().unwrap(),
+            1,
+            None,
+            "",
+            progress,
+        )
+    }
+
+    /// 在首次扫描后及后续比较后分别改写同一文件，验证实际还原字节与各自外置索引一致。
+    /// 测试同步读写独立临时目录，防止旧扫描大小或比较摘要被写入新版本索引。
+    #[test]
+    fn incremental_uses_packed_version_after_scan_and_compare() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("src");
+        fs::create_dir_all(source.join(".vfs")).unwrap();
+        let path = source.join(".vfs/fs.bin");
+        fs::write(&path, b"scan").unwrap();
+        let mut chain = Vec::new();
+        let base_index = root.join("base.json");
+        let inc_index = root.join("inc.json");
+
+        for (archive_name, index, base, version) in [
+            ("base.cbak", &base_index, None, "base version"),
+            (
+                "inc.cbak",
+                &inc_index,
+                Some(base_index.as_path()),
+                "final packed version",
+            ),
+        ] {
+            if base.is_some() {
+                // 和基线等长，强制慢路径比较。旧版索引缺少扫描时刻也必须支持。
+                fs::write(&path, b"diff version").unwrap();
+                let mut legacy: BackupIndex =
+                    serde_json::from_slice(&fs::read(&base_index).unwrap()).unwrap();
+                legacy.scan_started_secs = None;
+                fs::write(&base_index, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            }
+            let archive = root.join(archive_name);
+            let mut change = ChangeOnStage {
+                stage: "packing",
+                change: Some(|| fs::write(&path, version.as_bytes()).unwrap()),
+            };
+            let result = backup(&source, base, &archive, index, &mut change).unwrap();
+            assert!(change.change.is_none());
+            assert_eq!(result.files_count, Some(1));
+            let stored: BackupIndex = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+            assert_eq!(stored.entries.len(), 1);
+            assert_eq!(stored.entries[0].path, "data_ce/.vfs/fs.bin");
+            assert_eq!(stored.entries[0].size, version.len() as u64);
+            assert_eq!(
+                stored.entries[0].blake3,
+                blake3::hash(version.as_bytes()).to_hex().as_str()
+            );
+
+            chain.push(archive.to_str().unwrap().to_owned());
+            let restored = root.join(format!("restored-{archive_name}"));
+            let replay = restore_incremental_chain(
+                &chain,
+                restored.to_str().unwrap(),
+                None,
+                "",
+                &mut NoopProgressCallback,
+            )
+            .unwrap();
+            assert_eq!(replay.deleted_applied, Some(0));
+            assert_eq!(
+                fs::read(restored.join("data_ce/.vfs/fs.bin")).unwrap(),
+                version.as_bytes()
+            );
+        }
+    }
+
+    /// 模拟基线中已有的临时文件在比较和写包之前消失，两种情况下都须保留上次结果、拒绝发布删除记录。
+    /// 临时目录内同步创建和移除源文件，任何静默成功或部分覆盖都会导致断言失败。
+    #[test]
+    fn incremental_vanished_baseline_file_never_publishes_deletion() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("src");
+        fs::create_dir(&source).unwrap();
+        let path = source.join("state.tmp");
+        fs::write(&path, b"old").unwrap();
+        let archive = root.join("base.cbak");
+        let index = root.join("base.json");
+        backup(&source, None, &archive, &index, &mut NoopProgressCallback).unwrap();
+        let mut baseline: BackupIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        baseline.scan_started_secs = None;
+        let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
+        fs::write(&index, &baseline_bytes).unwrap();
+        let inc_archive = root.join("inc.cbak");
+        for (stage, bytes) in [("comparing", "new"), ("packing", "longer")] {
+            fs::write(&path, bytes.as_bytes()).unwrap();
+            let mut change = ChangeOnStage {
+                stage,
+                change: Some(|| fs::remove_file(&path).unwrap()),
+            };
+            let err = backup(&source, Some(&index), &inc_archive, &index, &mut change).unwrap_err();
+            assert!(change.change.is_none());
+            assert!(err.to_string().contains("data_ce/state.tmp"));
+            assert_eq!(fs::read(&index).unwrap(), baseline_bytes);
+            assert!(!inc_archive.exists());
+            assert!(!root.join("inc.cbak.tmp").exists());
+        }
+    }
+
+    /// 在比较前永久移除原日志，验证重扫仅接受新一代日志，误删或丢失基线将使测试失败。
+    /// 同步读写临时目录并回放完整增量链，确认新日志进入归档且旧日志只删除一次。
+    #[test]
+    fn incremental_rescans_permanently_rotated_database_log() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("src");
+        let db = source.join("app_hk_db");
+        fs::create_dir_all(&db).unwrap();
+        let old = db.join("000259.log");
+        let base = root.join("base.cbak");
+        let index = root.join("base.json");
+        let output = root.join("inc.cbak");
+        let next_index = root.join("inc.json");
+        fs::write(&old, b"previous").unwrap();
+        backup(&source, None, &base, &index, &mut NoopProgressCallback).unwrap();
+        let baseline = fs::read(&index).unwrap();
+
+        for name in ["unrelated.bin", "000258.log", "000260.log"] {
+            fs::write(&old, b"changed before scan").unwrap();
+            let replacement = db.join(name);
+            let mut rotate = ChangeOnStage {
+                stage: "comparing",
+                change: Some(|| {
+                    fs::remove_file(&old).unwrap();
+                    fs::write(&replacement, b"next generation").unwrap();
+                }),
+            };
+            let result = backup(&source, Some(&index), &output, &next_index, &mut rotate);
+            assert!(rotate.change.is_none());
+            assert!(!old.exists());
+            assert_eq!(fs::read(&index).unwrap(), baseline);
+            assert!(!root.join("inc.cbak.tmp").exists());
+            if name == "000260.log" {
+                assert_eq!(result.unwrap().is_incremental, Some(true));
+            } else {
+                assert!(matches!(result, Err(CoreError::SourceUnstable(_))));
+                assert!(!output.exists() && !next_index.exists());
+                fs::remove_file(replacement).unwrap();
+            }
+        }
+        let stored: BackupIndex = serde_json::from_slice(&fs::read(next_index).unwrap()).unwrap();
+        assert_eq!(stored.entries.len(), 1);
+        assert_eq!(stored.entries[0].path, "data_ce/app_hk_db/000260.log");
+        let restored = root.join("restored");
+        let replay = restore_incremental_chain(
+            &[
+                base.to_str().unwrap().to_owned(),
+                output.to_str().unwrap().to_owned(),
+            ],
+            restored.to_str().unwrap(),
+            None,
+            "",
+            &mut NoopProgressCallback,
+        )
+        .unwrap();
+        assert_eq!(replay.deleted_applied, Some(1));
+        assert!(!restored.join("data_ce/app_hk_db/000259.log").exists());
+        assert_eq!(
+            fs::read(restored.join("data_ce/app_hk_db/000260.log")).unwrap(),
+            b"next generation"
+        );
+    }
+
+    /// 模拟已满足旧索引快路径条件的文件在扫描结束时轮转，防止沿用旧摘要并误报未变更。
+    /// 临时文件回拨修改时间以避开两秒保护窗口，随后通过正常比较回调同步写入新版本。
+    #[test]
+    fn incremental_fast_path_rechecks_source_before_reusing_baseline() {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("src");
+        fs::create_dir_all(source.join("app_hk_db")).unwrap();
+        let path = source.join("app_hk_db/000259.log");
+        fs::write(&path, b"old").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+            .unwrap();
+        let base = root.join("base.json");
+        backup(
+            &source,
+            None,
+            &root.join("base.cbak"),
+            &base,
+            &mut NoopProgressCallback,
+        )
+        .unwrap();
+        let mut change = ChangeOnStage {
+            stage: "comparing",
+            change: Some(|| fs::write(&path, b"new log entry").unwrap()),
+        };
+        let index = root.join("inc.json");
+        let result = backup(
+            &source,
+            Some(&base),
+            &root.join("inc.cbak"),
+            &index,
+            &mut change,
+        )
+        .unwrap();
+        assert!(change.change.is_none());
+        assert_eq!(result.files_count, Some(1));
+        assert_eq!(result.skipped_files, Some(0));
+        let stored: BackupIndex = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+        assert_eq!(
+            stored.entries[0].blake3,
+            blake3::hash(b"new log entry").to_hex().as_str()
+        );
     }
 }

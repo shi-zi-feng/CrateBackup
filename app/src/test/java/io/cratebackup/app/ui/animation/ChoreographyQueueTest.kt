@@ -246,6 +246,40 @@ class ChoreographyQueueTest {
     }
 
     /**
+     * 验证没有校验结论的归档能在批次仍运行时正常出库，且不盖章、不分流。
+     * 防止读取失败或认证失败卡住队列，或被渲染为已通过、已损坏。
+     */
+    @Test
+    fun inconclusiveVerificationLeavesWithoutStampBeforeBatchFinishes() {
+        val queue = ChoreographyQueueState(ChoreographyDirection.VERIFY)
+        val items = listOf(makeItem("unreadable"), makeItem("checking"))
+        val inconclusive = setOf("unreadable")
+
+        repeat(240) {
+            queue.step(
+                dtSec = 1f / 60f,
+                items = items,
+                completedKeys = emptySet(),
+                liveChunkIndex = 0,
+                liveActiveKey = "checking",
+                isEngineFinished = false,
+                skipRequested = false,
+                neutralTerminalKeys = inconclusive
+            )
+            if (queue.outgoingBox.active) {
+                assertEquals("checking", queue.currentVisualKey(items))
+                assertEquals(1, queue.visuallyCompletedCount)
+                assertEquals(0, queue.visuallySucceededCount)
+                assertEquals(0, queue.visuallyFailedCount)
+                assertFalse(queue.outgoingBox.showStamp)
+                assertFalse(queue.outgoingBox.divertDown)
+                return
+            }
+        }
+        error("无校验结论的项未能离场")
+    }
+
+    /**
      * 验证在所有三种方向下调用一键跳过动画（`skipRequested = true`）都能立即清空在途粒子与快车道、
      * 直达 `ALL_DONE` 且 `isSettled() == true`，防止点击「跳过动画」后仍持续触发帧回调。
      */

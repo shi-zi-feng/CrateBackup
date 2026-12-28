@@ -663,8 +663,7 @@ data class BackupSettings(
     val keepAliveConfig: KeepAliveConfig = KeepAliveConfig(),
     val cloudConfig: CloudRemoteConfig = CloudRemoteConfig(),
     val showMediaThumbnailsInAnimation: Boolean = true,
-    val performance: PerformanceConfig = PerformanceConfig(),
-    val workshop: WorkshopConfig = WorkshopConfig()
+    val performance: PerformanceConfig = PerformanceConfig()
 )
 
 /**

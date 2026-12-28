@@ -156,13 +156,15 @@ class FastLaneSlot(
  * @property sealed 纸箱是否处于封箱态（打包/质检为 `true`，恢复空箱回收为 `false`）。
  * @property stampIsCorrupted 是否盖有红色「CORRUPTED」警示章（仅质检损坏分流时为 `true`）。
  * @property divertDown 损坏件是否沿分流斜坡向下偏移。
+ * @property showStamp 已封箱的离场纸箱是否有可展示的检验结果；未确认项以无印章纸箱离场。
  */
 class OutgoingBoxSlot(
     var active: Boolean = false,
     var progress: Float = 0f,
     var sealed: Boolean = true,
     var stampIsCorrupted: Boolean = false,
-    var divertDown: Boolean = false
+    var divertDown: Boolean = false,
+    var showStamp: Boolean = true
 )
 
 /**
@@ -516,6 +518,7 @@ class ChoreographyQueueState(
      * @param isEngineFinished 后端是否已全部执行完毕。
      * @param skipRequested 用户是否触发了「跳过动画」。
      * @param liveActiveFastKeys 后端快车道线程池当前正在并发打包的小应用键集合（用于优先派发活跃项）。
+     * @param neutralTerminalKeys 已结束但没有通过或损坏结论的项，例如待确认安装、认证失败和读取失败。
      */
     fun step(
         dtSec: Float,
@@ -526,7 +529,8 @@ class ChoreographyQueueState(
         liveActiveKey: String?,
         isEngineFinished: Boolean,
         skipRequested: Boolean,
-        liveActiveFastKeys: Set<String> = emptySet()
+        liveActiveFastKeys: Set<String> = emptySet(),
+        neutralTerminalKeys: Set<String> = emptySet()
     ) {
         if (items.isEmpty()) {
             phase = if (isEngineFinished) ChoreographyPhase.ALL_DONE else ChoreographyPhase.IDLE
@@ -561,7 +565,7 @@ class ChoreographyQueueState(
         }
 
         // 计算后端积压数量（含已完成与已失败终态项）并指数平滑动态调整播放倍速（解除旧版 2.6x 硬上限）。
-        val terminalCount = countTerminalItems(items, completedKeys, failedKeys)
+        val terminalCount = countTerminalItems(items, completedKeys, failedKeys, neutralTerminalKeys)
         val effectiveCompleted = if (isEngineFinished) items.size else terminalCount
         val backlog = (effectiveCompleted - visuallyCompletedCount).coerceAtLeast(0)
         val targetSpeed = when {
@@ -617,7 +621,8 @@ class ChoreographyQueueState(
 
             val itemCompletedByBackend = isEngineFinished ||
                 item.key in completedKeys ||
-                item.key in failedKeys
+                item.key in failedKeys ||
+                item.key in neutralTerminalKeys
             if (item.key in failedKeys) {
                 currentItemCorrupted = true
             }
@@ -739,22 +744,24 @@ class ChoreographyQueueState(
     }
 
     /**
-     * 统计本批次中已被后端标记为终态（成功或失败）的任务项数量。
+     * 统计后台已结束的任务项，供视觉队列按积压程度调节播放速度。
      *
      * @param items 本批次全部视觉任务项。
      * @param completedKeys 后端已成功完成的任务键集合。
      * @param failedKeys 后端已失败的任务键集合。
+     * @param neutralTerminalKeys 已结束且不产生成功或损坏印章的任务键集合。
      * @return 已进入终态的任务项数量。
      */
     private fun countTerminalItems(
         items: List<ChoreographyItem>,
         completedKeys: Set<String>,
-        failedKeys: Set<String>
+        failedKeys: Set<String>,
+        neutralTerminalKeys: Set<String>
     ): Int {
         var count = 0
         for (i in items.indices) {
             val k = items[i].key
-            if (k in completedKeys || k in failedKeys) count++
+            if (k in completedKeys || k in failedKeys || k in neutralTerminalKeys) count++
         }
         return count
     }
@@ -1176,6 +1183,9 @@ class ChoreographyQueueState(
             outgoingBox.active = true
             outgoingBox.progress = 0f
             outgoingBox.sealed = sealed
+            // 校验无法给出结论时只让纸箱离场；保留打包模式原有的封箱印章。
+            outgoingBox.showStamp = direction != ChoreographyDirection.VERIFY ||
+                corrupted || (finishedKey != null && finishedKey in completedKeys)
             outgoingBox.stampIsCorrupted = corrupted
             outgoingBox.divertDown = corrupted
             val nextIdx = mainItemIndices[mainCursor]

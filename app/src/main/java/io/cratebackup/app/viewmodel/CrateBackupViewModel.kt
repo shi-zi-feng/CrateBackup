@@ -49,8 +49,6 @@ import io.cratebackup.app.domain.BenchmarkUiState
 import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.PerformanceConfig
-import io.cratebackup.app.domain.WorkshopConfig
-import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.domain.VerifyIssue
 import io.cratebackup.app.domain.ExtendedBackupUiState
 import io.cratebackup.app.domain.ExtendedDataType
@@ -2236,7 +2234,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         fileRestoreTarget = fileRestoreTarget,
                         onMedia = { archive, directory ->
                             val type = archive.extendedDataType
-                            if (settings.showMediaThumbnailsInAnimation && settings.workshop.mode != WorkshopMode.OFF &&
+                            if (settings.showMediaThumbnailsInAnimation &&
                                 type != null && archive.isMediaArchive() && !stop.isCompleted
                             ) {
                                 val frames = ExtendedAnimationVisualProvider.sampleExtractedDirectoryFrames(
@@ -2387,21 +2385,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 it.copy(toastMessage = if (updated.any { record -> record.id == archive.id }) {
                     "归档已锁定、仍被依赖或无法删除，已保留记录"
                 } else "已删除归档")
-            }
-        }
-    }
-
-    /**
-     * 在 ViewModel 生命周期内保存舞台偏好，写入失败时保留上次已保存的设置。
-     *
-     * @param change 只修改展示参数，不重启任何备份或校验作业。
-     */
-    fun updateWorkshop(change: (WorkshopConfig) -> WorkshopConfig) {
-        viewModelScope.launch {
-            try {
-                settingsRepository.updateWorkshop(change)
-            } catch (_: java.io.IOException) {
-                _uiState.update { it.copy(toastMessage = "动画设置保存失败，请重试") }
             }
         }
     }

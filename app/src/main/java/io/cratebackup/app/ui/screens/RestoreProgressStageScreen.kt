@@ -8,6 +8,12 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -60,7 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -71,11 +77,11 @@ import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.RestoreStage
-import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.ui.animation.ChoreographyItem
 import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
-import io.cratebackup.app.ui.animation.LiveWorkshop
+import io.cratebackup.app.ui.animation.BackupStageCanvas
+import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -91,17 +97,13 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
 import java.util.IdentityHashMap
 
 /**
- * 反向「拆箱与重建」多工位并发恢复进度舞台界面。
+ * 用单队列 2.5D 舞台依次演示纸箱入场、拆箱重建和空箱回收。
  *
- * 与实时打包舞台保持一致的工坊偏好与多工位架构：
- * 1. 顶部横向 `LazyRow` 固定展示本次启动快照队列（`restore.batchArchives`，含单项恢复），
- *    按归档 ID 实时高亮全部并发恢复中的卡片、显示单项百分比与反方向重构扫频，并支持扩展媒体模糊缩略图轮换。
- * 2. 中央全尺寸舞台接入 [LiveWorkshop]（`restore = true`），遵循用户工坊动画偏好与温控简化策略，
- *    按归档 ID 乱序进出工位；取消或部分失败时严格避免虚假成功与终态卡住。
- * 3. 底部卡片呈现当前并发数、完成/失败计数、整体进度条、已恢复/总计字节数、失败明细弹窗、
- *    取消态防重复点击反馈，以及短信恢复完成后的系统默认短信应用快捷切换入口。
+ * 屏幕按归档 ID 消费并发批次快照，视觉队列独立推进。取消和未处理项直接收尾，
+ * 失败明细及待确认安装状态仍以 ViewModel 的结果为准。缩略图复用内存缓存，
+ * 系统减弱动效时切换静态画面，离开页面后由 Compose 停止帧循环。
  *
- * @param uiState 全局 UI 状态快照（复用现有入参契约）。
+ * @param uiState 恢复批次、归档队列和缩略图偏好的当前快照。
  * @param onCancelRestore 取消正在进行的恢复任务回调。
  * @param onFinishGoHome 恢复结束返回首页回调。
  * @param onFinishBackToVault 恢复结束返回纸箱仓库回调。
@@ -115,11 +117,10 @@ fun RestoreProgressStageScreen(
 ) {
     val context = LocalContext.current
     val restore = uiState.restoreState
-    val config = uiState.settings.workshop
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
-    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation && config.mode != WorkshopMode.OFF
-    val reducedMotion = rememberReducedMotionEnabled() || config.mode == WorkshopMode.OFF
+    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
+    val reducedMotion = rememberReducedMotionEnabled()
 
     // 优先使用启动时固化的队列快照（含单项恢复），避免恢复期间勾选状态变动引起队列抖动。
     val selectedArchives = remember(uiState.archives, uiState.selectedRestoreIds) {
@@ -136,7 +137,10 @@ fun RestoreProgressStageScreen(
         )
     val totalCount = batchArchives.size.coerceAtLeast(restore.totalCount)
     val awaitingInstallerCount = restore.awaitingInstallerIds.size
-    val succeededCount = restore.completedIds.size - awaitingInstallerCount
+    val succeededIds = remember(restore.completedIds, restore.awaitingInstallerIds) {
+        restore.completedIds - restore.awaitingInstallerIds
+    }
+    val succeededCount = succeededIds.size
     val failedCount = restore.failedIds.size
 
     // 严格区分取消结束、全部成功、部分失败、全失败与未完成，杜绝取消或失败场景被误判为成功。
@@ -226,13 +230,16 @@ fun RestoreProgressStageScreen(
 
     var skipAnimation by remember(restore.isRunning) { mutableStateOf(false) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var visualActiveId by remember { mutableStateOf<String?>(null) }
     var showFailureDetailsDialog by remember { mutableStateOf(false) }
     var lastNonZeroFailedCount by remember { mutableIntStateOf(0) }
     var lastNonBlankMessage by remember { mutableStateOf(restore.message) }
 
     val carouselState = rememberLazyListState()
-    val highlightId = restore.currentArchive?.id?.takeIf { it in activeFractions }
+    val activeId = restore.currentArchive?.id?.takeIf { it in activeFractions }
         ?: activeFractions.keys.firstOrNull()
+    val highlightId = visualActiveId ?: activeId
+    val visualFraction = highlightId?.let { activeFractions[it] } ?: 0f
 
     // 保留退场前最后一次有效失败计数与状态文案，避免收起动画期间闪现 0 或空白。
     LaunchedEffect(failedCount) {
@@ -246,7 +253,7 @@ fun RestoreProgressStageScreen(
         }
     }
 
-    // 自动滚动至当前活跃恢复卡片；减弱动效或关闭工坊模式直接跳转，减少动画开销。
+    // 队列跟随当前画面中的归档；系统禁用动画时直接跳转。
     LaunchedEffect(highlightId, batchArchives.size) {
         val targetId = highlightId ?: return@LaunchedEffect
         val idx = batchArchives.indexOfFirst { it.id == targetId }
@@ -352,7 +359,7 @@ fun RestoreProgressStageScreen(
             }
         }
 
-        // 1. 顶部本次恢复的固定归档队列轮播（同时高亮全部并发活跃归档并展示单项百分比）。
+        // 顶部固定队列仅为当前视觉项播放扫频，并发工作项各自保留进度数字。
         if (batchArchives.isNotEmpty()) {
             LazyRow(
                 state = carouselState,
@@ -369,13 +376,9 @@ fun RestoreProgressStageScreen(
                     val isDone = archive.id in restore.completedIds
                     val isFailed = archive.id in restore.failedIds
                     val itemProgress = activeFractions[archive.id]
-                    val isCurrent = !isEngineFinished && !isDone && !isFailed && itemProgress != null
-                    // 将单项进度量化为整数百分比后再传入卡片，降低多并发高频进度更新导致的顶部队列重组次数。
-                    val progressPercent = if (isCurrent && itemProgress != null) {
-                        (itemProgress.coerceIn(0f, 1f) * 100f).toInt()
-                    } else {
-                        -1
-                    }
+                    val awaitingInstaller = archive.id in restore.awaitingInstallerIds
+                    val isCurrent = !isVisuallyFinished && !isCancelledEnd && highlightId == archive.id
+                    val progressPercent = itemProgress?.let { (it.coerceIn(0f, 1f) * 100f).toInt() } ?: -1
 
                     RestoreQueueCard(
                         archive = archive,
@@ -383,10 +386,9 @@ fun RestoreProgressStageScreen(
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
                         progressPercent = progressPercent,
-                        showPercent = config.showPercent,
                         reducedMotion = reducedMotion,
                         isCompleted = isDone && archive.id !in restore.awaitingInstallerIds,
-                        awaitingInstaller = archive.id in restore.awaitingInstallerIds,
+                        awaitingInstaller = awaitingInstaller,
                         isFailed = isFailed,
                         isBatchFinished = isEngineFinished,
                         isCancelledEnd = isCancelledEnd
@@ -395,30 +397,35 @@ fun RestoreProgressStageScreen(
             }
         }
 
-        // 2. 中央全尺寸多工位反向拆箱舞台 + 跳过收尾动画胶囊。
+        // 中央单纸箱按批次顺序播放，后台各工作项继续并发执行。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            LiveWorkshop(
+            BackupStageCanvas(
+                direction = ChoreographyDirection.RESTORE,
                 items = choreographyItems,
-                progress = activeFractions,
-                passed = restore.completedIds,
-                failed = restore.failedIds.keys,
-                verify = false,
-                ended = isEngineFinished,
-                cancelled = isCancelledEnd,
-                config = config,
-                skip = skipAnimation,
-                onSettled = { isVisuallyFinished = it },
-                modifier = Modifier.fillMaxSize(),
-                restore = true
+                completedKeys = succeededIds,
+                failedKeys = restore.failedIds.keys,
+                neutralTerminalKeys = restore.awaitingInstallerIds,
+                liveChunkIndex = (visualFraction.coerceIn(0f, 1f) * 64).toInt(),
+                liveActiveKey = highlightId,
+                isEngineFinished = isEngineFinished,
+                skipAnimation = skipAnimation || isCancelledEnd || hasUnfinished,
+                showBatchResult = allSucceeded,
+                statusMessage = restore.message,
+                onVisualStateChanged = { key, _, done ->
+                    visualActiveId = key
+                    isVisuallyFinished = done
+                },
+                modifier = Modifier.fillMaxSize()
             )
 
             // 浮层属于 Box，显式使用通用动画入口，避免解析到外层 ColumnScope 的重载。
             androidx.compose.animation.AnimatedVisibility(
-                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation && !reducedMotion && !isCancelledEnd,
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation &&
+                    !reducedMotion && !isCancelledEnd && !hasUnfinished,
                 enter = stageSkipChipEnter(reducedMotion = reducedMotion),
                 exit = stageSkipChipExit(reducedMotion = reducedMotion),
                 modifier = Modifier
@@ -639,9 +646,8 @@ private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType
  * @param archive 待恢复归档记录。
  * @param visualFrames 该归档解压出媒体后实时采样的视觉帧列表。
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
- * @param isCurrent 是否为当前并发恢复中的活跃项。
+ * @param isCurrent 是否为当前视觉队列聚焦的归档，只有该卡片在允许动效时启动扫频。
  * @param progressPercent 该归档当前整数百分比（`0..100`），非活跃时为 `-1`。
- * @param showPercent 是否在卡片副标题中展示单项恢复百分比。
  * @param reducedMotion 系统或用户工坊配置是否关闭动效。
  * @param isCompleted 后端是否已恢复完成。
  * @param awaitingInstaller APK 已移交系统安装器，仍需用户确认。
@@ -656,7 +662,6 @@ private fun RestoreQueueCard(
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     progressPercent: Int,
-    showPercent: Boolean,
     reducedMotion: Boolean,
     isCompleted: Boolean,
     awaitingInstaller: Boolean,
@@ -665,7 +670,20 @@ private fun RestoreQueueCard(
     isCancelledEnd: Boolean
 ) {
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
-    val beamProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
+    // 仅在当前拆箱高亮卡片且未开启减弱动效时运行重建扫频，避免静止卡片或无障碍模式下空耗帧调度。
+    val beamProgress = if (isCurrent && !reducedMotion) {
+        val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
+        val value by scanTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "restoreBeamY"
+        )
+        value
+    } else 0f
 
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
@@ -707,22 +725,18 @@ private fun RestoreQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent && progressPercent >= 0 && !reducedMotion) {
+                    if (isCurrent && !reducedMotion) {
                         val beamY = size.height * (1f - beamProgress)
-                        val outerTop = (beamY - 16f).coerceAtLeast(0f)
-                        val outerBottom = (beamY + 16f).coerceAtMost(size.height)
-                        val innerTop = (beamY - 7f).coerceAtLeast(0f)
-                        val innerBottom = (beamY + 7f).coerceAtMost(size.height)
-                        // 双层纯色光带替代逐帧 Brush.verticalGradient 分配，降低多并发扫描卡片渲染开销。
                         drawRect(
-                            color = CrateColors.AcrylicMint.copy(alpha = 0.16f),
-                            topLeft = Offset(0f, outerTop),
-                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
-                        )
-                        drawRect(
-                            color = CrateColors.AcrylicMint.copy(alpha = 0.28f),
-                            topLeft = Offset(0f, innerTop),
-                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    CrateColors.AcrylicMint.copy(alpha = 0.45f),
+                                    Color.Transparent
+                                ),
+                                startY = (beamY - 16f).coerceAtLeast(0f),
+                                endY = (beamY + 16f).coerceAtMost(size.height)
+                            )
                         )
                         drawLine(
                             color = CrateColors.StampGreen,
@@ -767,9 +781,8 @@ private fun RestoreQueueCard(
                 Text(
                     text = when {
                         isFailed -> "恢复失败"
-                        isCurrent && showPercent && progressPercent >= 0 -> "恢复中 $progressPercent%"
-                        isCurrent -> "恢复中…"
                         awaitingInstaller -> "待确认安装"
+                        progressPercent >= 0 -> "恢复中 $progressPercent%"
                         isCompleted -> "已恢复"
                         isBatchFinished && isCancelledEnd -> "已取消"
                         isBatchFinished -> "未完成"

@@ -16,6 +16,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.RootShellHelper
+import io.cratebackup.app.data.ShellCommandResult
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedBackupResult
 import io.cratebackup.app.domain.ExtendedDataEstimate
@@ -32,6 +33,7 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -437,7 +439,9 @@ class ExtendedDataBackupService(
                 ExtendedDataType.SMS -> restoreSms(extendedDir)
                 ExtendedDataType.CALL_LOGS -> restoreCallLogs(extendedDir)
                 ExtendedDataType.WIFI_CONFIG -> wifiMutex.withLock { restoreWifiConfig(extendedDir) }
-                ExtendedDataType.LAUNCHER_LAYOUT -> launcherMutex.withLock { restoreLauncherLayout(extendedDir) }
+                ExtendedDataType.LAUNCHER_LAYOUT -> launcherMutex.withLock {
+                    restoreLauncherLayout(extendedDir, isCancelled)
+                }
                 ExtendedDataType.FILES -> UserFileBackup.restore(context, extendedDir, fileRestoreTarget, rootShellHelper, isCancelled)
                     .toBackupResult(type, extendedDir)
                 ExtendedDataType.NOTES,
@@ -1300,12 +1304,14 @@ class ExtendedDataBackupService(
 
     /**
      * 在调用方 IO 协程中恢复默认桌面的 CE 和 DE 布局，并修复属主与 SELinux 上下文。
-     * 核对当前桌面、非空文件及元数据计数后才执行 Root 暂存，读取异常由上层脱敏处理。
+     * 在布局互斥锁内核对当前桌面、非空文件及元数据计数，读取异常由上层脱敏处理。
+     * 进入 Root 事务后等待双区发布或回滚结束，避免协程取消时强杀正在切换目录的进程。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return 桌面布局恢复结果。
+     * @param isCancelled 进入不可中断的事务前检查调用方的取消请求。
+     * @return 仅在脚本确认发布、内容复核和清理全部完成时返回成功。
      */
-    private suspend fun restoreLauncherLayout(extendedDir: File): ExtendedBackupResult {
+    private suspend fun restoreLauncherLayout(extendedDir: File, isCancelled: () -> Boolean): ExtendedBackupResult {
         if (!rootShellHelper.isRootAvailable()) {
             return ExtendedBackupResult(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
@@ -1367,27 +1373,20 @@ class ExtendedDataBackupService(
         }
 
         val script = buildRestoreLauncherLayoutScript(launcherPkg, srcDir.absolutePath)
-        val result = rootShellHelper.execSu(script, timeoutMs = 30_000L)
-        return if (result.isSuccess) {
-            ExtendedBackupResult(
-                type = ExtendedDataType.LAUNCHER_LAYOUT,
-                success = true,
-                itemCount = restoredFiles,
-                filePath = srcDir.absolutePath,
-                message = "已恢复桌面（$launcherPkg）布局配置，返回桌面后生效"
-            )
-        } else {
-            ExtendedBackupResult(
-                type = ExtendedDataType.LAUNCHER_LAYOUT,
-                success = false,
-                filePath = srcDir.absolutePath,
-                message = when {
-                    result.timedOut -> "恢复桌面布局超时，请检查当前桌面"
-                    result.exitCode == 9 -> "无法确认桌面布局回滚或清理结果，请检查当前桌面"
-                    else -> "恢复桌面布局失败（退出码 ${result.exitCode}）"
-                }
-            )
+        val timeout = RootShellHelper.estimateRestoreTimeoutMs(listOf(srcDir))
+        if (isCancelled()) {
+            return ExtendedBackupResult(type = ExtendedDataType.LAUNCHER_LAYOUT, success = false, message = "已取消桌面布局恢复")
         }
+        // 强杀 su 可能跳过 EXIT 回滚，等待脚本报告确定的终态再释放互斥锁。
+        val result = withContext(NonCancellable) { rootShellHelper.execSu(script, timeoutMs = timeout) }
+        val failure = launcherRestoreFailure(result)
+        return ExtendedBackupResult(
+            type = ExtendedDataType.LAUNCHER_LAYOUT,
+            success = failure == null,
+            itemCount = if (failure == null) restoredFiles else 0,
+            filePath = srcDir.absolutePath,
+            message = failure ?: "已核验并恢复桌面（$launcherPkg）布局文件，请返回桌面查看"
+        )
     }
 
     /**
@@ -1868,6 +1867,8 @@ class ExtendedDataBackupService(
         private const val CALL_LOGS_FILE_NAME = "call_logs.json"
         private const val WIFI_CONFIG_FILE_NAME = "WifiConfigStore.xml"
         private const val LAUNCHER_META_FILE_NAME = "launcher_meta.json"
+        /** 只有两个区域均已复核并清理完成时，Root 脚本才在标准输出中单独打印此行。 */
+        private const val LAUNCHER_RESTORED = "@@LAUNCHER_RESTORED"
         private const val WIFI_APEX_PATH = "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml"
         private const val WIFI_LEGACY_PATH = "/data/misc/wifi/WifiConfigStore.xml"
         private const val WIFI_APEX_DIR = "/data/misc/apexdata/com.android.wifi"
@@ -2051,6 +2052,26 @@ class ExtendedDataBackupService(
         private val launcherFolders = listOf("databases", "shared_prefs")
 
         /**
+         * 解析一次桌面恢复的最终状态，避免把进程正常退出或已发布但清理失败误判为成功。
+         * 纯函数，不执行 I/O，不把命令输出、文件名和用户数据带入错误信息。
+         *
+         * @param result 本次 Root 事务的退出码、超时状态及按 UTF-8 解码的输出。
+         * @return 仅在退出码为零且收到独立完成标记时返回空值，否则返回对应的失败说明。
+         */
+        internal fun launcherRestoreFailure(result: ShellCommandResult): String? = when {
+            result.timedOut -> "恢复桌面布局超时，无法确认最终状态，请检查当前桌面"
+            result.isSuccess && result.stdout.lineSequence().any { it == LAUNCHER_RESTORED } -> null
+            result.isSuccess -> "未收到桌面布局恢复完成确认，请检查当前桌面"
+            result.exitCode == 9 -> "无法确认桌面布局已回滚，请检查当前桌面并保留恢复现场"
+            result.exitCode == 10 -> "桌面布局文件已替换并核验，但未能清理临时副本，请检查当前桌面"
+            result.exitCode == 11 -> "无法确认桌面进程已停止，请留在本应用内重试"
+            result.exitCode == 12 -> "备份缺少与当前桌面对应的数据库，请检查桌面版本和备份是否完整"
+            result.exitCode == 13 -> "替换后的桌面布局与备份不一致，已中止恢复"
+            result.exitCode == 14 -> "桌面布局恢复已中止，未能清理临时副本"
+            else -> "恢复桌面布局失败（退出码 ${result.exitCode}）"
+        }
+
+        /**
          * 生成只统计 CE 和 DE 中实际存在的布局目录的命令，缺少某一区域时保留另一区域的统计。
          *
          * @param launcherPkg 已校验的桌面包名。
@@ -2113,82 +2134,280 @@ class ExtendedDataBackupService(
         }
 
         /**
-         * 为旧版仅含 CE 的布局和新版 CE、DE 布局生成恢复脚本。每个区域在自己的文件系统中暂存，
-         * 全部非空目录复制核验后才停止桌面。替换、权限或标签修复失败则回滚，回滚失败保留旧目录。
+         * 生成桌面进程和数据库覆盖检查。由 Root 在停止桌面前读取主用户进程及其打开的文件，
+         * 只将同区同名主库用于比对，绝不从进程输出拼接写入目标。读不到打开记录时保守核对现存库。
+         * 构建脚本无 I/O，进程表不可用或停不稳返回 11，归档缺少对应主库返回 12。
+         */
+        private val launcherProcessGuard = $$"""
+            launcher_pids() {
+                ps -A -w -o UID,PID,ARGS | {
+                    seen=0
+                    while read -r uid pid name rest; do
+                        case "$uid:$pid" in *[!0-9:]*|:*|*:) continue ;; esac
+                        seen=1
+                        [ "$uid" -lt 100000 ] || continue
+                        case "$name" in "$PKG"|"$PKG":*) printf '%s\n' "$pid" ;; esac
+                    done
+                    [ "$seen" = 1 ]
+                }
+            }
+            launcher_idle() {
+                PIDS=$(launcher_pids) && [ -z "$PIDS" ]
+            }
+            stop_launcher() {
+                for attempt in 1 2 3; do
+                    am force-stop --user 0 "$PKG" >/dev/null || return 1
+                    # 首次退出后系统可能立即拉起 HOME，连续两次未见主进程和子进程才开始切换。
+                    if launcher_idle && sleep 0.1 && launcher_idle; then return 0; fi
+                done
+                return 1
+            }
+            check_databases() {
+                PIDS=$(launcher_pids) || exit 11
+                # 文件描述符随时会关闭；读取失败只丢弃该线索，不将未知路径作为数据库。
+                OPEN=$(for pid in $PIDS; do readlink /proc/"$pid"/fd/* 2>/dev/null || :; done)
+                CE_ACTIVE=0; DE_ACTIVE=0
+                while IFS= read -r path; do
+                    case "$path" in
+                        "$CE/databases/"*|"/data/data/$PKG/databases/"*) archive="$SRC/databases" ;;
+                        "$DE/databases/"*) archive="$SRC/user_de/databases" ;;
+                        *) continue ;;
+                    esac
+                    name=${path#*/databases/}
+                    case "$name" in ""|*/*|*" (deleted)") continue ;; esac
+                    case "$name" in *-wal|*-shm|*-journal) name=${name%-*} ;; esac
+                    [ -f "$archive/$name" ] && [ -s "$archive/$name" ] || exit 12
+                    if [ "$archive" = "$SRC/databases" ]; then CE_ACTIVE=1; else DE_ACTIVE=1; fi
+                done <<CB_OPEN
+            $OPEN
+            CB_OPEN
+                # CE 中的辅助库可能常驻，而真正保存布局的 DE 库已关闭，两个区域须独立判断。
+                if [ "$CE_ACTIVE" = 0 ]; then check_existing "$CE" "$SRC"; fi
+                if [ "$DE_ACTIVE" = 0 ]; then check_existing "$DE" "$SRC/user_de"; fi
+            }
+            check_existing() {
+                # 桌面未运行时不猜测厂商使用哪个区域。每个已有主库的区域至少要有同名库可还原。
+                [ ! -L "$1" ] && [ ! -L "$1/databases" ] || exit 6
+                has_db=0
+                for db in "$1"/databases/*; do
+                    case "$db" in *-wal|*-shm|*-journal) continue ;; esac
+                    [ -f "$db" ] && [ -s "$db" ] || continue
+                    has_db=1
+                    if [ -f "$2/databases/${db##*/}" ] && [ -s "$2/databases/${db##*/}" ]; then return 0; fi
+                done
+                [ "$has_db" = 0 ] || exit 12
+            }
+        """.trimIndent()
+
+        /**
+         * 生成桌面目录的暂存、切换及复核函数。每个区域在包目录内独立创建 Root 私有工作目录，
+         * 记录工作目录、新目录和原目录的设备号与 inode，避免误用桌面自行重建的同名目录。
+         * 构建过程无 I/O，运行时任一步失败均在提交前交给退出钩子回滚。
+         */
+        private val launcherPublication = $$"""
+            select_area() {
+                BASE=$1
+                WORK=$BASE/.cb_launcher_stage_$$
+                STAGE=$WORK/new
+                BAK=$WORK/old
+            }
+            same_dir() {
+                [ -n "$2" ] && [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%d:%i' "$1")" = "$2" ]
+            }
+            missing() {
+                [ ! -e "$1" ] && [ ! -L "$1" ]
+            }
+            prepare_area() {
+                select_area "$1"
+                if [ ! -d "$2/databases" ] && [ ! -d "$2/shared_prefs" ]; then return 0; fi
+                [ -d "$BASE" ] && [ ! -L "$BASE" ] || exit 3
+                OWNER=$(stat -c '%u:%g' "$BASE")
+                [ -n "$OWNER" ] || exit 4
+                mkdir -m 700 "$WORK"
+                AREA_ID=$(stat -c '%d:%i' "$WORK") || { rmdir "$WORK" || exit 14; exit 4; }
+                if [ "$BASE" = "$CE" ]; then CE_ID=$AREA_ID; else DE_ID=$AREA_ID; fi
+                mkdir -m 700 "$STAGE" "$BAK"
+                for folder in $FOLDERS; do
+                    from=$2/$folder
+                    [ -d "$from" ] || continue
+                    files=$(find "$from" -type f -size +0c -print)
+                    [ -n "$files" ] || continue
+                    if [ "$folder" = databases ]; then
+                        # 仅有日志和共享内存文件时不能用它们覆盖完整的数据库目录。
+                        main=$(find "$from" -type f -size +0c ! -name '*-wal' ! -name '*-shm' ! -name '*-journal' -print)
+                        [ -n "$main" ] || exit 12
+                    fi
+                    cp -RP "$from" "$STAGE/$folder"
+                    check_tree "$STAGE/$folder"
+                    diff -qr "$from" "$STAGE/$folder" >/dev/null 2>&1 || exit 7
+                    chmod -R u+rwX,go-rwx "$STAGE/$folder"
+                    chown -R "$OWNER" "$STAGE/$folder"
+                    stat -c '%d:%i' "$STAGE/$folder" > "$WORK/$folder.new"
+                    FOUND=1
+                done
+            }
+            publish_area() {
+                [ -n "$2" ] || return 0
+                select_area "$1"
+                same_dir "$WORK" "$2" || exit 6
+                for folder in $FOLDERS; do
+                    [ -f "$WORK/$folder.new" ] || continue
+                    target=$BASE/$folder
+                    new=$(cat "$WORK/$folder.new")
+                    same_dir "$STAGE/$folder" "$new" || exit 7
+                    check_tree "$STAGE/$folder"
+                    if missing "$target"; then
+                        old=absent
+                    else
+                        [ -d "$target" ] && [ ! -L "$target" ] || exit 6
+                        old=$(stat -c '%d:%i' "$target")
+                    fi
+                    # 先落盘原目录身份；两次移动之间不做耗时操作，禁止嵌套到刚被桌面重建的目录。
+                    printf '%s\n' "$old" > "$WORK/$folder.old"
+                    SWITCHING=1
+                    if [ "$old" != absent ]; then mv -nT "$target" "$BAK/$folder" || exit 7; fi
+                    missing "$target" || exit 7
+                    mv -nT "$STAGE/$folder" "$target" || exit 7
+                    missing "$STAGE/$folder" && same_dir "$target" "$new" || exit 7
+                    if [ "$old" != absent ]; then same_dir "$BAK/$folder" "$old" || exit 7; fi
+                done
+            }
+            verify_area() {
+                [ -n "$2" ] || return 0
+                select_area "$1"
+                same_dir "$WORK" "$2" || exit 6
+                CTX=$(ls -Zd "$BASE" 2>/dev/null | awk '{print $1}') || CTX=
+                for folder in $FOLDERS; do
+                    [ -f "$WORK/$folder.new" ] || continue
+                    target=$BASE/$folder
+                    new=$(cat "$WORK/$folder.new")
+                    same_dir "$target" "$new" || exit 13
+                    check_tree "$target"
+                    # 优先沿用应用的 MCS 标签，不支持 chcon 时必须逐批修复成功。
+                    if [ -n "$CTX" ] && chcon -R "$CTX" "$target" 2>/dev/null; then
+                        (find "$target" -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)
+                    else
+                        find "$target" -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || exit 8
+                    fi
+                    diff -qr "$3/$folder" "$target" >/dev/null 2>&1 || exit 13
+                    same_dir "$target" "$new" || exit 13
+                done
+            }
+        """.trimIndent()
+
+        /**
+         * 生成桌面恢复的退出钩子。未提交时先等待桌面停止，再按相反顺序只撤回本次发布的目录；
+         * 无法确认原目录身份或进程仍活跃时保留现场。已提交时绝不回滚，单独报告清理失败。
+         * 构建过程无 I/O，运行时回滚异常优先于清理异常，只有完整成功才打印确认行。
+         */
+        private val launcherCleanup = $$"""
+            rollback_folder() {
+                [ -f "$WORK/$1.old" ] || return 0
+                target=$BASE/$1
+                old=$(cat "$WORK/$1.old") || return 1
+                new=$(cat "$WORK/$1.new") || return 1
+                if [ "$old" != absent ]; then
+                    # 移走原目录之前就失败时，无须再搬动它。
+                    if missing "$BAK/$1" && same_dir "$target" "$old"; then return 0; fi
+                    same_dir "$BAK/$1" "$old" || return 1
+                fi
+                if ! missing "$target"; then
+                    missing "$STAGE/$1" && same_dir "$target" "$new" || return 1
+                    mv -nT "$target" "$STAGE/$1" || return 1
+                    same_dir "$STAGE/$1" "$new" && missing "$target" || return 1
+                fi
+                if [ "$old" != absent ]; then
+                    mv -nT "$BAK/$1" "$target" || return 1
+                    missing "$BAK/$1" && same_dir "$target" "$old" || return 1
+                fi
+                return 0
+            }
+            finish_area() {
+                [ -n "$2" ] || return 0
+                select_area "$1"
+                if ! same_dir "$WORK" "$2"; then
+                    if [ "$COMMITTED" = 0 ] && [ "$SWITCHING" = 1 ]; then ROLLBACK_FAILED=1; else DIRTY=1; fi
+                    return 0
+                fi
+                if [ "$COMMITTED" = 0 ] && [ "$SWITCHING" = 1 ]; then
+                    [ "$STOPPED" = 1 ] || return 0
+                    rollback_folder shared_prefs || ROLLBACK_FAILED=1
+                    rollback_folder databases || ROLLBACK_FAILED=1
+                    # 即使日志缺失也不递归删除尚有旧数据的副本。
+                    [ "$ROLLBACK_FAILED" = 0 ] || return 0
+                    if ! rmdir "$BAK"; then
+                        # 清不掉空目录只影响清理；若原目录还在备份区，就不能确认回滚成功。
+                        if missing "$BAK/databases" && missing "$BAK/shared_prefs"; then
+                            DIRTY=1
+                        else
+                            ROLLBACK_FAILED=1
+                        fi
+                        return 0
+                    fi
+                fi
+                rm -rf "$WORK" && missing "$WORK" || DIRTY=1
+            }
+            cleanup() {
+                STATUS=$?
+                trap - EXIT
+                trap '' HUP INT TERM
+                set +e
+                ROLLBACK_FAILED=0; DIRTY=0; STOPPED=1
+                if [ "$COMMITTED" = 0 ] && [ "$SWITCHING" = 1 ]; then
+                    stop_launcher || { STOPPED=0; ROLLBACK_FAILED=1; }
+                fi
+                finish_area "$DE" "$DE_ID"
+                finish_area "$CE" "$CE_ID"
+                if [ "$ROLLBACK_FAILED" = 1 ]; then exit 9; fi
+                if [ "$DIRTY" = 1 ]; then
+                    if [ "$COMMITTED" = 1 ]; then exit 10; fi
+                    exit 14
+                fi
+                if [ "$STATUS" != 0 ]; then exit "$STATUS"; fi
+                [ "$COMMITTED" = 1 ] || exit 8
+                printf '%s\n' '$$LAUNCHER_RESTORED' || exit 8
+                exit 0
+            }
+        """.trimIndent()
+
+        /**
+         * 为主用户的 CE 和 DE 构建恢复事务，兼容旧版归档根目录下的 CE 数据。
+         * 在调用方的桌面互斥锁内由 Root 执行。先暂存两个区域，再检查活跃库、停止桌面并切换目录。
          *
          * @param launcherPkg 已与当前默认桌面核对的包名。
          * @param srcDirPath 本次解包出的桌面目录，归档内容不得指定系统目标路径。
-         * @return 由调用方在 Root 进程执行的脚本，无可恢复文件或替换失败时返回非零退出码。
+         * @return 未执行的 Shell 脚本，非法包名抛出异常，运行时任何未确认的结果均按失败处理。
          */
-        internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String = buildString {
-            val pkg = RootShellHelper.quoteShellArg(launcherPkg)
-            val src = RootShellHelper.quoteShellArg(srcDirPath)
-            val locations = launcherLocations(launcherPkg)
-            append("set -e; set -o pipefail; umask 077; COMMITTED=0; FOUND=0; READY0=0; READY1=0; ")
-            append(launcherTreeGuard)
-            append("check_tree $src; ")
-            // 仅清理本次创建的目录。若桌面自行重启并重建了目录，保留旧副本并报告回滚异常。
-            append("cleanup() { STATUS=\$?; trap - EXIT HUP INT TERM; set +e; ")
-            for ((index, location) in locations.withIndex()) {
-                val dst = location.first
-                append("if [ \"\$READY$index\" = 1 ]; then ")
-                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
-                append("if [ \"\$COMMITTED\" = 0 ]; then ")
-                for (folder in launcherFolders) {
-                    val id = "ID${index}_$folder"
-                    append("if [ -d \"\$BAK/$folder\" ] || [ -f \"\$BAK/.$folder.absent\" ]; then ")
-                    append("if [ ! -e \"\$STAGE/$folder\" ] && [ \"\$(stat -c '%d:%i' $dst/$folder)\" = \"\$$id\" ]; then ")
-                    append("mv $dst/$folder \"\$STAGE/$folder\" || STATUS=9; fi; ")
-                    append("if [ -e $dst/$folder ] || [ -L $dst/$folder ]; then STATUS=9; ")
-                    append("elif [ -f \"\$BAK/.$folder.absent\" ]; then rm -f \"\$BAK/.$folder.absent\"; ")
-                    append("else mv \"\$BAK/$folder\" $dst/$folder || STATUS=9; fi; fi; ")
-                }
-                append("rmdir \"\$BAK\" || STATUS=9; else rm -rf \"\$BAK\" || STATUS=9; fi; rm -rf \"\$STAGE\"; fi; ")
-            }
-            append("exit \"\$STATUS\"; }; trap cleanup EXIT; trap 'exit 8' HUP INT TERM; ")
-            for ((index, location) in locations.withIndex()) {
-                val (dst, suffix) = location
-                val source = "$src$suffix"
-                append("if [ -d $source/databases ] || [ -d $source/shared_prefs ]; then ")
-                append("check_tree $source; ")
-                append("[ -d $dst ] && [ ! -L $dst ] || exit 3; ")
-                append("OWNER=\$(stat -c '%u:%g' $dst); [ -n \"\$OWNER\" ] || exit 4; ")
-                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
-                append("mkdir -m 700 \"\$STAGE\"; mkdir -m 700 \"\$BAK\" || { rmdir \"\$STAGE\"; exit 4; }; ")
-                append("READY$index=1; ")
-                for (folder in launcherFolders) {
-                    // 旧归档可能包含空的偏好设置目录，不能用它覆盖设备上已有的非空目录。
-                    append("if [ -d $source/$folder ]; then ")
-                    append("FILES=\$(find $source/$folder -type f -size +0c -print); if [ -n \"\$FILES\" ]; then ")
-                    append("cp -RP $source/$folder \"\$STAGE/$folder\"; check_tree \"\$STAGE/$folder\"; ")
-                    append("diff -qr $source/$folder \"\$STAGE/$folder\" >/dev/null 2>&1 || exit 7; ")
-                    append("chmod -R u+rwX,go-rwx \"\$STAGE/$folder\"; chown -R \"\$OWNER\" \"\$STAGE/$folder\"; ")
-                    append("ID${index}_$folder=\$(stat -c '%d:%i' \"\$STAGE/$folder\"); FOUND=1; fi; fi; ")
-                }
-                append("fi; ")
-            }
-            append("[ \"\$FOUND\" = 1 ] || exit 5; am force-stop --user 0 $pkg; ")
-            for ((index, location) in locations.withIndex()) {
-                val dst = location.first
-                append("if [ \"\$READY$index\" = 1 ]; then ")
-                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
-                append("CTX=\$(ls -Zd $dst 2>/dev/null | awk '{print \$1}') || CTX=; ")
-                for (folder in launcherFolders) {
-                    append("if [ -d \"\$STAGE/$folder\" ]; then ")
-                    append("check_tree \"\$STAGE/$folder\"; [ ! -L $dst/$folder ] || exit 6; ")
-                    append("if [ -e $dst/$folder ]; then [ -d $dst/$folder ] || exit 6; mv $dst/$folder \"\$BAK/$folder\"; ")
-                    append("else touch \"\$BAK/.$folder.absent\"; fi; ")
-                    append("[ ! -e $dst/$folder ] && [ ! -L $dst/$folder ] || exit 7; ")
-                    append("mv \"\$STAGE/$folder\" $dst/$folder; ")
-                    append("[ \"\$(stat -c '%d:%i' $dst/$folder)\" = \"\$ID${index}_$folder\" ] || exit 7; ")
-                    // 优先沿用应用独有的 MCS 标签，若不可用则要求逐批 restorecon 成功。
-                    append("if [ -n \"\$CTX\" ] && chcon -R \"\$CTX\" $dst/$folder 2>/dev/null; then ")
-                    append("(find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); ")
-                    append("else find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || exit 8; fi; fi; ")
-                }
-                append("fi; ")
-            }
-            append("COMMITTED=1")
+        internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String {
+            val (ce, de) = launcherLocations(launcherPkg)
+            return $$"""
+                set -e; set -o pipefail; umask 077
+                PKG=$${RootShellHelper.quoteShellArg(launcherPkg)}
+                SRC=$${RootShellHelper.quoteShellArg(srcDirPath)}
+                CE=$${ce.first}
+                DE=$${de.first}
+                FOLDERS='$${launcherFolders.joinToString(" ")}'
+                COMMITTED=0; SWITCHING=0; FOUND=0; CE_ID=; DE_ID=
+                $$launcherTreeGuard
+                $$launcherProcessGuard
+                $$launcherPublication
+                $$launcherCleanup
+                trap cleanup EXIT; trap 'exit 8' HUP INT TERM
+                check_tree "$SRC"
+                prepare_area "$CE" "$SRC"
+                prepare_area "$DE" "$SRC/user_de"
+                [ "$FOUND" = 1 ] || exit 5
+                check_databases
+                stop_launcher || exit 11
+                publish_area "$CE" "$CE_ID"
+                publish_area "$DE" "$DE_ID"
+                # 重新拉起的桌面可能在同一个 inode 内改写数据库，必须再次停止后按内容复核。
+                launcher_idle || stop_launcher || exit 11
+                verify_area "$CE" "$CE_ID" "$SRC"
+                verify_area "$DE" "$DE_ID" "$SRC/user_de"
+                launcher_idle || exit 11
+                COMMITTED=1
+            """.trimIndent()
         }
 
         /**

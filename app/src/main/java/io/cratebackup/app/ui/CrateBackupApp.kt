@@ -370,7 +370,6 @@ fun CrateBackupApp(
                                                 onUpdateBackupMode = viewModel::updateBackupMode,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
                                                 onUpdatePerformance = viewModel::updatePerformance,
-                                                onUpdateWorkshop = viewModel::updateWorkshop,
                                                 onUpdateEncryption = viewModel::updateEncryption,
                                                 onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
                                                 onUpdateCdcDedupeEnabled = viewModel::updateCdcDedupeEnabled,
@@ -508,7 +507,6 @@ fun CrateBackupApp(
                     SubFlowRoute.VERIFY_STAGE -> {
                         VerifyProgressStageScreen(
                             verifyState = uiState.verifyState,
-                            config = uiState.settings.workshop,
                             onCancelVerify = viewModel::cancelVerification,
                             onFinishGoHome = {
                                 subFlow = SubFlowRoute.NONE
