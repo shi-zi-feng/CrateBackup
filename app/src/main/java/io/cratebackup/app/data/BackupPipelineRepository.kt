@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -610,7 +612,7 @@ class BackupPipelineRepository(
 
     /**
      * 在 IO 协程执行应用备份。即使仅选 APK，也按输出目录决定是否由 Root 写入；
-     * 失败或取消时在 finally 中释放路径预占并清理本次暂存。
+     * 共享访问权覆盖基线选择到新归档登记，失败或取消时释放路径预占并清理暂存。
      *
      * 仅发射真实的 `SCANNING` 与 `SLICING`（Rust 0..64 实时分片进度）并在落盘后立即返回，
      * 由前端独立动画队列平滑衔接封箱、盖章与出库编排，彻底避免 UI 睡眠拖慢备份吞吐。
@@ -645,7 +647,7 @@ class BackupPipelineRepository(
         preStaged: PreparedAppStaging? = null,
         onPackingComplete: (() -> Unit)? = null,
         onStateUpdate: (ActiveBackupState) -> Unit
-    ): SingleBackupOutcome = withContext(Dispatchers.IO) {
+    ): SingleBackupOutcome = ArchiveOperationGate.shared withContext@{
         val outputDir = ensureDirExists(File(settings.backupDirPath))
         val totalChunks = DEFAULT_TOTAL_CHUNKS
         val displayTag = if (app.isClonedApp) "${app.appName} (${app.userLabel})" else app.appName
@@ -1118,7 +1120,7 @@ class BackupPipelineRepository(
     /**
      * 将单项扩展数据（联系人/短信/通话记录/Wi-Fi/桌面布局/相册照片/相册视频）作为一等归档项接入统一 Rust 打包流水线。
      *
-     * 在 IO 协程中独立选择数据来源和写入进程。普通扩展项先导出到私有缓存，Root 外置目录由 CLI 写入，
+     * 在 IO 协程持有共享访问权，保护增量基线和分块，并独立选择数据来源和写入进程。普通扩展项先导出到私有缓存，Root 外置目录由 CLI 写入，
      * 避免普通 JNI 误用仅授予 SAF 的目录权限。CLI 缺失且目录不可写时提前报错，取消和失败均清理本次暂存。
      * 针对相册照片与相册视频提供双轨优化：
      * - **Root 模式**：当 `libcratebackup_cli.so` 可用时，调用 [ExtendedDataBackupService.prepareRootDirectMediaPlan]
@@ -1154,7 +1156,7 @@ class BackupPipelineRepository(
         sessionLabel: String,
         iconPixelGrid: List<Int> = ExtendedAnimationVisualProvider.defaultPixelGrid(type),
         onStateUpdate: (ActiveBackupState) -> Unit
-    ): SingleBackupOutcome = withContext(Dispatchers.IO) {
+    ): SingleBackupOutcome = ArchiveOperationGate.shared withContext@{
         if (settings.encryptionEnabled && effectivePassphrase.isNullOrEmpty()) {
             return@withContext SingleBackupOutcome(error = "加密口令不可用，已停止备份")
         }
@@ -1708,7 +1710,7 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 在 IO 协程中只读校验普通归档或 CDC 快照。选定的 Root 目录优先直读，普通归档可回退到
+     * 在 IO 协程持有共享访问权，只读校验普通归档或 CDC 快照。选定的 Root 目录优先直读，普通归档可回退到
      * JNI，CDC 必须使用分块校验。读取和认证失败记为未确认，避免标记为内容损坏。
      *
      * @param archive 本次校验的索引记录。
@@ -1724,7 +1726,7 @@ class BackupPipelineRepository(
         settings: BackupSettings? = null,
         persistResult: Boolean = true,
         onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
-    ): VerifyOutcome = withContext(Dispatchers.IO) {
+    ): VerifyOutcome = ArchiveOperationGate.shared withContext@{
         val source = File(archive.archivePath)
         val cdc = archive.isCdcSnapshot
         val directory = if (cdc) resolveCdcVaultDir(archive.archivePath)?.parentFile else source.parentFile
@@ -1806,9 +1808,68 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 还原指定归档。跨品牌 Root 笔记归档按目标库格式追加，其余归档沿用原有恢复流程。
-     * Root 外置卷归档在解包前由特权 Shell 临时物化到私有工作目录，CDC 去重仓和增量链也按同一策略读取，
-     * 复制与解包均在 IO 协程执行，任务结束后随还原工作目录清理。
+     * 只允许从唯一的完整基线按父子关系恢复，同一链不得跨包、跨用户或混用去重快照。
+     * @param target 待恢复记录。
+     * @return IO 协程内读取索引得到的有序链，循环、缺项、冲突、重复路径均返回空列表。
+     */
+    private suspend fun restoreDependencies(target: ArchiveRecord): List<ArchiveRecord> {
+        if (!target.isIncremental) {
+            return if (target.parentArchiveId.isNullOrBlank()) listOf(target) else emptyList()
+        }
+        val records = catalogStore.loadRecords(pruneMissing = false)
+        val chain = resolveIncrementalChain(target, records)
+        val counts = records.groupingBy { it.id }.eachCount()
+        val paths = HashSet<String>()
+        if (chain.size < 2) return emptyList()
+        for ((index, record) in chain.withIndex()) {
+            if (record.id.isBlank() || counts[record.id] != 1 || !paths.add(record.archivePath) ||
+                record.isCdcSnapshot || record.userId != target.userId || record.packageName != target.packageName ||
+                record.encrypted != target.encrypted || record.isExtendedData != target.isExtendedData ||
+                record.extendedDataType != target.extendedDataType || record.isIncremental != (index > 0) ||
+                (if (index == 0) !record.parentArchiveId.isNullOrBlank() else record.parentArchiveId != chain[index - 1].id)
+            ) return emptyList()
+        }
+        val latest = records.single { it.id == target.id }
+        if (latest.archivePath != target.archivePath || latest.parentArchiveId != target.parentArchiveId ||
+            latest.blake3Hash != target.blake3Hash || !latest.isIncremental
+        ) return emptyList()
+        return chain
+    }
+
+    /**
+     * 防止单独导入的差异包被当作全量数据写回。旧全量包无增量描述，首个基线的依赖为空。
+     * @param directory 本次解包目录。
+     * @return IO 线程按 UTF-8 流式跳过大索引，只接受无父归档的独立包，格式异常交给恢复入口停止操作。
+     */
+    private fun isStandaloneArchive(directory: File): Boolean {
+        val delta = File(directory, "incremental_delta.json")
+        if (!delta.exists()) return true
+        if (!delta.isFile || delta.length() > 64L * 1024 * 1024) return false
+        android.util.JsonReader(delta.bufferedReader(Charsets.UTF_8)).use { reader ->
+            reader.beginObject()
+            while (reader.hasNext()) {
+                if (reader.nextName() == "baseArchiveId" && reader.peek() != android.util.JsonToken.NULL) return false
+                reader.skipValue()
+            }
+            reader.endObject()
+            return reader.peek() == android.util.JsonToken.END_DOCUMENT
+        }
+    }
+
+    /**
+     * 校验归档清单与绑定到本次操作的目录记录是否一致，兼容旧版省略的创建时间。
+     * @param record 已选定的依赖记录。
+     * @param manifest 原生验证或实际解包得到的清单。
+     * @return 身份与已知时间一致时为真，不访问磁盘。
+     */
+    private fun matchesRestoreRecord(record: ArchiveRecord, manifest: ArchiveManifest): Boolean =
+        manifest.packageName == record.packageName && manifest.userId == record.userId &&
+            (manifest.createdAtEpochMs <= 0L || record.createdAtEpochMs <= 0L ||
+                manifest.createdAtEpochMs == record.createdAtEpochMs || record.id.startsWith("import_"))
+
+    /**
+     * 独占仓库直至本次恢复结束。在 IO 协程校验每层内容和身份，解包完成后再安装或切换应用数据。
+     * 归档副本与解包目录相互隔离。失败或取消清理私有暂存，应用事务另行执行不可取消的回滚。
      *
      * @param archive 待还原的归档记录。
      * @param activeMode 当前选中的运行模式（Root 或无 Root）。
@@ -1828,46 +1889,57 @@ class BackupPipelineRepository(
         onExtendedMediaExtracted: (suspend (File) -> Unit)? = null,
         fileRestoreTarget: Uri? = null,
         onProgress: (Float, String) -> Unit
-    ): RestoreOutcome = withContext(Dispatchers.IO) {
-        workCacheDir.mkdirs()
-        val restoreStamp = "${System.currentTimeMillis()}_${uniqueSequence.incrementAndGet()}"
-        val candidateRestoreDir = File(
-            workCacheDir,
-            "restore_u${archive.userId}_${archive.packageName}_$restoreStamp"
-        )
-        // 若旧版本残留导致 workCacheDir 不可写，自动回落到父缓存目录下的应用自有子目录，防止 os error 13
-        val restoreDir = if (candidateRestoreDir.mkdirs() || (candidateRestoreDir.exists() && candidateRestoreDir.canWrite())) {
-            candidateRestoreDir
-        } else {
-            File(
-                workCacheDir.parentFile ?: workCacheDir,
-                "cratebackup_restore_u${archive.userId}_${archive.packageName}_$restoreStamp"
-            ).apply { mkdirs() }
+    ): RestoreOutcome = ArchiveOperationGate.exclusive withContext@{
+        if (archive.userId < 0 || !RootShellHelper.isValidPackageName(archive.packageName) ||
+            archive.isExtendedData != (archive.extendedDataType != null)
+        ) return@withContext RestoreOutcome(false, "归档身份无效，已停止恢复")
+        // 目录名不拼接清单字段，避免覆盖旧目录或在解包目录中混入临时归档。
+        val workspace = createUniqueStagingDir("restore")
+        val restoreDir = File(workspace, "payload")
+        if (!restoreDir.mkdir()) {
+            workspace.delete()
+            return@withContext RestoreOutcome(false, "无法创建恢复暂存目录，请检查应用存储空间")
         }
         val ownsCancelFlag = externalCancelFlag == null
-        val cancelFlag = externalCancelFlag
-            ?: File(restoreDir.parentFile ?: workCacheDir, "restore_cancel_$restoreStamp.flag")
+        val cancelFlag = externalCancelFlag ?: File(workspace, "cancel.flag")
         var keepDirForSystemInstaller = false
-
         try {
-            val archiveFile = materializeRootArchive(
-                sourcePath = archive.archivePath,
-                cacheDir = File(restoreDir, "root_archive_cache"),
-                allowRoot = activeMode == BackupMode.ROOT,
-                cancelCheck = { cancelFlag.exists() }
-            )
-            if (!archiveFile.isFile || !archiveFile.canRead()) {
-                return@withContext RestoreOutcome(
-                    success = false,
-                    message = "无法读取归档，请检查备份位置、目录授权及可用空间"
-                )
+            val chain = restoreDependencies(archive)
+            if (chain.isEmpty()) return@withContext RestoreOutcome(false, "增量依赖缺失、重复或不匹配，已停止恢复")
+            val files = ArrayList<File>(chain.size)
+            val cache = File(workspace, "archives")
+            for ((index, layer) in chain.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                onProgress(0.04f * index / chain.size, "正在校验归档及依赖 (${index + 1}/${chain.size})")
+                val file = materializeRootArchive(layer.archivePath, cache, activeMode == BackupMode.ROOT) { cancelFlag.exists() }
+                if (!file.isFile || !file.canRead()) {
+                    return@withContext RestoreOutcome(false, "无法读取归档或依赖，请检查授权与可用空间")
+                }
+                val expected = layer.blake3Hash.takeIf { it.isNotBlank() }
+                val verified = if (layer.isCdcSnapshot) {
+                    val root = activeMode == BackupMode.ROOT && RootStoragePathResolver.isRootManagedPath(layer.archivePath)
+                    resolveRootCliExecutable()?.let { cli ->
+                        verifyWithCli(cli, File(layer.archivePath), expected, null, true, root, false)
+                    }
+                } else {
+                    nativeEngine.verifyArchive(file.absolutePath, expected, passphrase)
+                }
+                val outcome = verificationOutcome(verified, layer.isCdcSnapshot)
+                if (outcome.verifyState != VerifyState.VALID) {
+                    return@withContext RestoreOutcome(false, "恢复前校验失败，${outcome.message}")
+                }
+                if (!layer.isCdcSnapshot) {
+                    val checked = verified?.manifestJson?.let(ArchiveManifest::fromJsonString)
+                    if (checked == null || !matchesRestoreRecord(layer, checked)) {
+                        return@withContext RestoreOutcome(false, "归档或依赖清单与记录不匹配，已停止恢复")
+                    }
+                }
+                files.add(file)
             }
-            if (cancelFlag.exists()) {
-                return@withContext RestoreOutcome(success = false, message = "已取消还原")
-            }
-            if (!restoreDir.exists()) {
-                restoreDir.mkdirs()
-            }
+            currentCoroutineContext().ensureActive()
+            if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+            val archiveFile = files.last()
             onProgress(0.05f, "正在解包 ${archive.appName}...")
 
             val callback = object : BackupProgressCallback {
@@ -1928,24 +2000,7 @@ class BackupPipelineRepository(
                 }
                 unpackManifestJson = cdcRestore.manifestJson
             } else if (archive.isIncremental) {
-                val allRecords = catalogStore.loadRecords(pruneMissing = true)
-                val chain = resolveIncrementalChain(archive, allRecords)
-                // 回溯遇到缺失父节点或循环会提前结束，不能把残缺链交给原生引擎覆盖现有数据。
-                val base = chain.firstOrNull()
-                if (base == null || base.isIncremental || !base.parentArchiveId.isNullOrBlank() ||
-                    chain.any { it.isCdcSnapshot || it.userId != archive.userId ||
-                        it.packageName != archive.packageName || it.extendedDataType != archive.extendedDataType }
-                ) {
-                    return@withContext RestoreOutcome(success = false, message = "增量备份依赖缺失或不匹配，已停止恢复")
-                }
-                val chainCacheDir = File(restoreDir, "root_incremental_cache")
-                val chainPaths = chain.map { chainRecord ->
-                    if (chainRecord.id == archive.id) {
-                        archiveFile.absolutePath
-                    } else {
-                        materializeRootArchive(chainRecord.archivePath, chainCacheDir, activeMode == BackupMode.ROOT) { cancelFlag.exists() }.absolutePath
-                    }
-                }
+                val chainPaths = files.map { it.absolutePath }
                 val incRestore = nativeEngine.restoreIncrementalChain(
                     chainArchivePaths = chainPaths,
                     targetDir = restoreDir.absolutePath,
@@ -1956,7 +2011,7 @@ class BackupPipelineRepository(
                 if (!incRestore.ok) {
                     return@withContext RestoreOutcome(
                         success = false,
-                        message = incRestore.error ?: "增量归档链解包失败"
+                        message = if (cancelFlag.exists()) "已取消还原" else "增量归档链解包失败，请检查可用空间"
                     )
                 }
                 unpackManifestJson = incRestore.manifestJson
@@ -1971,7 +2026,7 @@ class BackupPipelineRepository(
                 if (!unpackResult.ok) {
                     return@withContext RestoreOutcome(
                         success = false,
-                        message = unpackResult.error ?: "归档解包失败"
+                        message = if (cancelFlag.exists()) "已取消还原" else "归档解包失败，请检查可用空间"
                     )
                 }
                 unpackManifestJson = unpackResult.manifestJson
@@ -1980,6 +2035,15 @@ class BackupPipelineRepository(
             val manifest = unpackManifestJson?.let { ArchiveManifest.fromJsonString(it) }
                 ?: File(restoreDir, "manifest.json").takeIf { it.exists() }
                     ?.let { ArchiveManifest.fromJsonString(it.readText(Charsets.UTF_8)) }
+
+            currentCoroutineContext().ensureActive()
+            if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+            if (manifest == null || !matchesRestoreRecord(archive, manifest)) {
+                return@withContext RestoreOutcome(false, "解包清单与所选归档不一致，已停止恢复")
+            }
+            if (!archive.isIncremental && !archive.isCdcSnapshot && !isStandaloneArchive(restoreDir)) {
+                return@withContext RestoreOutcome(false, "此差异包缺少增量依赖，请从完整仓库恢复")
+            }
 
             // 扩展数据归档：解包后先回调上层执行纯内存模糊缩略图采样（若有），再交给 ExtendedDataBackupService 恢复对应系统/个人数据
             if (archive.isExtendedData && archive.extendedDataType != null) {
@@ -1997,6 +2061,8 @@ class BackupPipelineRepository(
                         success = false,
                         message = "扩展数据恢复服务未初始化"
                     )
+                currentCoroutineContext().ensureActive()
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 onProgress(0.75f, "正在恢复 ${archive.extendedDataType.label}...")
                 val extRes = service.restoreSingle(
                     archive.extendedDataType,
@@ -2011,20 +2077,20 @@ class BackupPipelineRepository(
                 )
             }
 
-            val targetUserId = manifest?.userId ?: archive.userId
-            val isSystemApp = manifest?.isSystemApp ?: archive.isSystemApp
-            val includesApk = manifest?.includesApk ?: archive.includesApk
+            val targetUserId = manifest.userId
+            val isSystemApp = manifest.isSystemApp
+            val includesApk = manifest.includesApk
 
             val sourceNotes = NoteVendor.entries.firstOrNull { it.packageName == archive.packageName }
             val targetNotes = sourceNotes?.let { NoteVendor.forDevice(Build.BRAND, Build.MANUFACTURER) }
             if (sourceNotes != null && targetNotes != null && sourceNotes != targetNotes) {
                 val sourceDb = CrossBrandNoteRestore.sourceDatabase(restoreDir, sourceNotes)
-                if (sourceDb != null || (manifest?.includesPrivateData ?: archive.includesPrivateData)) {
+                if (sourceDb != null || manifest.includesPrivateData) {
                     // 必须在 APK 安装前分流，避免把源厂商应用或完整私有目录写到目标设备。
                     if (activeMode != BackupMode.ROOT || targetUserId != 0) {
                         return@withContext RestoreOutcome(false, "跨品牌笔记迁移需要 Root 模式和主空间备份")
                     }
-                    if (manifest?.packageName != sourceNotes.packageName || manifest.versionName != sourceNotes.versionName ||
+                    if (manifest.packageName != sourceNotes.packageName || manifest.versionName != sourceNotes.versionName ||
                         sourceDb == null
                     ) {
                         return@withContext RestoreOutcome(false, "笔记备份版本不受支持或缺少数据库")
@@ -2055,53 +2121,43 @@ class BackupPipelineRepository(
                 .orEmpty()
 
             if (activeMode == BackupMode.ROOT) {
+                val ceDir = File(restoreDir, "data_ce").takeIf { it.isDirectory }
+                    ?: File(restoreDir, "data").takeIf { it.isDirectory }
+                val deDir = File(restoreDir, "data_de").takeIf { it.isDirectory }
+                val external = listOf("data", "obb", "media")
+                    .associateWith { File(restoreDir, "external_$it") }
+                    .filterValues { it.isDirectory }
+                val sources = buildMap {
+                    ceDir?.let { put("ce", it) }
+                    deDir?.let { put("de", it) }
+                    putAll(external)
+                }
+                // 旧版清单允许省略分区标志，但声明存在的内容不能静默丢弃。
+                if ((manifest.includesPrivateData && ceDir == null) ||
+                    (manifest.includesDeviceEncryptedData && deDir == null) ||
+                    (manifest.includesExternalData && external.isEmpty()) ||
+                    (includesApk && manifest.apkEntryNames.any { name -> apkFiles.none { it.name == name.substringAfterLast('/') } }) ||
+                    (sources.isEmpty() && (!includesApk || apkFiles.isEmpty()))
+                ) return@withContext RestoreOutcome(false, "归档缺少所需的应用文件或数据，已停止恢复")
+                val transaction = AppDataRestoreTransaction(rootShellHelper, targetUserId, archive.packageName)
+                if (!transaction.recover()) {
+                    return@withContext RestoreOutcome(false, "无法确认旧事务或目标应用状态，请检查 Root 授权及用户空间")
+                }
+                currentCoroutineContext().ensureActive()
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 if (includesApk && apkFiles.isNotEmpty()) {
                     onProgress(0.65f, "正在为 ${archive.userLabel} 安装 ${archive.appName}...")
                     val installRes = rootShellHelper.installApksAsRoot(targetUserId, apkFiles)
-                    if (!installRes.isSuccess && !isSystemApp) {
-                        return@withContext RestoreOutcome(
-                            success = false,
-                            message = "Root 安装 APK 失败: ${installRes.stderr.ifBlank { installRes.stdout }}"
-                        )
+                    if (!installRes.isSuccess && (!isSystemApp || sources.isEmpty())) {
+                        return@withContext RestoreOutcome(false, "Root 安装 APK 失败，请检查签名、版本和剩余空间")
                     }
                 }
-
-                val ceDir = File(restoreDir, "data_ce").takeIf { it.exists() }
-                    ?: File(restoreDir, "data").takeIf { it.exists() }
-                val deDir = File(restoreDir, "data_de").takeIf { it.exists() }
-
-                if (ceDir != null || deDir != null) {
-                    onProgress(0.80f, "正在恢复应用数据与登录状态...")
-                    val dataRes = rootShellHelper.restorePrivateDataCeAndDe(
-                        userId = targetUserId,
-                        packageName = archive.packageName,
-                        unpackedCeDir = ceDir,
-                        unpackedDeDir = deDir,
-                        cancelCheck = { cancelFlag.exists() }
-                    )
-                    if (!dataRes.isSuccess) {
-                        return@withContext RestoreOutcome(
-                            success = false,
-                            message = "恢复应用数据失败: ${dataRes.stderr.ifBlank { dataRes.stdout }}"
-                        )
-                    }
+                if (sources.isNotEmpty()) {
+                    onProgress(0.80f, "正在准备并切换应用数据...")
+                    val dataRes = transaction.execute(sources) { cancelFlag.exists() }
+                    if (!dataRes.isSuccess) return@withContext RestoreOutcome(false, dataRes.stderr)
                 }
-
-                onProgress(0.90f, "正在恢复外部存储数据...")
-                val externalDataRes = rootShellHelper.restoreExternalMediaDirs(
-                    targetUserId,
-                    archive.packageName,
-                    restoreDir,
-                    cancelCheck = { cancelFlag.exists() }
-                )
-                if (!externalDataRes.isSuccess) {
-                    return@withContext RestoreOutcome(
-                        success = false,
-                        message = "恢复外部存储数据失败: ${externalDataRes.stderr.ifBlank { externalDataRes.stdout }}"
-                    )
-                }
-
-                val recordedPerms = manifest?.grantedPermissions.orEmpty()
+                val recordedPerms = manifest.grantedPermissions
                 if (recordedPerms.isNotEmpty()) {
                     onProgress(0.95f, "正在恢复应用权限...")
                     rootShellHelper.regrantRuntimePermissions(targetUserId, archive.packageName, recordedPerms)
@@ -2139,24 +2195,24 @@ class BackupPipelineRepository(
         } catch (error: Exception) {
             RestoreOutcome(
                 success = false,
-                message = "还原异常: ${error.message ?: error.javaClass.simpleName}"
+                message = if (cancelFlag.exists()) "已取消还原" else "还原失败，请检查归档、Root 授权与可用空间"
             )
         } finally {
             if (ownsCancelFlag) {
                 cancelFlag.delete()
             }
             if (!keepDirForSystemInstaller) {
-                restoreDir.deleteRecursively()
+                workspace.deleteRecursively()
             }
         }
     }
 
     /**
-     * 在 IO 协程持有与快照写入共用的锁，逐个核对本卷快照目录、索引和应用进程读取能力。
+     * 在 IO 协程独占仓库后取得快照锁，逐个核对本卷快照目录、索引和应用进程读取能力。
      * @param backupDirPath 当前配置的仓库父目录，其他卷及 SAF 缓存不参与回收。
      * @return 原生回收结果，访问受限、索引不完整或清单为空时不调用删除接口。
      */
-    suspend fun pruneCdcVault(backupDirPath: String): CdcPruneResult = withContext(Dispatchers.IO) {
+    suspend fun pruneCdcVault(backupDirPath: String): CdcPruneResult = ArchiveOperationGate.exclusive withContext@{
         cdcMutex.withLock {
             val skipped = CdcPruneResult(ok = false, error = "无法确认全部去重快照，已跳过清理")
             try {
@@ -2197,13 +2253,13 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 删除前复核最新的锁定状态、路径与增量依赖。删除失败或仍有子归档时保留索引。
+     * 等待在途备份和恢复结束，独占仓库后复核最新锁定状态、路径与增量依赖。删除失败或仍有子归档时保留索引。
      *
      * @param archive 待删除的归档记录。
      * @return 更新后的归档列表。
      */
     suspend fun deleteArchive(archive: ArchiveRecord): List<ArchiveRecord> =
-        withContext(Dispatchers.IO) {
+        ArchiveOperationGate.exclusive withContext@{
             val records = catalogStore.loadRecords(pruneMissing = false)
             val current = records.singleOrNull { it.id == archive.id } ?: return@withContext records
             if (archive.isLocked || current.isLocked || current.archivePath != archive.archivePath ||

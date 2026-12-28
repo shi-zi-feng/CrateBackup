@@ -9,6 +9,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import io.cratebackup.app.R
 import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.data.ArchiveOperationGate
 import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
@@ -283,7 +284,7 @@ class ScheduledBackupWorker(
     }
 
     /**
-     * 仅清理当前卷内的过期会话，不对其他仓库、SAF 缓存和仍被引用的基线执行删除。
+     * 等待前台备份及恢复退出后独占仓库，仅清理当前卷内的过期会话，保护其他卷、SAF 缓存和依赖基线。
      *
      * 仅在归档文件确认删除成功（或原本已不存在）后才移除目录索引记录，防止留下孤儿文件；
      * Root 托管路径统一委托 [RootShellHelper.deleteRootPath] 执行删除。
@@ -300,7 +301,7 @@ class ScheduledBackupWorker(
         backupDirPath: String,
         rootShellHelper: RootShellHelper,
         rootAvailable: Boolean
-    ) {
+    ) = ArchiveOperationGate.exclusive {
         val allRecords = catalogStore.loadRecords(pruneMissing = false)
         val directory = File(backupDirPath)
         val snapshots = File(directory, "${BackupPipelineRepository.CDC_VAULT_DIR_NAME}/snapshots")
@@ -322,7 +323,7 @@ class ScheduledBackupWorker(
                 rootAvailable = rootAvailable
             )
             if (!archiveDeleted) {
-                Log.w(TAG, "清理过期归档文件失败，保留索引记录避免产生孤儿文件: id=${record.id}")
+                Log.w(TAG, "清理过期归档文件失败，已保留索引记录")
                 continue
             }
 
@@ -333,7 +334,7 @@ class ScheduledBackupWorker(
                     rootAvailable = rootAvailable
                 )
                 if (!idxDeleted) {
-                    Log.w(TAG, "清理过期归档索引文件失败: id=${record.id}")
+                    Log.w(TAG, "清理过期归档索引文件失败")
                 }
             }
             catalogStore.removeRecord(record.id)
