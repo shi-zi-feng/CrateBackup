@@ -623,14 +623,13 @@ fn write_first_incremental_single_pass(
         PayloadWriter::Plain(hashing_writer)
     };
 
-    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，多线程上限提升至 8 线程
+    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，线程数遵循本进程额度
     let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
     let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
-    let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8) as u32)
-        .unwrap_or(2);
-    let _ = zstd_encoder.multithread(worker_threads);
+    if let Some(workers) = crate::archive::compression_workers() {
+        let _ = zstd_encoder.multithread(workers);
+    }
 
     let mut tar_builder = tar::Builder::new(zstd_encoder);
 
@@ -755,14 +754,13 @@ fn write_incremental_to_temp(
         PayloadWriter::Plain(hashing_writer)
     };
 
-    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，多线程上限提升至 8 线程
+    // 与 archive.rs 对齐：极速模式（level == 1）启用 zstd 负加速等级 -3，线程数遵循本进程额度
     let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
     let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
-    let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8) as u32)
-        .unwrap_or(2);
-    let _ = zstd_encoder.multithread(worker_threads);
+    if let Some(workers) = crate::archive::compression_workers() {
+        let _ = zstd_encoder.multithread(workers);
+    }
 
     let mut tar_builder = tar::Builder::new(zstd_encoder);
 

@@ -323,6 +323,7 @@ open class RootShellHelper {
         onProgress: (Long, Long) -> Unit
     ): String? = withContext(Dispatchers.IO) {
         val args = listOf(cli.absolutePath, "--verify", "--request", request.absolutePath)
+        val threads = currentCoroutineContext()[NativeThreadBudget]?.threads?.coerceIn(1, 8)
         var json: String? = null
         /** 仅解析约定的进度和终态行，忽略 su 实现的额外输出。 */
         val receive: (String) -> Unit = { line ->
@@ -335,9 +336,10 @@ open class RootShellHelper {
             }
         }
         val result = if (asRoot) {
-            execSu(args.joinToString(" ") { quoteShellArg(it) }, 1_800_000L, null, receive)
+            val prefix = threads?.let { "RAYON_NUM_THREADS=$it " }.orEmpty()
+            execSu(prefix + args.joinToString(" ") { quoteShellArg(it) }, 1_800_000L, null, receive)
         } else {
-            runProcess(args, 1_800_000L, null, receive)
+            runProcess(args, 1_800_000L, null, receive, rayonThreads = threads)
         }
         json.takeIf { result.isSuccess }
     }
@@ -362,7 +364,14 @@ open class RootShellHelper {
         cancelCheck: (() -> Boolean)? = null,
         onProgress: ((Int, Int, Long, Long, Long) -> Unit)? = null
     ): String? {
-        val script = buildRootNativeBackupCliScript(
+        // 仅向这一条 CLI 命令传递整数额度，不修改应用、su 服务或其他批次的全局环境。
+        val prefix = currentCoroutineContext()[NativeThreadBudget]?.let { budget ->
+            val threads = budget.threads.coerceIn(1, 8)
+            val rayon = maxOf(1, threads / 3)
+            val compression = if (threads <= 2) 0 else threads - rayon
+            "RAYON_NUM_THREADS=$rayon CRATEBACKUP_ZSTD_THREADS=$compression "
+        }.orEmpty()
+        val script = prefix + buildRootNativeBackupCliScript(
             cliExecutablePath = cliExecutablePath,
             requestJsonPath = requestJsonFile.absolutePath,
             chownTargets = chownTargets,
@@ -996,6 +1005,7 @@ open class RootShellHelper {
      * @param args 进程命令行参数列表。
      * @param timeoutMs 最大等待时间（毫秒）。
      * @param cancelCheck 可选取消检测回调。
+     * @param rayonThreads 普通身份校验子进程的哈希线程额度，其余命令不设置。
      * @param onStdoutLine 可选标准输出逐行回调。
      * @param stdin 可选的单次 UTF-8 输入，限制在一个管道页内，避免等待子进程消费而阻塞超时轮询。
      * @return 进程执行结果。
@@ -1005,14 +1015,17 @@ open class RootShellHelper {
         timeoutMs: Long,
         cancelCheck: (() -> Boolean)? = null,
         onStdoutLine: ((String) -> Unit)? = null,
-        stdin: ByteArray? = null
+        stdin: ByteArray? = null,
+        rayonThreads: Int? = null
     ): ShellCommandResult = coroutineScope {
         var process: Process? = null
         var stdoutDeferred: kotlinx.coroutines.Deferred<String>? = null
         var stderrDeferred: kotlinx.coroutines.Deferred<String>? = null
         var completedNormally = false
         try {
-            process = ProcessBuilder(args).start()
+            val builder = ProcessBuilder(args)
+            if (rayonThreads != null) builder.environment()["RAYON_NUM_THREADS"] = rayonThreads.toString()
+            process = builder.start()
             val activeProcess = process
 
             // 必须先启动并行协程排空 stdout 与 stderr，绝不能在 waitFor 之后再读流，否则输出超 64KB 会永久死锁。

@@ -722,6 +722,20 @@ pub fn create_backup_with_options(
     }
 }
 
+/// 计算当前 CLI 分配给 zstd 的后台工作线程数。仅读取进程环境，无文件访问或共享可变状态。
+/// 返回 None 表示在调用线程内同步压缩；未指定额度的 JNI 与旧客户端沿用自动配置。
+pub(crate) fn compression_workers() -> Option<u32> {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8) as u32)
+        .unwrap_or(2);
+    let workers = std::env::var("CRATEBACKUP_ZSTD_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(available)
+        .min(available);
+    (workers > 0).then_some(workers)
+}
+
 /// 将清单与所有计划条目流式写入临时归档文件并返回 `(blake3_hex, archive_size)`。
 fn write_backup_to_temp(
     tmp_path: &Path,
@@ -764,11 +778,10 @@ fn write_backup_to_temp(
     let encoder_level = if zstd_level == 1 { -3 } else { zstd_level };
     let mut zstd_encoder = zstd::stream::write::Encoder::new(payload_writer, encoder_level)
         .map_err(|e| CoreError::Io(format!("failed to initialize zstd encoder: {}", e)))?;
-    // 启用多线程 zstd 压缩（2..=8 线程），充分利用旗舰机多核性能；不支持时静默降级单线程
-    let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8) as u32)
-        .unwrap_or(2);
-    let _ = zstd_encoder.multithread(worker_threads);
+    // 额度紧张时只在调用线程压缩；多线程不可用时也可按原格式写入。
+    if let Some(workers) = crate::archive::compression_workers() {
+        let _ = zstd_encoder.multithread(workers);
+    }
 
     let mut tar_builder = tar::Builder::new(zstd_encoder);
 

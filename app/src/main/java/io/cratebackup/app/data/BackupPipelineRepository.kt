@@ -1688,7 +1688,8 @@ class BackupPipelineRepository(
         val expected = archive.blake3Hash.takeIf { it.isNotBlank() }
         val temporaryRoot = File(workCacheDir, "verify_root_${System.nanoTime()}")
         try {
-            val cli = if (asRoot || cdc) resolveRootCliExecutable() else null
+            // 普通目录也优先使用独立的非特权 CLI，使校验线程额度与取消信号按归档隔离。
+            val cli = resolveRootCliExecutable()
             val direct = cli?.let {
                 verifyWithCli(it, source, expected, passphrase, cdc, asRoot, false, onProgress)
             }
