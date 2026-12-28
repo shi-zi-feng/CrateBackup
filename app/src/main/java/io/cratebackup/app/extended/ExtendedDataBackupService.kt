@@ -27,6 +27,7 @@ import io.cratebackup.app.domain.MediaKind
 import java.io.File
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -36,6 +37,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -316,7 +319,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 执行单个扩展数据类型的备份。
+     * 在 IO 协程中执行单项备份，Wi-Fi 操作跨实例互斥，失败时隐藏敏感异常，取消继续传播。
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
@@ -341,7 +344,7 @@ class ExtendedDataBackupService(
                 ExtendedDataType.CONTACTS -> backupContacts(extendedDir)
                 ExtendedDataType.SMS -> backupSms(extendedDir)
                 ExtendedDataType.CALL_LOGS -> backupCallLogs(extendedDir)
-                ExtendedDataType.WIFI_CONFIG -> backupWifiConfig(extendedDir)
+                ExtendedDataType.WIFI_CONFIG -> wifiMutex.withLock { backupWifiConfig(extendedDir) }
                 ExtendedDataType.LAUNCHER_LAYOUT -> backupLauncherLayout(extendedDir)
                 ExtendedDataType.NOTES,
                 ExtendedDataType.RECORDINGS -> ExtendedArchiveContent.backupSelectedFolder(context, type, extendedDir, isCancelled)
@@ -378,7 +381,11 @@ class ExtendedDataBackupService(
                 success = false,
                 itemCount = 0,
                 filePath = "",
-                message = "${type.label}备份失败：${t.message ?: t.javaClass.simpleName}"
+                message = if (type == ExtendedDataType.WIFI_CONFIG) {
+                    "Wi-Fi 配置备份失败，请检查文件和存储权限"
+                } else {
+                    "${type.label}备份失败：${t.message ?: t.javaClass.simpleName}"
+                }
             )
         }
     }
@@ -401,7 +408,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 在 IO 协程中执行单个扩展数据类型的恢复，操作失败时返回错误结果，取消时继续传播异常。
+     * 在 IO 协程中执行单项恢复，Wi-Fi 操作跨实例互斥，失败时隐藏敏感异常，取消继续传播。
      *
      * @param type 目标扩展数据类型。
      * @param backupDirPath 本地备份根目录绝对路径。
@@ -429,7 +436,7 @@ class ExtendedDataBackupService(
                 ExtendedDataType.CONTACTS -> restoreContacts(extendedDir)
                 ExtendedDataType.SMS -> restoreSms(extendedDir)
                 ExtendedDataType.CALL_LOGS -> restoreCallLogs(extendedDir)
-                ExtendedDataType.WIFI_CONFIG -> restoreWifiConfig(extendedDir)
+                ExtendedDataType.WIFI_CONFIG -> wifiMutex.withLock { restoreWifiConfig(extendedDir) }
                 ExtendedDataType.LAUNCHER_LAYOUT -> restoreLauncherLayout(extendedDir)
                 ExtendedDataType.FILES -> UserFileBackup.restore(context, extendedDir, fileRestoreTarget, rootShellHelper, isCancelled)
                     .toBackupResult(type, extendedDir)
@@ -471,7 +478,11 @@ class ExtendedDataBackupService(
                 success = false,
                 itemCount = 0,
                 filePath = "",
-                message = "${type.label}恢复失败：${t.message ?: t.javaClass.simpleName}"
+                message = if (type == ExtendedDataType.WIFI_CONFIG) {
+                    "Wi-Fi 配置恢复失败，请检查文件和存储权限"
+                } else {
+                    "${type.label}恢复失败：${t.message ?: t.javaClass.simpleName}"
+                }
             )
         }
     }
@@ -1131,92 +1142,93 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过 Root 权限备份系统已保存的 Wi-Fi 配置文件（优先 Android 11+ Apex 路径，回退旧路径）。
+     * 在调用方 IO 协程中将系统 Wi-Fi 文件复制到本次独占的私有快照。
+     * 只有源文件稳定且完整解析成功才发布归档，失败或取消时清理快照，保留旧备份。
      *
-     * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return Wi-Fi 配置备份结果。
+     * @param extendedDir 备份根目录下的 extended 目录，Root 不直接写入该目录。
+     * @return Wi-Fi 配置备份结果，文件异常由上层转换为不含敏感信息的提示。
      */
     private suspend fun backupWifiConfig(extendedDir: File): ExtendedBackupResult {
+        val type = ExtendedDataType.WIFI_CONFIG
         if (!rootShellHelper.isRootAvailable()) {
-            return ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = false,
-                message = "Wi-Fi 配置备份需要 Root 权限"
-            )
+            return ExtendedBackupResult(type = type, success = false, message = "Wi-Fi 配置备份需要 Root 权限")
         }
-
-        val wifiDir = File(extendedDir, "wifi_config").apply { mkdirs() }
+        val wifiDir = File(extendedDir, "wifi_config")
         val destFile = File(wifiDir, WIFI_CONFIG_FILE_NAME)
-        val callerUid = runCatching { Process.myUid() }.getOrDefault(0)
-        val script = buildBackupWifiConfigScript(destFile.absolutePath, callerUid)
-        val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
-
-        if (!result.isSuccess || !destFile.exists() || destFile.length() == 0L) {
+        val snapshot = Files.createTempFile(context.cacheDir.toPath(), ".wifi-", ".tmp").toFile()
+        try {
+            val script = buildBackupWifiConfigScript(snapshot.absolutePath, Process.myUid())
+            val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
+            val count = if (result.isSuccess) WifiConfigSnapshot.networkCount(snapshot) else 0
+            if (count == 0) {
+                return ExtendedBackupResult(
+                    type = type,
+                    success = false,
+                    filePath = destFile.absolutePath,
+                    message = when {
+                        result.timedOut -> "读取 Wi-Fi 配置超时，请稍后重试"
+                        result.exitCode == 7 -> "系统正在更新 Wi-Fi 配置，请稍后重试"
+                        else -> "未找到可读取且包含有效网络的 Wi-Fi 配置"
+                    }
+                )
+            }
+            require(!Files.isSymbolicLink(extendedDir.toPath()) && !Files.isSymbolicLink(wifiDir.toPath()))
+            Files.createDirectories(wifiDir.toPath())
+            WifiConfigSnapshot.publish(snapshot, destFile)
             return ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = false,
+                type = type,
+                success = true,
+                itemCount = count,
                 filePath = destFile.absolutePath,
-                message = "未检测到可读的系统 Wi-Fi 配置文件（可能为系统加密存储或尚未保存网络）"
+                message = "已备份 Wi-Fi 配置文件（含 $count 个网络条目）"
             )
+        } finally {
+            snapshot.delete()
         }
-
-        val networkCount = runCatching {
-            val xml = destFile.readText(Charsets.UTF_8)
-            NETWORK_TAG_REGEX.findAll(xml).count()
-        }.getOrDefault(1).coerceAtLeast(1)
-
-        return ExtendedBackupResult(
-            type = ExtendedDataType.WIFI_CONFIG,
-            success = true,
-            itemCount = networkCount,
-            filePath = destFile.absolutePath,
-            message = "已备份 Wi-Fi 配置文件（含约 $networkCount 个网络条目）"
-        )
     }
 
     /**
-     * 通过 Root 权限将备份的 `WifiConfigStore.xml` 还原回系统目录并修复权限与 SELinux 上下文。
+     * 在调用方 IO 协程中以应用权限复制并校验归档，仅允许 Root 读取已校验的独占快照。
+     * 系统目录中的替换和回滚在同一个 Shell 进程中完成，退出时清理私有快照。
      *
-     * @param extendedDir `<backupDir>/extended/` 目录。
-     * @return Wi-Fi 配置恢复结果。
+     * @param extendedDir 已解包的 extended 目录，保持旧归档单文件路径。
+     * @return Wi-Fi 配置恢复结果，不回显解析异常或 Shell 输出，取消继续向上传播。
      */
     private suspend fun restoreWifiConfig(extendedDir: File): ExtendedBackupResult {
-        if (!rootShellHelper.isRootAvailable()) {
-            return ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = false,
-                message = "Wi-Fi 配置恢复需要 Root 权限"
-            )
+        val type = ExtendedDataType.WIFI_CONFIG
+        val wifiDir = File(extendedDir, "wifi_config")
+        val srcFile = File(wifiDir, WIFI_CONFIG_FILE_NAME)
+        if (Files.isSymbolicLink(extendedDir.toPath()) || Files.isSymbolicLink(wifiDir.toPath()) ||
+            !Files.isRegularFile(srcFile.toPath(), LinkOption.NOFOLLOW_LINKS)
+        ) {
+            return ExtendedBackupResult(type = type, success = false, message = "未找到有效的 Wi-Fi 配置文件")
         }
-
-        val srcFile = File(File(extendedDir, "wifi_config"), WIFI_CONFIG_FILE_NAME)
-        if (!srcFile.exists() || srcFile.length() == 0L) {
+        val snapshot = Files.createTempFile(context.cacheDir.toPath(), ".wifi-", ".tmp").toFile()
+        try {
+            WifiConfigSnapshot.copyArchive(srcFile, snapshot)
+            if (WifiConfigSnapshot.networkCount(snapshot) == 0) {
+                return ExtendedBackupResult(type = type, success = false, message = "Wi-Fi 配置损坏或不含有效网络，已停止恢复")
+            }
+            if (!rootShellHelper.isRootAvailable()) {
+                return ExtendedBackupResult(type = type, success = false, message = "Wi-Fi 配置恢复需要 Root 权限")
+            }
+            val script = buildRestoreWifiConfigScript(snapshot.absolutePath)
+            val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
             return ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = false,
+                type = type,
+                success = result.isSuccess,
+                itemCount = if (result.isSuccess) 1 else 0,
                 filePath = srcFile.absolutePath,
-                message = "未找到已备份的 Wi-Fi 配置文件"
+                message = when {
+                    result.isSuccess -> "已恢复 Wi-Fi 配置文件（开关一次 Wi-Fi 或重启后生效）"
+                    result.timedOut -> "恢复 Wi-Fi 配置超时，请检查系统网络设置"
+                    result.exitCode == 7 -> "系统正在更新 Wi-Fi 配置，请稍后重试"
+                    result.exitCode == 9 -> "恢复 Wi-Fi 配置失败，无法确认回滚结果，请检查系统网络设置"
+                    else -> "恢复 Wi-Fi 配置失败（退出码 ${result.exitCode}）"
+                }
             )
-        }
-
-        val script = buildRestoreWifiConfigScript(srcFile.absolutePath)
-        val result = rootShellHelper.execSu(script, timeoutMs = 15_000L)
-
-        return if (result.isSuccess) {
-            ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = true,
-                itemCount = 1,
-                filePath = srcFile.absolutePath,
-                message = "已恢复 Wi-Fi 配置文件（开关一次 Wi-Fi 或重启后生效）"
-            )
-        } else {
-            ExtendedBackupResult(
-                type = ExtendedDataType.WIFI_CONFIG,
-                success = false,
-                filePath = srcFile.absolutePath,
-                message = "恢复 Wi-Fi 配置失败：${result.stderr.ifBlank { "退出码 ${result.exitCode}" }}"
-            )
+        } finally {
+            snapshot.delete()
         }
     }
 
@@ -1609,7 +1621,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过轻量 Root `stat` 命令估算系统 Wi-Fi 配置文件体积。
+     * 在调用方 IO 协程中按备份同一规则选择 Wi-Fi 文件，Root 统计失败时标记不可用。
      *
      * @param rootAvailable 设备是否具备 Root 权限。
      * @param startedMs 统计起始时间戳（毫秒）。
@@ -1624,12 +1636,9 @@ class ExtendedDataBackupService(
                 scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
             )
         }
-        val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
-        val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
-        val script = "if [ -f $qApex ]; then stat -c '%s' $qApex 2>/dev/null || wc -c < $qApex; " +
-            "elif [ -f $qLegacy ]; then stat -c '%s' $qLegacy 2>/dev/null || wc -c < $qLegacy; else echo 0; fi"
+        val script = selectWifiTarget(false) + $$"""[ -f "$TARGET" ] && stat -c '%s' "$TARGET" """
         val res = rootShellHelper.execSu(script, timeoutMs = 5_000L)
-        val bytes = res.stdout.trim().lines().firstOrNull()?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val bytes = res.stdout.trim().toLongOrNull()?.takeIf { res.isSuccess && it in 1L..WifiConfigSnapshot.MAX_BYTES } ?: 0L
         return ExtendedDataEstimate(
             type = ExtendedDataType.WIFI_CONFIG,
             itemCount = if (bytes > 0L) 1 else 0,
@@ -1818,7 +1827,9 @@ class ExtendedDataBackupService(
         private const val ESTIMATED_BYTES_PER_CONTACT = 384L
         private const val ESTIMATED_BYTES_PER_SMS = 280L
         private const val ESTIMATED_BYTES_PER_CALL_LOG = 200L
-        private val NETWORK_TAG_REGEX = Regex("""<Network\b""")
+
+        /** 跨服务实例串行执行本进程内的 Wi-Fi 备份和恢复，避免多个操作互相覆盖回滚副本。 */
+        private val wifiMutex = Mutex()
 
         /**
          * 判断联系人或通话记录批量恢复是否可视为成功。
@@ -1833,44 +1844,134 @@ class ExtendedDataBackupService(
             totalRows == 0 || restoredRows > 0
 
         /**
-         * 生成备份系统 Wi-Fi 配置的特权 Shell 脚本。
+         * 只在系统固定目录间选择配置，优先已有 APEX 文件，其次为已有旧版文件。
+         * 源路径及所属目录均禁止符号链接，恢复时仅在两个文件均不存在时按现有目录新建。
          *
-         * 可选 `chown` 使用子壳分组 `( ... || true )` 隔离，避免 POSIX `&&`/`||` 左结合吞掉前序复制失败；
-         * 文件权限收敛为 `600` 并尝试修复暂存文件的 SELinux 标签，避免其他应用读取 Wi-Fi 凭据。
-         *
-         * @param destPath 目标备份文件绝对路径。
-         * @param callerUid 调用应用进程 UID。
-         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         * @param allowCreate 是否允许选择尚未创建的目标文件。
+         * @return 设置 TARGET 的 Shell 片段，找不到安全路径时退出，不执行 I/O。
          */
-        internal fun buildBackupWifiConfigScript(destPath: String, callerUid: Int): String {
-            val qDest = RootShellHelper.quoteShellArg(destPath)
-            val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
-            val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
-            return "if [ -f $qApex ]; then SRC=$qApex; elif [ -f $qLegacy ]; then SRC=$qLegacy; else exit 2; fi && " +
-                "cp -f \"\$SRC\" $qDest && " +
-                "(chown $callerUid:$callerUid $qDest 2>/dev/null || true) && " +
-                "chmod 600 $qDest && " +
-                "(restorecon -F $qDest 2>/dev/null || true)"
+        private fun selectWifiTarget(allowCreate: Boolean): String = buildString {
+            val apex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
+            val legacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
+            append("if [ -e $apex ] || [ -L $apex ]; then TARGET=$apex; ")
+            append("elif [ -e $legacy ] || [ -L $legacy ]; then TARGET=$legacy; ")
+            if (allowCreate) {
+                append("elif [ -d ${RootShellHelper.quoteShellArg(WIFI_APEX_DIR)} ]; then TARGET=$apex; ")
+                append("else TARGET=$legacy; fi; ")
+            } else {
+                append("else exit 2; fi; ")
+            }
+            append($$"""[ ! -L "$TARGET" ] && [ ! -L "${TARGET%/*}" ] || exit 6; """)
         }
 
         /**
-         * 生成恢复系统 Wi-Fi 配置的特权 Shell 脚本。
+         * 构建 Root 备份命令，读取前后对照源文件标识、摘要和实际复制内容。
+         * 仅写调用方预先创建的私有文件，系统变动时返回 7，禁止输出内容或摘要。
          *
-         * 可选 `chown` 与 `restorecon` 均使用子壳分组，确保 `cp -f` 与 `chmod 600` 的失败退出码完整传播。
+         * @param destPath 本次独占的私有暂存文件绝对路径。
+         * @param callerUid 调用应用进程 UID。
+         * @return 可交给 su 执行的命令，构建过程无 I/O，属主或权限不符时拒绝发布。
+         */
+        internal fun buildBackupWifiConfigScript(destPath: String, callerUid: Int): String {
+            require(callerUid > 0)
+            val dest = RootShellHelper.quoteShellArg(destPath)
+            return $$"""
+                set -e; umask 077
+                $${selectWifiTarget(false)}
+                SRC="$TARGET"
+                DST=$$dest
+                [ -f "$SRC" ] && [ -s "$SRC" ] && [ -f "$DST" ] && [ ! -L "$DST" ] || exit 2
+                [ "$(stat -c '%u:%h' "$DST")" = "$$callerUid:1" ] || exit 6
+                [ "$(stat -c '%s' "$SRC")" -le $${WifiConfigSnapshot.MAX_BYTES} ] || exit 6
+                BEFORE=$(stat -c '%d:%i:%s:%Y:%Z' "$SRC")
+                HASH=$(sha256sum < "$SRC")
+                cp "$SRC" "$DST"
+                [ "$BEFORE" = "$(stat -c '%d:%i:%s:%Y:%Z' "$SRC")" ] || exit 7
+                [ -n "$HASH" ] && [ "$HASH" = "$(sha256sum < "$SRC")" ] || exit 7
+                [ "$HASH" = "$(sha256sum < "$DST")" ] || exit 7
+                $${selectWifiTarget(false)}
+                [ "$TARGET" = "$SRC" ] && [ ! -e "$SRC.bak" ] && [ ! -e "$SRC.new" ] || exit 7
+                (chown $$callerUid:$$callerUid "$DST" 2>/dev/null || true)
+                chmod 600 "$DST"
+                (restorecon -F "$DST" 2>/dev/null || true)
+                [ "$(stat -c '%u:%g:%a' "$DST")" = "$$callerUid:$$callerUid:600" ] || exit 8
+            """.trimIndent()
+        }
+
+        /**
+         * 生成同目录暂存与原子替换命令。优先继承现有配置的 UID 和 GID，首次创建使用系统属主。
+         * 用硬链接保留原文件及其安全属性，无法保留时不替换。退出时仅回滚本次写入的文件，
+         * 避免覆盖系统服务并发写入的新版本，回滚失败保留原副本并返回 9。
          *
-         * @param srcPath 已备份的 `WifiConfigStore.xml` 绝对路径。
-         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         * @param srcPath 应用已完整校验的私有快照绝对路径。
+         * @return 交给单个 Root 进程执行的命令，构建过程无 I/O，权限、标签或内容核验失败均不提交。
          */
         internal fun buildRestoreWifiConfigScript(srcPath: String): String {
-            val qSrc = RootShellHelper.quoteShellArg(srcPath)
-            val qApexDir = RootShellHelper.quoteShellArg(WIFI_APEX_DIR)
-            val qApex = RootShellHelper.quoteShellArg(WIFI_APEX_PATH)
-            val qLegacy = RootShellHelper.quoteShellArg(WIFI_LEGACY_PATH)
-            return "if [ -d $qApexDir ]; then DST=$qApex; else DST=$qLegacy; fi && " +
-                "cp -f $qSrc \"\$DST\" && " +
-                "(chown system:system \"\$DST\" 2>/dev/null || true) && " +
-                "chmod 600 \"\$DST\" && " +
-                "(restorecon \"\$DST\" 2>/dev/null || true)"
+            val src = RootShellHelper.quoteShellArg(srcPath)
+            return $$"""
+                set -e; umask 077
+                $${selectWifiTarget(true)}
+                SRC=$$src
+                [ -f "$SRC" ] && [ -s "$SRC" ] && [ ! -L "$SRC" ] || exit 6
+                [ ! -e "$TARGET.bak" ] && [ ! -e "$TARGET.new" ] || exit 7
+                OWNER=1000:1000; ORIGINAL=; LINKED=0; SWITCHING=0; COMMITTED=0
+                if [ -e "$TARGET" ]; then
+                    [ -f "$TARGET" ] || exit 6
+                    OWNER=$(stat -c '%u:%g' "$TARGET")
+                    ORIGINAL=$(stat -c '%d:%i:%s:%Y' "$TARGET")
+                    OLD_HASH=$(sha256sum < "$TARGET")
+                fi
+                DST=$(mktemp "$TARGET.cb.XXXXXX")
+                cleanup() {
+                    STATUS=$?
+                    trap - EXIT HUP INT TERM
+                    set +e
+                    if [ "$COMMITTED" = 0 ] && [ "$SWITCHING" = 1 ] && [ ! -e "$DST" ]; then
+                        if [ "$(stat -c '%d:%i' "$TARGET")" != "$NEW_ID" ]; then
+                            exit 9
+                        elif [ "$LINKED" = 1 ]; then
+                            mv -f "$DST.old" "$TARGET" || exit 9
+                            LINKED=0
+                        else
+                            rm -f "$TARGET" || exit 9
+                        fi
+                    fi
+                    if [ "$LINKED" = 1 ]; then rm -f "$DST.old" || STATUS=9; fi
+                    rm -f "$DST"
+                    exit "$STATUS"
+                }
+                trap cleanup EXIT
+                trap 'exit 8' HUP INT TERM
+                cp "$SRC" "$DST"
+                cmp -s "$SRC" "$DST"
+                if [ -n "$ORIGINAL" ]; then
+                    chown "$OWNER" "$DST"
+                else
+                    (chown system:system "$DST" 2>/dev/null || true)
+                fi
+                chmod 600 "$DST"
+                (restorecon "$DST" 2>/dev/null || true)
+                [ "$(stat -c '%u:%g:%a' "$DST")" = "$OWNER:600" ] || exit 8
+                NEW_ID=$(stat -c '%d:%i' "$DST")
+                if [ -n "$ORIGINAL" ]; then
+                    ln "$TARGET" "$DST.old"
+                    LINKED=1
+                    [ "$ORIGINAL" = "$(stat -c '%d:%i:%s:%Y' "$DST.old")" ] || exit 7
+                    [ "$ORIGINAL" = "$(stat -c '%d:%i:%s:%Y' "$TARGET")" ] || exit 7
+                    [ -n "$OLD_HASH" ] && [ "$OLD_HASH" = "$(sha256sum < "$TARGET")" ] || exit 7
+                else
+                    [ ! -e "$TARGET" ] && [ ! -L "$TARGET" ] || exit 7
+                fi
+                [ ! -e "$TARGET.bak" ] && [ ! -e "$TARGET.new" ] || exit 7
+                SWITCHING=1
+                mv -f "$DST" "$TARGET"
+                [ "$(stat -c '%d:%i' "$TARGET")" = "$NEW_ID" ] || exit 9
+                restorecon -F "$TARGET"
+                [ "$(stat -c '%u:%g:%a' "$TARGET")" = "$OWNER:600" ] || exit 8
+                cmp -s "$SRC" "$TARGET"
+                [ "$(stat -c '%d:%i' "$TARGET")" = "$NEW_ID" ] || exit 9
+                COMMITTED=1
+            """.trimIndent()
         }
 
         /**
