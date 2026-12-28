@@ -357,6 +357,7 @@ fn path_matches_exclude(candidate: &str, exclude: &str) -> bool {
 }
 
 /// 待打包的单个归档条目描述。
+#[derive(Clone, Debug)]
 pub(crate) struct PlannedEntry {
     /// 本地磁盘源路径（文件或空目录）。
     pub(crate) source_path: PathBuf,
@@ -368,6 +369,183 @@ pub(crate) struct PlannedEntry {
     pub(crate) size: u64,
     /// 扫描阶段缓存的文件最后修改时间（Unix 秒级时间戳），避免增量比对重复 `stat`。
     pub(crate) mtime_secs: u64,
+    /// 扫描阶段缓存的文件最后修改时间纳秒分量，用于识别同秒内修改。
+    pub(crate) mtime_nanos: u32,
+    /// Unix 平台扫描阶段缓存的 `ctime` 秒数（非 Unix 平台为 `None`）。
+    pub(crate) ctime_secs: Option<u64>,
+    /// Unix 平台扫描阶段缓存的 `ctime` 纳秒分量（非 Unix 平台为 `None`）。
+    pub(crate) ctime_nanos: Option<u32>,
+    /// Unix 平台扫描阶段缓存的设备号（非 Unix 平台为 `None`）。
+    pub(crate) dev: Option<u64>,
+    /// Unix 平台扫描阶段缓存的 inode 号（非 Unix 平台为 `None`）。
+    pub(crate) inode: Option<u64>,
+}
+
+/// 文件扫描、散列与打包前后的一致性元数据快照。
+///
+/// 组合字节长度、纳秒级修改时间以及 Unix 平台的 `ctime`/`dev`/`ino`，用于检测：
+/// - 扫描与打开之间或读取期间的并发写入、截断、扩容与路径原子替换；
+/// - 增量备份快路径中的“同大小同秒”改写风险。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileSnapshotIdentity {
+    /// 文件字节长度。
+    pub(crate) size: u64,
+    /// 文件修改时间（Unix 秒级时间戳）。
+    pub(crate) mtime_secs: u64,
+    /// 文件修改时间纳秒分量（`0..1_000_000_000`）。
+    pub(crate) mtime_nanos: u32,
+    /// Unix 平台状态变更时间秒数（非 Unix 为 `None`）。
+    pub(crate) ctime_secs: Option<u64>,
+    /// Unix 平台状态变更时间纳秒分量（非 Unix 为 `None`）。
+    pub(crate) ctime_nanos: Option<u32>,
+    /// Unix 平台设备号（非 Unix 为 `None`）。
+    pub(crate) dev: Option<u64>,
+    /// Unix 平台 inode 号（非 Unix 为 `None`）。
+    pub(crate) inode: Option<u64>,
+}
+
+impl FileSnapshotIdentity {
+    /// 从已读取的 `fs::Metadata` 提取完整一致性元数据快照。
+    ///
+    /// # 参数
+    /// - `meta`: 通过 `symlink_metadata` 或已打开文件描述符 `File::metadata` 获取的元数据。
+    ///
+    /// # 返回
+    /// 包含字节大小、纳秒级修改时间及平台身份字段的快照结构。
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> Self {
+        let (mtime_secs, mtime_nanos) = metadata_mtime_precise(meta);
+        #[cfg(unix)]
+        let (ctime_secs, ctime_nanos, dev, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some(u64::try_from(meta.ctime()).unwrap_or(0)),
+                Some(u32::try_from(meta.ctime_nsec()).unwrap_or(0)),
+                Some(meta.dev()),
+                Some(meta.ino()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (ctime_secs, ctime_nanos, dev, inode) = (None, None, None, None);
+
+        Self {
+            size: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            ctime_secs,
+            ctime_nanos,
+            dev,
+            inode,
+        }
+    }
+}
+
+impl PlannedEntry {
+    /// 将扫描阶段缓存的文件元数据转换为 `FileSnapshotIdentity`。
+    ///
+    /// # 返回
+    /// 扫描时刻捕获的文件一致性元数据快照。
+    pub(crate) fn snapshot_identity(&self) -> FileSnapshotIdentity {
+        FileSnapshotIdentity {
+            size: self.size,
+            mtime_secs: self.mtime_secs,
+            mtime_nanos: self.mtime_nanos,
+            ctime_secs: self.ctime_secs,
+            ctime_nanos: self.ctime_nanos,
+            dev: self.dev,
+            inode: self.inode,
+        }
+    }
+}
+
+/// 备份扫描范围描述，用于判定增量备份前后是否覆盖完全一致的根集合与过滤规则。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BackupScope {
+    /// 规范化并排序后的根目录/单文件范围标识（形如 `dir:<entry>` 或 `file:<entry>`）。
+    pub(crate) root_specs: Vec<String>,
+    /// 规范化后的目录根前缀集合（用于校验历史无指纹索引的条目归属）。
+    pub(crate) dir_roots: Vec<String>,
+    /// 规范化后的显式单文件归档路径集合（显式单文件不受扩展名过滤限制）。
+    pub(crate) file_roots: HashSet<String>,
+    /// 基于根范围与全部过滤参数计算出的确定性 BLAKE3 十六进制指纹。
+    pub(crate) fingerprint: String,
+}
+
+impl BackupScope {
+    /// 判断历史基线索引中的单个文件路径是否完整落入当前备份范围与过滤规则之内。
+    ///
+    /// 用于兼容旧版不含 `scopeFingerprint` 的增量索引：仅当旧基线中全部条目均在当前扫描范围内时，
+    /// 才允许基于旧基线生成删除清单；否则自动降级为新全量基线，防止误删范围外文件。
+    ///
+    /// # 参数
+    /// - `archive_path`: 旧基线索引中的标准化归档相对路径。
+    /// - `filter`: 当前备份生效的过滤选项。
+    ///
+    /// # 返回
+    /// 若该路径属于当前完整扫描与过滤覆盖范围则返回 `true`，否则返回 `false`。
+    pub(crate) fn contains_legacy_entry(
+        &self,
+        archive_path: &str,
+        filter: &BackupFilterOptions,
+    ) -> bool {
+        if should_skip_archive_dir(archive_path) {
+            return false;
+        }
+        if self.file_roots.contains(archive_path) {
+            return true;
+        }
+        let file_name = archive_path.rsplit('/').next().unwrap_or(archive_path);
+        for dir_root in &self.dir_roots {
+            let rel_opt = if dir_root.is_empty() {
+                Some(archive_path)
+            } else {
+                archive_path.strip_prefix(&format!("{}/", dir_root))
+            };
+            let Some(rel) = rel_opt else {
+                continue;
+            };
+            // 检查该路径的每一级父目录是否被当前排除规则命中。
+            let mut rel_prefix = String::new();
+            let mut excluded = false;
+            let segments: Vec<&str> = rel.split('/').collect();
+            for seg in segments.iter().take(segments.len().saturating_sub(1)) {
+                if !rel_prefix.is_empty() {
+                    rel_prefix.push('/');
+                }
+                rel_prefix.push_str(seg);
+                let arch_prefix = if dir_root.is_empty() {
+                    rel_prefix.clone()
+                } else {
+                    format!("{}/{}", dir_root, rel_prefix)
+                };
+                if should_skip_archive_dir(&arch_prefix)
+                    || filter.should_exclude_dir(&rel_prefix, &arch_prefix)
+                {
+                    excluded = true;
+                    break;
+                }
+            }
+            if !excluded && filter.matches_extension(file_name) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 用于序列化计算确定性 `BackupScope.fingerprint` 的内部规范化载荷。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeFingerprintPayload<'a> {
+    /// 范围指纹结构版本（固定为 1）。
+    schema: u32,
+    /// 已排序去重的根条目列表（`dir:`/`file:` 前缀）。
+    roots: &'a [String],
+    /// 已排序的允许扩展名白名单。
+    include_extensions: &'a [String],
+    /// 已排序去重的排除目录列表。
+    exclude_dirs: &'a [String],
+    /// 可选统一归档前缀。
+    archive_prefix: Option<&'a str>,
 }
 
 /// 边写入边以 2 MiB 聚合缓冲执行多核 BLAKE3 哈希的流式写入包装器。
@@ -668,7 +846,6 @@ pub fn create_backup_with_options(
         .iter()
         .map(|e| e.size)
         .fold(manifest_bytes.len() as u64, |acc, s| acc.saturating_add(s));
-    let files_count: u64 = planned.iter().filter(|e| !e.is_dir).count() as u64;
 
     let out_path = Path::new(output_path);
     if let Some(parent) = out_path.parent() {
@@ -695,7 +872,7 @@ pub fn create_backup_with_options(
     );
 
     match write_res {
-        Ok((blake3_hex, archive_size)) => {
+        Ok((blake3_hex, archive_size, files_count)) => {
             // 提交前再次检查取消标志，避免取消后仍原子重命名落盘
             if let Err(err) = tracker.check_cancelled() {
                 let _ = fs::remove_file(&tmp_path);
@@ -736,7 +913,9 @@ pub(crate) fn compression_workers() -> Option<u32> {
     (workers > 0).then_some(workers)
 }
 
-/// 将清单与所有计划条目流式写入临时归档文件并返回 `(blake3_hex, archive_size)`。
+/// 将清单与所有计划条目流式写入临时归档文件并返回 `(blake3_hex, archive_size, files_written)`。
+///
+/// 仅对明确可忽略的瞬时临时/缓存文件在 `NotFound` 时允许跳过，常规文件消失、权限拒绝或读取前后内容变更均立即中止。
 fn write_backup_to_temp(
     tmp_path: &Path,
     manifest_bytes: &[u8],
@@ -744,7 +923,7 @@ fn write_backup_to_temp(
     zstd_level: i32,
     passphrase: Option<&str>,
     tracker: &mut ProgressTracker<'_>,
-) -> CoreResult<(String, u64)> {
+) -> CoreResult<(String, u64, u64)> {
     let file = File::create(tmp_path)?;
     let buf_writer = BufWriter::with_capacity(OUTPUT_BUF_SIZE, file);
     let mut hashing_writer = HashingWriter::new(buf_writer);
@@ -794,8 +973,9 @@ fn write_backup_to_temp(
     tar_builder.append_data(&mut manifest_header, MANIFEST_ENTRY_PATH, manifest_bytes)?;
     tracker.advance(manifest_bytes.len() as u64)?;
 
-    // 2. 流式打包所有源文件与目录条目
+    // 2. 流式打包所有源文件与目录条目，严格校验扫描与打包期间文件一致性
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
+    let mut files_written: u64 = 0;
     for entry in planned {
         tracker.check_cancelled()?;
         if entry.is_dir {
@@ -805,15 +985,13 @@ fn write_backup_to_temp(
             dir_header.set_mode(0o755);
             dir_header.set_cksum();
             tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
-        } else {
-            let _ = append_file_with_progress(
-                &mut tar_builder,
-                &entry.source_path,
-                &entry.archive_path,
-                entry.size,
-                &mut copy_buf,
-                tracker,
-            )?;
+        } else if append_planned_file_with_progress(
+            &mut tar_builder,
+            entry,
+            &mut copy_buf,
+            tracker,
+        )? {
+            files_written = files_written.saturating_add(1);
         }
     }
 
@@ -827,14 +1005,74 @@ fn write_backup_to_temp(
         .map_err(|e| CoreError::Io(e.to_string()))?;
     raw_file.sync_all()?;
 
-    Ok((blake3_hex, archive_size))
+    Ok((blake3_hex, archive_size, files_written))
+}
+
+/// 在读取完文件后校验其内容与元数据未发生变更、截断、扩容或路径原子替换。
+///
+/// 同时检查实际读取字节数、已打开描述符的 `fstat` 元数据以及磁盘路径的 `lstat` 元数据，
+/// 任一不一致即返回 `CoreError::Io`，防止将撕裂内容或过时摘要写入归档与增量索引。
+///
+/// # 参数
+/// - `source_path`: 本地磁盘源文件路径。
+/// - `archive_path`: 脱敏后的归档内相对路径（用于错误报告）。
+/// - `open_file`: 读取期间持有的已打开文件描述符。
+/// - `expected_before`: 打开文件后、读取开始前捕获的元数据快照。
+/// - `bytes_read`: 本次实际读取的总字节数。
+pub(crate) fn verify_file_unchanged_after_read(
+    source_path: &Path,
+    archive_path: &str,
+    open_file: &File,
+    expected_before: FileSnapshotIdentity,
+    bytes_read: u64,
+) -> CoreResult<()> {
+    if bytes_read != expected_before.size {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file size changed during read (expected {} bytes, read {} bytes)",
+                    expected_before.size, bytes_read
+                ),
+            ),
+        ));
+    }
+    let meta_after_fd = open_file
+        .metadata()
+        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+    if !meta_after_fd.is_file()
+        || FileSnapshotIdentity::from_metadata(&meta_after_fd) != expected_before
+    {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file metadata changed during backup read",
+            ),
+        ));
+    }
+    let meta_after_path = fs::symlink_metadata(source_path)
+        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+    if meta_after_path.file_type().is_symlink()
+        || !meta_after_path.is_file()
+        || FileSnapshotIdentity::from_metadata(&meta_after_path) != expected_before
+    {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file was replaced or modified on disk during backup read",
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// 将单个本地文件以流式方式追加至 tar 归档，并在读取块时上报进度与检查取消。
 ///
-/// 返回 `Ok(true)` 表示文件已实际写入归档；返回 `Ok(false)` 表示文件在扫描后瞬时消失
-/// （`NotFound`）或无权读取（`PermissionDenied`），已安全跳过，调用方不得将其计入已备份索引。
-/// 其他 I/O 错误将携带脱敏后的归档相对路径向上返回。
+/// 仅当路径命中明确可忽略的缓存/瞬时规则且打开阶段返回 `NotFound` 时返回 `Ok(false)`；
+/// 任何 `PermissionDenied`、常规文件消失或读取前后大小/元数据变化均立即返回错误中止备份。
 pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
@@ -843,77 +1081,201 @@ pub(crate) fn append_file_with_progress<W: Write>(
     copy_buf: &mut [u8],
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<bool> {
-    let src_file = match File::open(source_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(false);
-        }
-        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
-    };
-    let actual_size = match src_file.metadata() {
-        Ok(m) => m.len().min(expected_size),
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(false);
-        }
-        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
-    };
-    let mut reader = FileProgressReader {
-        inner: BufReader::with_capacity(copy_buf.len(), src_file).take(actual_size),
+    append_file_with_progress_verified(
+        tar_builder,
+        source_path,
+        archive_path,
+        expected_size,
+        None,
+        copy_buf.len(),
         tracker,
-    };
-
-    let mut header = tar::Header::new_gnu();
-    header.set_size(actual_size);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar_builder
-        .append_data(&mut header, archive_path, &mut reader)
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    Ok(true)
+    )
 }
 
-/// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次增量备份零重复读盘）。
+/// 按扫描快照校验并流式追加单个已计划文件至 tar 归档。
 ///
-/// 返回 `Ok(Some((blake3_hex, actual_size)))` 表示成功写入；
-/// 返回 `Ok(None)` 表示文件瞬时消失（`NotFound`）或无权限（`PermissionDenied`），已安全跳过且不写入索引。
-pub(crate) fn append_file_with_progress_and_hash<W: Write>(
+/// # 参数
+/// - `tar_builder`: 目标 tar 写入器。
+/// - `entry`: 扫描阶段生成的计划文件条目（含预期大小、纳秒级 `mtime` 与平台身份）。
+/// - `copy_buf`: 决定读缓冲容量的复用缓冲区。
+/// - `tracker`: 进度与取消追踪器。
+///
+/// # 返回
+/// `Ok(true)` 表示已完整一致写入；`Ok(false)` 仅在明确可忽略临时文件打开前消失（`NotFound`）时返回。
+pub(crate) fn append_planned_file_with_progress<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    entry: &PlannedEntry,
+    copy_buf: &mut [u8],
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<bool> {
+    append_file_with_progress_verified(
+        tar_builder,
+        &entry.source_path,
+        &entry.archive_path,
+        entry.size,
+        Some(entry.snapshot_identity()),
+        copy_buf.len(),
+        tracker,
+    )
+}
+
+/// 带前后一致性校验的 tar 单文件流式写入内部实现。
+fn append_file_with_progress_verified<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
     archive_path: &str,
     expected_size: u64,
+    expected_identity: Option<FileSnapshotIdentity>,
     copy_buf_len: usize,
     tracker: &mut ProgressTracker<'_>,
-) -> CoreResult<Option<(String, u64)>> {
+) -> CoreResult<bool> {
     let src_file = match File::open(source_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(None);
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && is_ignorable_ephemeral_or_cache_path(archive_path) =>
+        {
+            return Ok(false);
         }
         Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
-    let actual_size = match src_file.metadata() {
-        Ok(m) => m.len().min(expected_size),
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(None);
+    let meta_before = src_file
+        .metadata()
+        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+    if !meta_before.is_file() {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source entry is no longer a regular file",
+            ),
+        ));
+    }
+    let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
+    if let Some(expected) = expected_identity {
+        if identity_before != expected {
+            return Err(CoreError::io_with_path(
+                archive_path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file changed between scan and pack",
+                ),
+            ));
         }
-        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
-    };
-    let mut reader = FileProgressHashingReader {
-        inner: BufReader::with_capacity(copy_buf_len, src_file).take(actual_size),
-        hasher: blake3::Hasher::new(),
-        bytes_read: 0,
-        tracker,
+    } else if identity_before.size != expected_size {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "file size changed before pack (expected {} bytes, got {} bytes)",
+                    expected_size, identity_before.size
+                ),
+            ),
+        ));
+    }
+
+    let bytes_read = {
+        let mut reader = FileProgressReader {
+            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(identity_before.size),
+            bytes_read: 0,
+            tracker,
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_size(identity_before.size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, archive_path, &mut reader)
+            .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+        reader.bytes_read
     };
 
-    let mut header = tar::Header::new_gnu();
-    header.set_size(actual_size);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar_builder
-        .append_data(&mut header, archive_path, &mut reader)
+    verify_file_unchanged_after_read(
+        source_path,
+        archive_path,
+        &src_file,
+        identity_before,
+        bytes_read,
+    )?;
+    Ok(true)
+}
+
+/// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次及增量打包一致性校验）。
+///
+/// 严格核对打开前后的 `FileSnapshotIdentity`：
+/// - 仅当明确可忽略的缓存/瞬时文件在打开前返回 `NotFound` 时返回 `Ok(None)`；
+/// - 任何 `PermissionDenied`、常规文件消失或扫描/读取期间内容变化均立即返回错误，防止写入过时或截断数据。
+pub(crate) fn append_file_with_progress_and_hash<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    source_path: &Path,
+    archive_path: &str,
+    expected_identity: FileSnapshotIdentity,
+    copy_buf_len: usize,
+    tracker: &mut ProgressTracker<'_>,
+) -> CoreResult<Option<(String, FileSnapshotIdentity)>> {
+    let src_file = match File::open(source_path) {
+        Ok(f) => f,
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                && is_ignorable_ephemeral_or_cache_path(archive_path) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
+    };
+    let meta_before = src_file
+        .metadata()
         .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    let blake3_hex = reader.hasher.finalize().to_hex().to_string();
-    Ok(Some((blake3_hex, reader.bytes_read)))
+    if !meta_before.is_file() {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source entry is no longer a regular file",
+            ),
+        ));
+    }
+    let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
+    if identity_before != expected_identity {
+        return Err(CoreError::io_with_path(
+            archive_path,
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file changed between scan and pack",
+            ),
+        ));
+    }
+
+    let (blake3_hex, bytes_read) = {
+        let mut reader = FileProgressHashingReader {
+            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(identity_before.size),
+            hasher: blake3::Hasher::new(),
+            bytes_read: 0,
+            tracker,
+        };
+
+        let mut header = tar::Header::new_gnu();
+        header.set_size(identity_before.size);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar_builder
+            .append_data(&mut header, archive_path, &mut reader)
+            .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+        (
+            reader.hasher.finalize().to_hex().to_string(),
+            reader.bytes_read,
+        )
+    };
+
+    verify_file_unchanged_after_read(
+        source_path,
+        archive_path,
+        &src_file,
+        identity_before,
+        bytes_read,
+    )?;
+    Ok(Some((blake3_hex, identity_before)))
 }
 
 /// 打包单文件时用于拦截 `Read`、同步计算单文件 BLAKE3 摘要并上报进度与取消检测的内部适配器。
@@ -950,12 +1312,14 @@ impl<'a, 'b, R: Read> Read for FileProgressHashingReader<'a, 'b, R> {
 struct FileProgressReader<'a, 'b, R: Read> {
     /// 限定长度的底层文件读取器。
     inner: R,
+    /// 实际读取并送入 tar 的字节数。
+    bytes_read: u64,
     /// 进度与取消追踪器。
     tracker: &'a mut ProgressTracker<'b>,
 }
 
 impl<'a, 'b, R: Read> Read for FileProgressReader<'a, 'b, R> {
-    /// 读取源文件块，更新进度并在检测到取消标志时立即中断 tar 写入。
+    /// 读取源文件块，累计读取字节并更新进度，在检测到取消标志时立即中断 tar 写入。
     ///
     /// 取消时必须返回 `io_cancelled_error()`（`ErrorKind::Other`），防止 `tar::Builder::append_data`
     /// 内部的 `std::io::copy` 对 `ErrorKind::Interrupted` 无限重试导致打包中途取消卡死。
@@ -965,6 +1329,7 @@ impl<'a, 'b, R: Read> Read for FileProgressReader<'a, 'b, R> {
             .map_err(|_| io_cancelled_error())?;
         let n = self.inner.read(buf)?;
         if n > 0 {
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
             self.tracker
                 .advance(n as u64)
                 .map_err(|_| io_cancelled_error())?;
@@ -1247,10 +1612,92 @@ pub(crate) fn map_decode_io_error(err: io::Error, _encrypted: bool) -> CoreError
     CoreError::Io(err.to_string())
 }
 
-/// 按可选过滤选项展开所有输入源路径，利用多级 Rayon 并行遍历目录树并缓存每个文件的 `mtime_secs`。
+/// 计算当前备份源路径集合与过滤选项对应的确定性范围描述与指纹。
+///
+/// 仅依赖逻辑归档入口名与过滤选项（不绑定临时暂存根目录绝对路径），保证同一备份范围在
+/// Root 直读与常规模式间可稳定比对；当用户增减备份项或修改排除目录/扩展名时指纹立即变化。
+pub(crate) fn build_backup_scope(
+    source_paths: &[String],
+    archive_entries: &[String],
+    filter: &BackupFilterOptions,
+    cancel_checker: &CancelChecker,
+) -> CoreResult<BackupScope> {
+    let mut root_specs = Vec::new();
+    let mut dir_roots = Vec::new();
+    let mut file_roots = HashSet::new();
+
+    for (src_str, entry_str) in source_paths.iter().zip(archive_entries.iter()) {
+        cancel_checker.check()?;
+        let src_path = Path::new(src_str);
+        let meta = match fs::symlink_metadata(src_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(CoreError::Io(format!(
+                    "source path does not exist: {}",
+                    src_str
+                )));
+            }
+            Err(e) => return Err(CoreError::io_with_path(entry_str, e)),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let normalized_entry = normalize_archive_entry(entry_str)?;
+        let effective_entry = filter.apply_prefix(&normalized_entry);
+        if meta.is_file() {
+            if effective_entry.is_empty() || effective_entry == MANIFEST_ENTRY_PATH {
+                return Err(CoreError::InvalidArgument(format!(
+                    "invalid archive entry path: {}",
+                    entry_str
+                )));
+            }
+            root_specs.push(format!("file:{}", effective_entry));
+            file_roots.insert(effective_entry);
+        } else if meta.is_dir() {
+            if should_skip_archive_dir(&effective_entry)
+                || filter.should_exclude_dir("", &effective_entry)
+            {
+                continue;
+            }
+            root_specs.push(format!("dir:{}", effective_entry));
+            dir_roots.push(effective_entry);
+        }
+    }
+
+    root_specs.sort();
+    root_specs.dedup();
+    dir_roots.sort();
+    dir_roots.dedup();
+
+    let mut include_extensions: Vec<String> = filter.include_extensions.iter().cloned().collect();
+    include_extensions.sort();
+    let mut exclude_dirs = filter.exclude_dirs.clone();
+    exclude_dirs.sort();
+    exclude_dirs.dedup();
+
+    let payload = ScopeFingerprintPayload {
+        schema: 1,
+        roots: &root_specs,
+        include_extensions: &include_extensions,
+        exclude_dirs: &exclude_dirs,
+        archive_prefix: filter.archive_prefix.as_deref(),
+    };
+    let canonical = serde_json::to_string(&payload)?;
+    let fingerprint = blake3::hash(canonical.as_bytes()).to_hex().to_string();
+
+    Ok(BackupScope {
+        root_specs,
+        dir_roots,
+        file_roots,
+        fingerprint,
+    })
+}
+
+/// 按可选过滤选项展开所有输入源路径，利用多级 Rayon 并行遍历目录树并缓存每个文件的完整一致性元数据。
 ///
 /// 显式传入 `source_paths` 的单文件不受 `include_extensions` 限制（保证 `gallery_manifest.json` 等元数据文件始终保留），
 /// 目录递归发现的子文件与子目录则严格遵循 `include_extensions` 与 `exclude_dirs`。
+/// 扫描期间任意非可忽略路径的权限拒绝、枚举失败或瞬时消失均立即中止，绝不产出残缺条目列表。
 pub(crate) fn plan_backup_entries_with_options(
     source_paths: &[String],
     archive_entries: &[String],
@@ -1287,15 +1734,23 @@ pub(crate) fn plan_backup_entries_with_options(
                         entry_str
                     )));
                 }
+                let id = FileSnapshotIdentity::from_metadata(&meta);
                 local.push(PlannedEntry {
                     source_path: src_path.to_path_buf(),
                     archive_path: effective_entry,
                     is_dir: false,
-                    size: meta.len(),
-                    mtime_secs: metadata_mtime_secs(&meta),
+                    size: id.size,
+                    mtime_secs: id.mtime_secs,
+                    mtime_nanos: id.mtime_nanos,
+                    ctime_secs: id.ctime_secs,
+                    ctime_nanos: id.ctime_nanos,
+                    dev: id.dev,
+                    inode: id.inode,
                 });
             } else if meta.is_dir() {
-                if filter.should_exclude_dir("", &effective_entry) {
+                if should_skip_archive_dir(&effective_entry)
+                    || filter.should_exclude_dir("", &effective_entry)
+                {
                     return Ok(Vec::new());
                 }
                 collect_directory_walk(
@@ -1321,37 +1776,106 @@ pub(crate) fn plan_backup_entries_with_options(
     Ok(planned)
 }
 
-/// 从已读取的 `fs::Metadata` 中提取 Unix 秒级修改时间戳（失败时安全降级为 0）。
+/// 从已读取的 `fs::Metadata` 中提取 Unix 修改时间 `(秒, 纳秒)`（早于纪元或不可用时安全降级为 `(0, 0)`）。
 #[inline]
-pub(crate) fn metadata_mtime_secs(meta: &fs::Metadata) -> u64 {
+pub(crate) fn metadata_mtime_precise(meta: &fs::Metadata) -> (u64, u32) {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0))
+}
+
+/// 从已读取的 `fs::Metadata` 中提取 Unix 秒级修改时间戳（失败时安全降级为 0）。
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn metadata_mtime_secs(meta: &fs::Metadata) -> u64 {
+    metadata_mtime_precise(meta).0
 }
 
 /// 判断归档内路径是否属于无需备份的可重建缓存/动态库目录（同时严格保留 `no_backup`）。
-fn should_skip_archive_dir(archive_path: &str) -> bool {
-    matches!(
-        archive_path,
-        "data_ce/cache"
-            | "data_ce/code_cache"
-            | "data_ce/lib"
-            | "data_de/cache"
-            | "data_de/code_cache"
-            | "external_data/cache"
-            | "external_data/Cache"
-    )
+///
+/// 同时匹配目录本身及其任意子路径，避免嵌套路径判断不一致。
+pub(crate) fn should_skip_archive_dir(archive_path: &str) -> bool {
+    const SKIP_DIRS: &[&str] = &[
+        "data_ce/cache",
+        "data_ce/code_cache",
+        "data_ce/lib",
+        "data_de/cache",
+        "data_de/code_cache",
+        "external_data/cache",
+        "external_data/Cache",
+    ];
+    SKIP_DIRS.iter().any(|dir| {
+        archive_path == *dir
+            || archive_path
+                .strip_prefix(dir)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// 判断归档内路径是否属于明确可忽略的缓存目录或瞬时临时/锁文件。
+///
+/// 仅在遇到 `ErrorKind::NotFound`（扫描后瞬时消失）时允许据此跳过；
+/// `PermissionDenied` 与其他读取异常一律中止，绝不将权限受阻或不确定读取伪装为已删除或成功。
+pub(crate) fn is_ignorable_ephemeral_or_cache_path(archive_path: &str) -> bool {
+    let normalized = archive_path.replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if should_skip_archive_dir(trimmed) {
+        return true;
+    }
+    // 仅针对应用数据根目录下的已知缓存子目录识别可忽略缓存，避免误伤用户自建普通目录。
+    let under_app_data = trimmed.starts_with("data_ce/")
+        || trimmed.starts_with("data_de/")
+        || trimmed.starts_with("external_data/");
+    if under_app_data {
+        let mut segs = trimmed.split('/').peekable();
+        while let Some(seg) = segs.next() {
+            if segs.peek().is_some()
+                && matches!(
+                    seg,
+                    "cache"
+                        | "Cache"
+                        | "code_cache"
+                        | "Code Cache"
+                        | "GPUCache"
+                        | "GrShaderCache"
+                        | "ShaderCache"
+                        | "DawnCache"
+                        | ".cache"
+                        | ".thumbnails"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    // 明确瞬时临时/锁/共享内存索引文件（不放行数据库本体及 WAL 事务日志），允许扫描后瞬时消失时跳过。
+    let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".tmp")
+        || lower.ends_with(".temp")
+        || lower.ends_with(".part")
+        || lower.ends_with(".crdownload")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".lck")
+        || lower.ends_with(".pid")
+        || lower.ends_with("-shm")
+        || lower.ends_with("-journal")
+        || lower.ends_with(".journal")
 }
 
 /// 多级并行/递归目录收集器（`depth < PARALLEL_WALK_MAX_DEPTH` 时启用 Rayon 并行展开）。
 ///
-/// 针对 Android 应用真实运行目录与相册媒体直读场景做了安全容错与确定性排序：
+/// 针对 Android 应用真实运行目录与相册媒体直读场景实现 fail-closed 一致性遍历：
 /// - 在 0..3 层（如 `data_ce/MicroMsg/<hash>/...`）并行展开子目录，显著缩短数十万小文件扫描延迟；
 /// - 自动跳过 `data_ce/{cache,code_cache,lib}`、`data_de/{cache,code_cache}`、`external_data/{cache,Cache}` 与用户 `exclude_dirs`；
 /// - 启用扩展名白名单时，仅保留匹配扩展名的常规文件并省略空目录条目；
-/// - 自动忽略符号链接、Unix Socket/FIFO、瞬时消失/无权限项以及非 UTF-8 文件名。
+/// - 自动忽略符号链接、Unix Socket/FIFO 与非 UTF-8 文件名；
+/// - 绝不静默吞掉目录枚举错误、`PermissionDenied` 或常规文件消失，确保扫描完整可信。
 fn collect_directory_walk(
     dir_path: &Path,
     rel_from_source: &str,
@@ -1362,18 +1886,16 @@ fn collect_directory_walk(
     planned: &mut Vec<PlannedEntry>,
 ) -> CoreResult<()> {
     cancel_checker.check()?;
-    let read_dir = match fs::read_dir(dir_path) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-            return Ok(());
-        }
-        Err(e) => return Err(CoreError::io_with_path(archive_prefix, e)),
-    };
+    if !archive_prefix.is_empty() && should_skip_archive_dir(archive_prefix) {
+        return Ok(());
+    }
+    let read_dir =
+        fs::read_dir(dir_path).map_err(|e| CoreError::io_with_path(archive_prefix, e))?;
     let mut children: Vec<PathBuf> = Vec::new();
     for item in read_dir {
-        if let Ok(entry) = item {
-            children.push(entry.path());
-        }
+        cancel_checker.check()?;
+        let entry = item.map_err(|e| CoreError::io_with_path(archive_prefix, e))?;
+        children.push(entry.path());
     }
     children.sort();
 
@@ -1385,6 +1907,11 @@ fn collect_directory_walk(
                 is_dir: true,
                 size: 0,
                 mtime_secs: 0,
+                mtime_nanos: 0,
+                ctime_secs: None,
+                ctime_nanos: None,
+                dev: None,
+                inode: None,
             });
         }
         return Ok(());
@@ -1407,11 +1934,22 @@ fn collect_directory_walk(
         };
         let meta = match fs::symlink_metadata(&child) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound || e.kind() == io::ErrorKind::PermissionDenied => {
-                return Ok(Vec::new());
+            Err(e) => {
+                // 明确排除目录在元信息不可读时直接跳过；仅对明确可忽略缓存/瞬时文件在 NotFound 时放行。
+                if should_skip_archive_dir(&next_entry)
+                    || filter.should_exclude_dir(&next_rel, &next_entry)
+                {
+                    return Ok(Vec::new());
+                }
+                if e.kind() == io::ErrorKind::NotFound
+                    && is_ignorable_ephemeral_or_cache_path(&next_entry)
+                {
+                    return Ok(Vec::new());
+                }
+                return Err(CoreError::io_with_path(&next_entry, e));
             }
-            Err(e) => return Err(CoreError::io_with_path(&next_entry, e)),
         };
+        // 跳过符号链接与 Unix Socket/FIFO/设备节点，仅归档常规文件与真实目录。
         if meta.file_type().is_symlink() {
             return Ok(Vec::new());
         }
@@ -1432,12 +1970,18 @@ fn collect_directory_walk(
                     "archive entry collides with reserved manifest.json".to_string(),
                 ));
             }
+            let id = FileSnapshotIdentity::from_metadata(&meta);
             local.push(PlannedEntry {
                 source_path: child,
                 archive_path: next_entry,
                 is_dir: false,
-                size: meta.len(),
-                mtime_secs: metadata_mtime_secs(&meta),
+                size: id.size,
+                mtime_secs: id.mtime_secs,
+                mtime_nanos: id.mtime_nanos,
+                ctime_secs: id.ctime_secs,
+                ctime_nanos: id.ctime_nanos,
+                dev: id.dev,
+                inode: id.inode,
             });
         } else if meta.is_dir() {
             collect_directory_walk(
@@ -1575,6 +2119,11 @@ impl PlannedEntry {
             is_dir: false,
             size,
             mtime_secs: 0,
+            mtime_nanos: 0,
+            ctime_secs: None,
+            ctime_nanos: None,
+            dev: None,
+            inode: None,
         }
     }
 }

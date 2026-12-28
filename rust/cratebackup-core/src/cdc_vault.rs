@@ -18,8 +18,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
-    atomic_replace_file, plan_backup_entries_with_options, sanitize_relative_path,
-    BackupFilterOptions, COPY_BUF_SIZE,
+    atomic_replace_file, is_ignorable_ephemeral_or_cache_path, plan_backup_entries_with_options,
+    sanitize_relative_path, verify_file_unchanged_after_read, BackupFilterOptions,
+    FileSnapshotIdentity, COPY_BUF_SIZE,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::fs_safe::{
@@ -346,8 +347,8 @@ pub fn cdc_create_snapshot(
 
 /// 创建基于 FastCDC 块级去重的备份快照（支持扩展名白名单、排除目录与归档前缀过滤）。
 ///
-/// 容忍扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`）的临时文件，
-/// 对其他 I/O 错误携带脱敏后的归档相对路径向上返回。
+/// 仅对明确可忽略的缓存/瞬时文件在打开前遇到 `NotFound` 时允许跳过；
+/// 任何 `PermissionDenied`、常规文件消失或分块前后内容变更均立即中止且不落盘残缺快照。
 #[allow(clippy::too_many_arguments)]
 pub fn cdc_create_snapshot_with_options(
     vault_dir: &str,
@@ -384,10 +385,10 @@ pub fn cdc_create_snapshot_with_options(
 
     let planned =
         plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
-    let total_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
+    let estimated_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
     let zstd_level = compression_level.clamp(1, 19);
 
-    let mut tracker = ProgressTracker::new(total_logical_bytes, cancel_checker, callback);
+    let mut tracker = ProgressTracker::new(estimated_logical_bytes, cancel_checker, callback);
     let mut file_records: Vec<CdcFileRecord> = Vec::with_capacity(planned.len());
     let mut new_chunk_bytes: u64 = 0;
     let mut dedup_saved_bytes: u64 = 0;
@@ -410,90 +411,109 @@ pub fn cdc_create_snapshot_with_options(
             continue;
         }
 
+        let expected_identity = entry.snapshot_identity();
         let mtime_secs = entry.mtime_secs;
         let file = match File::open(&entry.source_path) {
             Ok(f) => f,
             Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    || e.kind() == io::ErrorKind::PermissionDenied =>
+                    && is_ignorable_ephemeral_or_cache_path(&entry.archive_path) =>
             {
                 tracker.advance(entry.size)?;
                 continue;
             }
             Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
         };
+        let meta_before = file
+            .metadata()
+            .map_err(|e| CoreError::io_with_path(&entry.archive_path, e))?;
+        if !meta_before.is_file() {
+            return Err(CoreError::io_with_path(
+                &entry.archive_path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "source entry is no longer a regular file",
+                ),
+            ));
+        }
+        let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
+        if identity_before != expected_identity {
+            return Err(CoreError::io_with_path(
+                &entry.archive_path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file changed between scan and CDC chunking",
+                ),
+            ));
+        }
 
-        let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, file);
         let mut chunk_hashes: Vec<String> = Vec::new();
-        let mut valid_len: usize = 0;
-        let mut eof = false;
         let mut actual_size: u64 = 0;
-        let mut ephemeral_vanished = false;
+        {
+            let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, &file);
+            let mut valid_len: usize = 0;
+            let mut eof = false;
 
-        loop {
-            tracker.check_cancelled()?;
-            // 将窗口填满至 CDC_MAX_SIZE 或遇到 EOF
-            while valid_len < CDC_MAX_SIZE && !eof {
-                match reader.read(&mut window[valid_len..CDC_MAX_SIZE]) {
-                    Ok(0) => eof = true,
-                    Ok(n) => {
-                        valid_len += n;
-                        actual_size = actual_size.saturating_add(n as u64);
+            loop {
+                tracker.check_cancelled()?;
+                // 将窗口填满至 CDC_MAX_SIZE 或遇到 EOF；读取异常立即中止，绝不静默跳过
+                while valid_len < CDC_MAX_SIZE && !eof {
+                    match reader.read(&mut window[valid_len..CDC_MAX_SIZE]) {
+                        Ok(0) => eof = true,
+                        Ok(n) => {
+                            valid_len += n;
+                            actual_size = actual_size.saturating_add(n as u64);
+                        }
+                        Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
                     }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::NotFound
-                            || e.kind() == io::ErrorKind::PermissionDenied =>
-                    {
-                        ephemeral_vanished = true;
-                        break;
-                    }
-                    Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
                 }
-            }
-            if ephemeral_vanished {
-                break;
-            }
-            if valid_len == 0 {
-                break;
-            }
-
-            let cut = find_fastcdc_cut(&window[..valid_len]);
-            let chunk_slice = &window[..cut];
-            let hash_hex = blake3::hash(chunk_slice).to_hex().to_string();
-            let cpath = chunk_file_path(vault_root, &hash_hex)?;
-
-            if cpath.exists() {
-                reused_chunks = reused_chunks.saturating_add(1);
-                dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
-            } else {
-                if let Some(parent) = cpath.parent() {
-                    fs::create_dir_all(parent)?;
+                if valid_len == 0 {
+                    break;
                 }
-                let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
-                    .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
-                if publish_chunk(&cpath, &compressed)? {
-                    new_chunks = new_chunks.saturating_add(1);
-                    new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
-                } else {
+
+                let cut = find_fastcdc_cut(&window[..valid_len]);
+                let chunk_slice = &window[..cut];
+                let hash_hex = blake3::hash(chunk_slice).to_hex().to_string();
+                let cpath = chunk_file_path(vault_root, &hash_hex)?;
+
+                if cpath.exists() {
                     reused_chunks = reused_chunks.saturating_add(1);
                     dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
+                } else {
+                    if let Some(parent) = cpath.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
+                        .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
+                    if publish_chunk(&cpath, &compressed)? {
+                        new_chunks = new_chunks.saturating_add(1);
+                        new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
+                    } else {
+                        reused_chunks = reused_chunks.saturating_add(1);
+                        dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
+                    }
+                }
+
+                chunk_hashes.push(hash_hex);
+                tracker.advance(cut as u64)?;
+
+                if cut < valid_len {
+                    window.copy_within(cut..valid_len, 0);
+                    valid_len -= cut;
+                } else {
+                    valid_len = 0;
                 }
             }
-
-            chunk_hashes.push(hash_hex);
-            tracker.advance(cut as u64)?;
-
-            if cut < valid_len {
-                window.copy_within(cut..valid_len, 0);
-                valid_len -= cut;
-            } else {
-                valid_len = 0;
-            }
         }
 
-        if ephemeral_vanished {
-            continue;
-        }
+        // 读取完毕后复核文件大小、元数据与磁盘路径身份未发生变化，防止撕裂内容入库
+        verify_file_unchanged_after_read(
+            &entry.source_path,
+            &entry.archive_path,
+            &file,
+            identity_before,
+            actual_size,
+        )?;
 
         file_records.push(CdcFileRecord {
             path: entry.archive_path,
@@ -504,6 +524,10 @@ pub fn cdc_create_snapshot_with_options(
         });
     }
 
+    let total_logical_bytes: u64 = file_records
+        .iter()
+        .map(|r| r.size)
+        .fold(0u64, |acc, s| acc.saturating_add(s));
     let snapshot_id = generate_snapshot_id();
     let snapshot_path = vault_root
         .join("snapshots")
@@ -520,11 +544,18 @@ pub fn cdc_create_snapshot_with_options(
 
     let tmp_snap = PathBuf::from(format!("{}.tmp", snapshot_path.to_string_lossy()));
     let json_bytes = serde_json::to_vec_pretty(&snapshot)?;
-    let mut sf = File::create(&tmp_snap)?;
-    sf.write_all(&json_bytes)?;
-    sf.sync_all()?;
-    drop(sf);
-    atomic_replace_file(&tmp_snap, &snapshot_path)?;
+    let write_snap_res: CoreResult<()> = (|| {
+        let mut sf = File::create(&tmp_snap)?;
+        sf.write_all(&json_bytes)?;
+        sf.sync_all()?;
+        drop(sf);
+        tracker.check_cancelled()?;
+        atomic_replace_file(&tmp_snap, &snapshot_path)
+    })();
+    if let Err(err) = write_snap_res {
+        let _ = fs::remove_file(&tmp_snap);
+        return Err(err);
+    }
 
     tracker.finish();
     let elapsed_ms = tracker.elapsed_ms();
