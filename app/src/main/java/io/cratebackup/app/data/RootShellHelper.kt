@@ -2,7 +2,9 @@ package io.cratebackup.app.data
 
 import android.os.Build
 import android.os.Process as AndroidProcess
+import android.os.SystemClock
 import android.util.Log
+import io.cratebackup.app.BuildConfig
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -10,8 +12,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
@@ -92,6 +97,40 @@ open class RootShellHelper {
     open suspend fun isRootAvailable(timeoutMs: Long = 4_000L): Boolean {
         val result = execSu("id", timeoutMs)
         return result.isSuccess && result.stdout.contains("uid=0")
+    }
+
+    /**
+     * 在与归档 CLI 相同的 su 挂载环境中验证共享目录。仅向已安装 APK 的独立入口发送 UTF-8 路径，
+     * 防止路径出现在命令行、授权记录或应用日志中。IO 协程取消时沿用进程回收逻辑并向上传播。
+     *
+     * @param path 解析后的共享卷绝对路径，不接受私有目录、裸别名或穿越片段。
+     * @return 独占创建、写入、重开核对、改名和清理全部成功时返回 true，超时或环境不支持时返回 false。
+     */
+    open suspend fun probeBackupDirectory(path: String): Boolean {
+        currentCoroutineContext().ensureActive()
+        if (!RootStoragePathResolver.isRootManagedPath(path)) return false
+        // 用同一单调时钟约束独立子进程，避免已超时的授权操作随后才放行目录写入。
+        val timeoutMs = 12_000L
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        val request = "$deadline\n$path\u0000\n"
+        val input = request.toByteArray(Charsets.UTF_8)
+        if (input.size > 4096 || input.toString(Charsets.UTF_8) != request) return false
+        val user = AndroidProcess.myUid() / 100_000
+        val packageName = quoteShellArg(BuildConfig.APPLICATION_ID)
+        val entry = quoteShellArg(RootBackupDirectoryProbe::class.java.name)
+        // 仅使用系统包管理器返回的基础 APK，查询时隔离 stdin，保证探针能完整读取目录参数。
+        val command = """
+            apk=${'$'}(/system/bin/cmd package path --user $user $packageName </dev/null | /system/bin/head -n 1)
+            case "${'$'}apk" in package:/*/base.apk) ;; *) exit 1 ;; esac
+            export CLASSPATH="${'$'}{apk#package:}"
+            exec /system/bin/app_process /system/bin $entry
+        """.trimIndent()
+        // 两种 su 参数共用一次超时预算。外层协程主动取消时，withTimeoutOrNull 仍会向上传播取消。
+        val result = withTimeoutOrNull(timeoutMs) {
+            execSuInternal(command, timeoutMs, null, null, input)
+        } ?: return false
+        return result.isSuccess && SystemClock.elapsedRealtime() < deadline &&
+            result.stdout == RootBackupDirectoryProbe.SUCCESS
     }
 
     /**
@@ -916,12 +955,31 @@ open class RootShellHelper {
         timeoutMs: Long = 30_000L,
         cancelCheck: (() -> Boolean)? = null,
         onStdoutLine: ((String) -> Unit)? = null
+    ): ShellCommandResult = execSuInternal(command, timeoutMs, cancelCheck, onStdoutLine, null)
+
+    /**
+     * 在 IO 协程中启动 su，旧版 su 不支持全局挂载时重传相同输入。取消会中止进程并向上传播。
+     *
+     * @param command 交给 su 执行的特权命令。
+     * @param timeoutMs 单次启动的等待上限，单位为毫秒。
+     * @param cancelCheck 可选的调用方取消检查。
+     * @param onStdoutLine 可选的 UTF-8 标准输出逐行回调。
+     * @param stdin 可选的小块输入，写完关闭管道，null 沿用原有行为。
+     * @return 最终执行结果，启动失败或超时均以失败状态返回。
+     */
+    private suspend fun execSuInternal(
+        command: String,
+        timeoutMs: Long,
+        cancelCheck: (() -> Boolean)?,
+        onStdoutLine: ((String) -> Unit)?,
+        stdin: ByteArray?
     ): ShellCommandResult = withContext(Dispatchers.IO) {
         val primary = runProcess(
             args = listOf("su", "--mount-master", "-c", command),
             timeoutMs = timeoutMs,
             cancelCheck = cancelCheck,
-            onStdoutLine = onStdoutLine
+            onStdoutLine = onStdoutLine,
+            stdin = stdin
         )
         if (primary.isSuccess || primary.timedOut || cancelCheck?.invoke() == true || !isUnsupportedMountMasterError(primary.stderr)) {
             return@withContext primary
@@ -930,7 +988,8 @@ open class RootShellHelper {
             args = listOf("su", "-c", command),
             timeoutMs = timeoutMs,
             cancelCheck = cancelCheck,
-            onStdoutLine = onStdoutLine
+            onStdoutLine = onStdoutLine,
+            stdin = stdin
         )
     }
 
@@ -944,13 +1003,15 @@ open class RootShellHelper {
      * @param timeoutMs 最大等待时间（毫秒）。
      * @param cancelCheck 可选取消检测回调。
      * @param onStdoutLine 可选标准输出逐行回调。
+     * @param stdin 可选的单次 UTF-8 输入，限制在一个管道页内，避免等待子进程消费而阻塞超时轮询。
      * @return 进程执行结果。
      */
     private suspend fun runProcess(
         args: List<String>,
         timeoutMs: Long,
         cancelCheck: (() -> Boolean)? = null,
-        onStdoutLine: ((String) -> Unit)? = null
+        onStdoutLine: ((String) -> Unit)? = null,
+        stdin: ByteArray? = null
     ): ShellCommandResult = coroutineScope {
         var process: Process? = null
         var stdoutDeferred: kotlinx.coroutines.Deferred<String>? = null
@@ -990,6 +1051,14 @@ open class RootShellHelper {
                 }
             }
 
+            if (stdin != null) {
+                // 旧版 su 可能在读取前就因参数不支持退出，保留 stderr 供上层识别并重试。
+                try {
+                    activeProcess.outputStream.use { it.write(stdin) }
+                } catch (_: java.io.IOException) {
+                    // 输入截断时探针缺少结束符，不能回传成功标志。
+                }
+            }
             val safeTimeoutMs = timeoutMs.coerceIn(100L, TimeUnit.DAYS.toMillis(1))
             val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(safeTimeoutMs)
             var finished = false
