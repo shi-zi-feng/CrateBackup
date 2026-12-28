@@ -402,23 +402,36 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证打包前用于目标用户的强停和进程核对。确认失败按打包结果报告，防止系统进程仍在写入时继续读私有数据。
+     * 验证已由系统标记停止时先观察进程，避免重复强停唤起应用。进程复活和读取失败分别报告并拦截打包。
      * @return 无返回值。同步检查命令与失败结果，断言失败由 JUnit 报告。
      */
     @Test
     fun stopBeforeRootBackupChecksTargetProfileAndReportsFailure() {
         val script = RootShellHelper.buildStopBeforeRootBackupScript(999, "com.tencent.mm")
-        val stop = script.indexOf("am force-stop --user 999 'com.tencent.mm' >/dev/null 2>&1 || break")
+        val stop = script.indexOf("am force-stop --user 999 'com.tencent.mm' >/dev/null 2>&1")
         val inspect = script.indexOf("ps -A -w -o UID,ARGS")
+        val stoppedCheck = script.indexOf("dumpsys package 'com.tencent.mm'")
         val response = script.indexOf("""@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止""")
-        assertTrue(stop >= 0 && inspect > stop && response > inspect)
+        assertTrue(inspect >= 0 && stoppedCheck > inspect && stop > stoppedCheck && response > stop)
         assertTrue(script.contains("if (int(\$1 / 100000) != user) next"))
         assertTrue(script.contains("\$2 == pkg || index(\$2, pkg \":\") == 1"))
         assertTrue(script.contains("stat -c %u -- '/data/user/999/com.tencent.mm'"))
         assertTrue(script.contains("stat -c %u -- '/data/user_de/999/com.tencent.mm'"))
         assertTrue(script.contains("uid > 0 && \$1 == uid && index(\$2, pkg \".\") == 1"))
+        assertTrue(script.contains("backup_app_idle && sleep 0.25 && backup_app_idle && sleep 0.25 && backup_app_idle"))
+        assertTrue(script.contains("if [ \"\$stop_state\" = 1 ]; then"))
         assertTrue(script.contains("for attempt in 1 2 3; do"))
+        assertTrue(script.contains("应用强停后仍在运行或被系统重新拉起"))
         assertTrue(script.indexOf("exit 0", startIndex = response) > response)
+    }
+
+    /** 验证直读目录探测只枚举元信息，防止在打包开始前再次强停已由用户手动停止的应用。 */
+    @Test
+    fun directRootProbeDoesNotChangeTargetRunningState() {
+        val script = RootShellHelper.buildDirectRootProbeScript(0, "com.tencent.mm", "/tmp/stage/meta", 10256)
+        assertFalse(script.contains("force-stop"))
+        assertTrue(script.contains("@@HAS:ce"))
+        assertTrue(script.contains("dumpsys package 'com.tencent.mm'"))
     }
 
     /**

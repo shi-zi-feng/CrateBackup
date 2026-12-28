@@ -217,8 +217,8 @@ open class RootShellHelper {
     }
 
     /**
-     * 零暂存 Root 直读模式的前置轻量探测：仅执行应用强停、探测非空数据目录并采集轻量权限与明文 SSAID，
-     * 绝不拷贝应用数据目录（省去 GB 级临时拷贝与全树 `chown -R`）。
+     * 零暂存 Root 直读模式的前置轻量探测：枚举非空数据目录并采集权限与明文 SSAID。
+     * 在 IO 进程读取元信息，应用进程状态由原生打包前的专用步骤确认。
      *
      * @param userId 目标 Android 用户 ID。
      * @param packageName 目标应用包名。
@@ -1538,7 +1538,7 @@ open class RootShellHelper {
         }
 
         /**
-         * 构造 Root 直读前置探测脚本，已有目录无法枚举时终止并通知上层放弃本次归档。
+         * 构造 Root 直读前置探测脚本，保留应用当前停止状态。已有目录无法枚举时终止并通知上层放弃本次归档。
          *
          * @param userId 目标用户 ID。
          * @param packageName 目标应用包名。
@@ -1565,7 +1565,6 @@ open class RootShellHelper {
 
             return buildString {
                 append("mkdir -p $qMetaDir || exit 6; ")
-                append("am force-stop --user $userId $qPkg 2>/dev/null || true ; ")
                 // 目录不存在可能只是应用尚未初始化；已存在但不可读时，保护增量基线，避免误报删除。
                 for ((source, marker) in listOf(
                     qCeSrc to "ce", qDeSrc to "de", qExtDataSrc to "ext_data",
@@ -1839,7 +1838,7 @@ open class RootShellHelper {
 
         /**
          * 生成原生打包前执行的停进程脚本。限制在目标 Android 用户，识别主进程、冒号子进程及同 UID 的点号子进程。
-         * 在早期目录探测之后执行，利用同一个 Root Shell 缩短强停与首次文件读取之间的间隔。
+         * 在原生归档所在的 Root Shell 内观察进程状态。系统已标记停止时先复用该状态，观察到进程时才强停。
          *
          * @param userId 目标 Android 用户号，使用进程 UID 的用户区间核对。
          * @param packageName 目标应用的合法包名。
@@ -1853,13 +1852,14 @@ open class RootShellHelper {
             val qFailure = quoteShellArg(
                 """@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止，请检查 Root 授权后重试"}"""
             )
-            // 部分系统会重新拉起子进程。进程仍可见时有限重试，进程表不可读时中止打包。
+            val qRestarted = quoteShellArg(
+                """@@RESULT:{"ok":false,"error":"应用强停后仍在运行或被系统重新拉起"}"""
+            )
+            // 小米日志中进程会在强停后几十到数百毫秒重新出现，需跨多次采样观察。
             return $$"""
                 app_uid=$(stat -c %u -- $$qCe 2>/dev/null || stat -c %u -- $$qDe 2>/dev/null) || app_uid=
-                stopped=0
-                for attempt in 1 2 3; do
-                    am force-stop --user $$userId $$qPackage >/dev/null 2>&1 || break
-                    processes=$(ps -A -w -o UID,ARGS 2>/dev/null) || break
+                backup_app_idle() {
+                    processes=$(ps -A -w -o UID,ARGS 2>/dev/null) || return 2
                     printf '%s\n' "$processes" | awk -v user=$$userId -v pkg=$$qPackage -v uid="$app_uid" '
                         $1 ~ /^[0-9]+$/ {
                             seen=1
@@ -1867,14 +1867,35 @@ open class RootShellHelper {
                             if ($2 == pkg || index($2, pkg ":") == 1) active=1
                             if (uid > 0 && $1 == uid && index($2, pkg ".") == 1) active=1
                         }
-                        END { if (!seen || active) exit 1 }
-                    ' && { stopped=1; break; }
-                    sleep 0.1
-                done
-                if [ "$stopped" != 1 ]; then
-                    printf '%s\n' $$qFailure
-                    exit 0
+                        END { if (!seen) exit 2; if (active) exit 1 }
+                    '
+                }
+                backup_app_stays_idle() {
+                    backup_app_idle && sleep 0.25 && backup_app_idle && sleep 0.25 && backup_app_idle
+                }
+                stop_state=1
+                if dumpsys package $$qPackage 2>/dev/null | awk -v profile='$$userId:' '
+                    $1 == "User" && $2 == profile {
+                        for (i=3; i<=NF; i++) if ($i == "stopped=true") stopped=1
+                    }
+                    END { exit !stopped }
+                '; then
+                    backup_app_stays_idle
+                    stop_state=$?
                 fi
+                if [ "$stop_state" = 1 ]; then
+                    for attempt in 1 2 3; do
+                        am force-stop --user $$userId $$qPackage >/dev/null 2>&1 || { stop_state=2; break; }
+                        backup_app_stays_idle
+                        stop_state=$?
+                        [ "$stop_state" = 1 ] || break
+                    done
+                fi
+                case "$stop_state" in
+                    0) ;;
+                    1) printf '%s\n' $$qRestarted; exit 0 ;;
+                    *) printf '%s\n' $$qFailure; exit 0 ;;
+                esac
             """.trimIndent() + "\n"
         }
 

@@ -70,6 +70,15 @@ class BackupFailureDetailsTest {
         }
     }
 
+    /** 验证系统拉起进程的提示保留手动停止路径，防止把系统重启应用误报为权限故障。 */
+    @Test
+    fun possibleCauseForReason_explainsManuallyStoppingRestartedApp() {
+        val cause = BackupFailureDetails.possibleCauseForReason("应用强停后仍在运行或被系统重新拉起")
+        assertTrue(cause.contains("应用信息"))
+        assertTrue(cause.contains("强行停止"))
+        assertFalse(cause.contains("授权"))
+    }
+
     /**
      * 验证通知栏摘要在空列表、少量失败、超出上限与重复名称场景下的文本拼装符合预期。
      */
