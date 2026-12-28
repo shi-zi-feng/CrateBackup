@@ -91,7 +91,7 @@ class BatchConcurrency(context: Context, settings: BackupSettings, private val v
      *
      * @param items 本批有限列表，按原始顺序优先领取。
      * @param key 纯函数，生成批次间稳定的项目标识。
-     * @param bytes 纯函数，返回预估处理量，未知大小按中型处理。
+     * @param bytes 纯函数，返回预估处理量，未知大小按大文件限制并发。
      * @param cancelled 外部停止标志，检查时不持有调度锁。
      * @param runItem 在 IO 协程执行的单项操作，失败和取消由调用方处理。
      * @return 所有工作协程结束后返回，异常或取消时始终释放已领取的名额。
@@ -108,8 +108,8 @@ class BatchConcurrency(context: Context, settings: BackupSettings, private val v
             val size = bytes(item)
             val category = when {
                 size >= 10L * 1024 * 1024 * 1024 -> 1
-                size >= 2L * 1024 * 1024 * 1024 -> 2
-                size >= 500L * 1024 * 1024 || size <= 0 -> 3
+                size >= 2L * 1024 * 1024 * 1024 || size <= 0 -> 2
+                size >= 500L * 1024 * 1024 -> 3
                 size >= 100L * 1024 * 1024 -> 4
                 else -> 8
             }
@@ -131,8 +131,13 @@ class BatchConcurrency(context: Context, settings: BackupSettings, private val v
                         }
                         if (index < 0) null else {
                             val selected = pending.removeAt(index)
-                            // 给尚有机会同时运行的项目预留核心，最后一个任务可使用剩余额度。
-                            val workers = minOf(allowed - active, pending.size + 1)
+                            // 同级大文件不能占满所有名额，为当前任务保留可用的压缩线程。
+                            val otherKinds = pending.any { it.third != selected.third }
+                            val workers = minOf(
+                                allowed - active,
+                                pending.size + 1,
+                                if (otherKinds) allowed else (selected.third - active).coerceAtLeast(1)
+                            )
                             threads = (free / workers).coerceAtLeast(1)
                             running[selected.second] = selected.third to threads
                             selected

@@ -1016,11 +1016,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 val enrichedApps = appScanner.enrichSelectedAppsIcons(selectedApps)
                 val enrichedMap = enrichedApps.associateBy { it.appKey }
                 _uiState.update { state -> state.copy(apps = state.apps.map { enrichedMap[it.appKey] ?: it }) }
-                val appEstimatedTotal = enrichedApps.sumOf { app ->
+                /**
+                 * 仅统计选中的 APK 和数据，避免仅备份安装包时被未勾选的私有数据拖入大应用队列。
+                 *
+                 * @param app 已扫描的应用元数据。
+                 * @return 选中内容的已知字节数，数据尚未统计时返回零供调度器保守限流。
+                 */
+                fun selectedBytes(app: AppItem): Long {
                     val scope = resolvedScopes[app.appKey] ?: AppBackupScope()
-                    (if (scope.includeApk) app.apkSizeBytes.coerceAtLeast(0L) else 0L) +
-                        (if (scope.includeData) app.dataSizeBytes.coerceAtLeast(0L) else 0L)
+                    if (scope.includeData && app.dataSizeBytes < 0L) return 0L
+                    return (if (scope.includeApk) app.apkSizeBytes.coerceAtLeast(0L) else 0L) +
+                        (if (scope.includeData) app.dataSizeBytes else 0L)
                 }
+                val appEstimatedTotal = enrichedApps.sumOf { selectedBytes(it) }
                 fun currentBatchEstimatedTotalBytes(): Long =
                     appEstimatedTotal + extendedEstimatedBytes.get().coerceAtLeast(0L)
 
@@ -1097,7 +1105,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     val lastProgressUiEmitNanos = AtomicLong(0L)
                     val uiEmitIntervalNanos = 40_000_000L
                     val dualTrackResult = DualTrackBackupScheduler(
-                        policy = BatchConcurrency(getApplication<Application>(), settings)
+                        policy = BatchConcurrency(getApplication<Application>(), settings),
+                        estimateBytes = ::selectedBytes
                     ).execute(
                         apps = enrichedApps,
                         cancelCheck = { isCancelRequested() },
@@ -1171,9 +1180,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     val candidateMsg = primaryMainState?.statusMessage?.takeIf { it.isNotBlank() }
                                         ?: latestState?.statusMessage?.takeIf { it.isNotBlank() }
                                         ?: prevActive.statusMessage
-                                    candidateMsg.ifBlank {
-                                        if (activeCount > 1) "正在同时打包 $activeCount 个应用…" else "正在打包…"
-                                    }
+                                    candidateMsg.ifBlank { "正在打包…" }
                                 }
                                 state.copy(
                                     activeBackup = prevActive.copy(
@@ -1646,7 +1653,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 BatchConcurrency(getApplication<Application>(), verificationSettings, verifying = true).execute(
                     items = archives,
                     key = { it.id },
-                    bytes = { it.archiveSizeBytes }
+                    // 快照 JSON 的体积无法代表引用的数据块总量，按未知大小控制磁盘争用。
+                    bytes = { if (it.isCdcSnapshot) 0L else it.archiveSizeBytes }
                 ) { archive ->
                     var previousBytes = 0L
                     synchronized(lock) {
@@ -1694,6 +1702,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         publish(boundary = true, finished = true)
                     }
                 }
+                // 单个工作协程独立取消也可能导致批次正常返回，严禁将缺少结果的归档算作通过。
+                if (completedCount != archives.size) throw CancellationException("校验未全部完成")
                 val summary = if (invalidCount == 0) {
                     "完整性校验通过：$validCount 个归档完好"
                 } else {

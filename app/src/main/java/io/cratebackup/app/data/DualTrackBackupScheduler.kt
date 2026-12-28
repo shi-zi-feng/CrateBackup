@@ -124,6 +124,7 @@ data class DualTrackBatchResult(
  * 省略策略的调用保留原双轨分流规则。各路共享取消信号，进度快照在状态锁内复制后顺序派发。
  *
  * @property policy 批次并发策略，传空时使用固定大小的双轨队列。
+ * @property estimateBytes 按本次勾选范围估算工作量，未知数据量返回零以限制首次并发。
  *
  * @property smallAppThresholdBytes 大小应用分流阈值（字节），默认 `100 MiB`。
  * @property smallAppConcurrency 快车道并发线程数，默认 `3`。
@@ -135,7 +136,10 @@ class DualTrackBackupScheduler(
     private val smallAppConcurrency: Int = DEFAULT_SMALL_APP_CONCURRENCY,
     private val mainTrackDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val progressEmitIntervalMs: Long = DEFAULT_PROGRESS_EMIT_INTERVAL_MS,
-    private val policy: BatchConcurrency? = null
+    private val policy: BatchConcurrency? = null,
+    private val estimateBytes: (AppItem) -> Long = { app ->
+        if (app.dataSizeBytes < 0) 0L else resolveAppTotalSizeBytes(app)
+    }
 ) {
     init {
         require(smallAppThresholdBytes > 0L) { "大小应用分流阈值必须大于 0 字节" }
@@ -410,10 +414,10 @@ class DualTrackBackupScheduler(
             policy.execute(
                 items = apps,
                 key = { it.appKey },
-                bytes = { resolveAppTotalSizeBytes(it) },
+                bytes = estimateBytes,
                 cancelled = { isCancelledNow() }
             ) { app ->
-                val large = resolveAppTotalSizeBytes(app) >= smallAppThresholdBytes
+                val large = estimateBytes(app).let { it <= 0L || it >= smallAppThresholdBytes }
                 runSingleTask(app, if (large) BackupTrack.MAIN_LARGE else BackupTrack.FAST_SMALL)
             }
         } else {
