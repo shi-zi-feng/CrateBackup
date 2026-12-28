@@ -101,6 +101,42 @@ class ArchiveCatalogStore(private val indexFile: File) {
     }
 
     /**
+     * 一次持锁批量合并多个归档的校验状态并原子写回索引文件。
+     *
+     * 在单次 [mutex] 锁内重新读取最新磁盘索引，仅更新存在于 [verifyStates] 中且状态发生变化的条目，
+     * 完整保留备注、锁定状态、增量父链及并发写入的其他归档元数据；若无有效变更则跳过整文件重写。
+     * 任何读取或写盘异常均直接向上抛出，由调用方如实向用户提示。
+     *
+     * @param verifyStates 归档 ID 到最新校验状态的批量映射。
+     * @return 合并后的完整倒序归档列表。
+     * @throws java.io.IOException 索引读取或原子写回失败时抛出。
+     */
+    suspend fun updateVerifyStates(
+        verifyStates: Map<String, VerifyState>
+    ): List<ArchiveRecord> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val current = readRecordsUnsafe()
+            if (verifyStates.isEmpty()) {
+                return@withLock current.sortedByDescending { it.createdAtEpochMs }
+            }
+            var changed = false
+            val updated = current.map { record ->
+                val nextState = verifyStates[record.id]
+                if (nextState != null && record.verifiedState != nextState) {
+                    changed = true
+                    record.copy(verifiedState = nextState)
+                } else {
+                    record
+                }
+            }.sortedByDescending { it.createdAtEpochMs }
+            if (changed) {
+                writeRecordsUnsafe(updated)
+            }
+            updated
+        }
+    }
+
+    /**
      * 更新指定归档的自定义备注文本并原子持久化。
      *
      * @param archiveId 目标归档 ID。

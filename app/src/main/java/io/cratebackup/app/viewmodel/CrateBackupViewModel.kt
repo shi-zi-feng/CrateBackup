@@ -22,6 +22,7 @@ import io.cratebackup.app.data.LanDiscoveryManager
 import io.cratebackup.app.data.LanPinStore
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.TransferSpeedSmoother
+import io.cratebackup.app.data.VerifyResultBatchPersister
 import io.cratebackup.app.data.WifiDirectManager
 import io.cratebackup.app.data.RootStoragePathResolver
 import io.cratebackup.app.data.SafMirrorHelper
@@ -1541,8 +1542,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 为指定批次启动 BLAKE3 完整性校验任务，实时驱动 2.5D X 光质检舞台 [VerifyUiState] 与兼容摘要状态。
      *
      * 启动时立即将 [CrateBackupUiState.verifyState] 置为 [VerifyStage.SCANNING] 并预填待检列表，
-     * 在受限的 IO 协程中并行校验，区分内容异常和暂时无法验证。按归档标识归并乱序回调，
-     * 全部工作协程退出后再刷新仓库状态，取消期间禁止启动下一批。
+     * 在受限的 IO 协程中并行校验（向仓库命名传入 `persistResult = false`），由 [VerifyResultBatchPersister]
+     * 按有界批次与定时窗口一次持锁合并写回归档索引，显著减少大仓库逐条重写整份 JSON 的开销。
+     * 结束、取消或异常时均在非取消上下文中安全提交已完成结果并清除内存与磁盘中的 `VERIFYING` 残留，
+     * 写入失败如实向用户提示，绝不吞掉 [CancellationException]。
      *
      * @param records 本批次待校验的归档记录列表，按归档标识去重。
      * @param passphrase 可选解密口令（严禁输出到日志）。
@@ -1555,12 +1558,25 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val verificationSettings = _uiState.value.settings
         val totalBytes = archives.sumOf { it.archiveSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
         val targetArchiveIds = archives.mapTo(HashSet()) { it.id }
+        // 记录校验前状态（历史残留的 VERIFYING 规范化为 UNKNOWN），用于取消、异常或写盘失败时恢复界面状态。
+        val preVerifyStates = archives.associate { record ->
+            record.id to if (record.verifiedState == VerifyState.VERIFYING) {
+                VerifyState.UNKNOWN
+            } else {
+                record.verifiedState
+            }
+        }
+        val staleDiskVerifyingIds = archives
+            .filter { it.verifiedState == VerifyState.VERIFYING }
+            .mapTo(HashSet()) { it.id }
 
         _uiState.update { state ->
+            val markedArchives = state.archives.map { record ->
+                if (record.id in targetArchiveIds) record.copy(verifiedState = VerifyState.VERIFYING) else record
+            }
             state.copy(
-                archives = state.archives.map { record ->
-                    if (record.id in targetArchiveIds) record.copy(verifiedState = VerifyState.VERIFYING) else record
-                },
+                archives = markedArchives,
+                backupSessions = groupArchivesIntoSessions(markedArchives, state.backupFailures),
                 verification = VerificationUiState(
                     isRunning = true,
                     dialogVisible = false,
@@ -1580,7 +1596,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     corruptedIds = emptyMap(),
                     bytesVerified = 0L,
                     totalBytes = totalBytes,
-                    isEngineFinished = false
+                    isEngineFinished = false,
+                    persistWarning = null
                 )
             )
         }
@@ -1593,6 +1610,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val passedIds = LinkedHashSet<String>()
             val corruptedIds = LinkedHashMap<String, String>()
             val issues = LinkedHashMap<String, VerifyIssue>()
+            val completedStates = ConcurrentHashMap<String, VerifyState>()
+            val batchPersister = VerifyResultBatchPersister(
+                persistBatch = catalogStore::updateVerifyStates
+            )
             val lock = Any()
             val active = linkedMapOf<String, ArchiveRecord>()
             val fractions = linkedMapOf<String, Float>()
@@ -1602,6 +1623,60 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             var sampleBytes = 0L
             var bytesRead = 0L
             var speed = 0L
+
+            /**
+             * 在持锁状态下提取通过、未通过及问题分类的线程安全快照，供终态界面发布使用。
+             */
+            fun snapshotOutcomeSets(): Triple<Set<String>, Map<String, String>, Map<String, VerifyIssue>> =
+                synchronized(lock) {
+                    Triple(passedIds.toSet(), corruptedIds.toMap(), issues.toMap())
+                }
+
+            /**
+             * 在校验完成、取消或异常收尾时安全提交已完成结果并刷新最新索引。
+             *
+             * 优先在 [NonCancellable] 上下文中将待写缓冲区及历史残留的 `VERIFYING` 清理状态一次性落盘，
+             * 再重读最新磁盘记录以保留并发期间的其他元数据改动；若磁盘读写失败则回退到内存收敛，
+             * 确保任何归档都不会滞留在 [VerifyState.VERIFYING]，并将失败异常如实返回上层提示。
+             *
+             * @return 收敛后的归档列表与可选持久化错误（无错误时为 `null`）。
+             */
+            suspend fun finalizeVerificationPersistence(): Pair<List<ArchiveRecord>, Throwable?> {
+                val cleanupStates = staleDiskVerifyingIds
+                    .filterNot { it in completedStates }
+                    .associateWith { VerifyState.UNKNOWN }
+                val flushResult = batchPersister.finishAndFlushAll(cleanupStates)
+                val persistError = flushResult.error ?: batchPersister.currentError()
+                val latestDisk = runCatching {
+                    withContext(NonCancellable) {
+                        catalogStore.loadRecords(pruneMissing = true)
+                    }
+                }.getOrElse { loadError ->
+                    val fallback = _uiState.value.archives.map { record ->
+                        if (record.id !in targetArchiveIds) {
+                            record
+                        } else {
+                            val resolved = completedStates[record.id]
+                                ?: preVerifyStates[record.id]
+                                ?: VerifyState.UNKNOWN
+                            record.copy(verifiedState = resolved)
+                        }
+                    }
+                    return fallback to (persistError ?: loadError)
+                }
+                val reconciled = latestDisk.map { record ->
+                    if (record.id !in targetArchiveIds) {
+                        record
+                    } else {
+                        val resolved = completedStates[record.id]
+                            ?: record.verifiedState.takeUnless { it == VerifyState.VERIFYING }
+                            ?: preVerifyStates[record.id]
+                            ?: VerifyState.UNKNOWN
+                        if (record.verifiedState == resolved) record else record.copy(verifiedState = resolved)
+                    }
+                }
+                return reconciled to persistError
+            }
 
             /**
              * 调用者持有批次锁，合并工作线程上报的进度，仅在任务终态复制结果集。
@@ -1657,6 +1732,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }
 
             try {
+                batchPersister.startPeriodicFlush(this)
                 BatchConcurrency(getApplication<Application>(), verificationSettings, verifying = true).execute(
                     items = archives,
                     key = { it.id },
@@ -1670,7 +1746,12 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         publish(boundary = true)
                     }
                     val outcome = try {
-                        pipelineRepository.verifyArchive(archive, effectivePassphrase, verificationSettings) { bytes, total ->
+                        pipelineRepository.verifyArchive(
+                            archive = archive,
+                            passphrase = effectivePassphrase,
+                            settings = verificationSettings,
+                            persistResult = false
+                        ) { bytes, total ->
                             synchronized(lock) {
                                 if (archive.id in active) {
                                     val ratio = (bytes.toDouble() / total.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
@@ -1684,15 +1765,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
-                        try {
-                            catalogStore.updateVerifyState(archive.id, VerifyState.UNKNOWN)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            // 索引暂时不可写时仍保留本项未能校验的结果，继续检查其余归档。
-                        }
                         BackupPipelineRepository.verificationOutcome(null, archive.isCdcSnapshot)
                     }
+                    completedStates[archive.id] = outcome.verifyState
                     synchronized(lock) {
                         active.remove(archive.id)
                         fractions.remove(archive.id)
@@ -1709,17 +1784,24 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         completedCount++
                         publish(boundary = true, finished = true)
                     }
+                    // 在释放同步锁后入队合并写盘，避免逐条重写整份 JSON 并防止持锁挂起。
+                    batchPersister.record(archive.id, outcome.verifyState)
                 }
                 // 单个工作协程独立取消也可能导致批次正常返回，严禁将缺少结果的归档算作通过。
                 if (completedCount != archives.size) throw CancellationException("校验未全部完成")
-                val summary = if (invalidCount == 0) {
+                val (reconciled, persistError) = finalizeVerificationPersistence()
+                val persistWarning = persistError?.let {
+                    "校验结果写入归档索引失败，重启后状态可能未保存"
+                }
+                val (passedSnapshot, corruptedSnapshot, issuesSnapshot) = snapshotOutcomeSets()
+                val baseSummary = if (invalidCount == 0) {
                     "完整性校验通过：$validCount 个归档完好"
                 } else {
-                    val reason = corruptedIds.values.firstOrNull().orEmpty()
+                    val reason = corruptedSnapshot.values.firstOrNull().orEmpty()
                     "通过 $validCount，内容异常 $damagedCount，未能校验 ${invalidCount - damagedCount}。$reason"
                 }
-                val refreshed = catalogStore.loadRecords(pruneMissing = true)
-                updateArchivesState(refreshed)
+                val summary = if (persistWarning != null) "$baseSummary（$persistWarning）" else baseSummary
+                updateArchivesState(reconciled)
                 _uiState.update { state ->
                     state.copy(
                         verification = state.verification.copy(
@@ -1737,23 +1819,37 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             currentArchive = null,
                             currentIndex = completedCount,
                             progressFraction = 1f,
-                            passedIds = passedIds.toSet(),
-                            corruptedIds = corruptedIds.toMap(),
-                            issues = issues.toMap(),
+                            passedIds = passedSnapshot,
+                            corruptedIds = corruptedSnapshot,
+                            issues = issuesSnapshot,
                             bytesVerified = totalBytes,
                             message = summary,
-                            isEngineFinished = true
+                            isEngineFinished = true,
+                            persistWarning = persistWarning
                         ),
                         toastMessage = summary
                     )
                 }
             } catch (error: Exception) {
+                val (passedSnapshot, corruptedSnapshot, issuesSnapshot) = snapshotOutcomeSets()
                 if (error is CancellationException) {
+                    val (reconciled, persistError) = withContext(NonCancellable) {
+                        finalizeVerificationPersistence()
+                    }
+                    val persistWarning = persistError?.let {
+                        "已完成的校验结果写入归档索引失败，重启后状态可能未保存"
+                    }
+                    val cancelMessage = if (persistWarning != null) {
+                        "完整性校验已取消（$persistWarning）"
+                    } else {
+                        "完整性校验已取消"
+                    }
+                    updateArchivesState(reconciled)
                     _uiState.update { state ->
                         state.copy(
                             verification = state.verification.copy(
                                 isRunning = false,
-                                statusMessage = "完整性校验已取消"
+                                statusMessage = cancelMessage
                             ),
                             verifyState = state.verifyState.copy(
                                 stage = VerifyStage.CANCELLED,
@@ -1761,23 +1857,30 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 currentArchive = null,
                                 activeFractions = emptyMap(),
                                 speedBytesPerSec = 0L,
-                                passedIds = passedIds.toSet(),
-                                corruptedIds = corruptedIds.toMap(),
-                                issues = issues.toMap(),
-                                message = "完整性校验已取消",
-                                isEngineFinished = true
-                            )
+                                passedIds = passedSnapshot,
+                                corruptedIds = corruptedSnapshot,
+                                issues = issuesSnapshot,
+                                message = cancelMessage,
+                                isEngineFinished = true,
+                                persistWarning = persistWarning
+                            ),
+                            toastMessage = persistWarning ?: state.toastMessage
                         )
-                    }
-                    runCatching {
-                        val refreshed = withContext(NonCancellable) {
-                            catalogStore.loadRecords(pruneMissing = true)
-                        }
-                        updateArchivesState(refreshed)
                     }
                     throw error
                 }
-                val summary = "完整性校验未能完成，请检查备份目录与归档索引"
+                val (reconciled, persistError) = withContext(NonCancellable) {
+                    finalizeVerificationPersistence()
+                }
+                val persistWarning = persistError?.let {
+                    "已完成的校验结果写入归档索引失败，请检查存储空间与权限"
+                }
+                val summary = if (persistWarning != null) {
+                    "完整性校验未能完成（$persistWarning）"
+                } else {
+                    "完整性校验未能完成，请检查备份目录与归档索引"
+                }
+                updateArchivesState(reconciled)
                 _uiState.update { state ->
                     state.copy(
                         verification = state.verification.copy(
@@ -1793,16 +1896,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             currentArchive = null,
                             activeFractions = emptyMap(),
                             speedBytesPerSec = 0L,
-                            passedIds = passedIds.toSet(),
-                            corruptedIds = corruptedIds.toMap(),
-                            issues = issues.toMap(),
+                            passedIds = passedSnapshot,
+                            corruptedIds = corruptedSnapshot,
+                            issues = issuesSnapshot,
                             message = summary,
-                            isEngineFinished = true
+                            isEngineFinished = true,
+                            persistWarning = persistWarning
                         ),
                         toastMessage = summary
                     )
                 }
-                runCatching { updateArchivesState(catalogStore.loadRecords(pruneMissing = true)) }
             }
         }
     }

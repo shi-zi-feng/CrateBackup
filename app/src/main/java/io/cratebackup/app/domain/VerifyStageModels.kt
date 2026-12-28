@@ -56,6 +56,7 @@ enum class VerifyIssue(val label: String) {
  * @property activeFractions 以归档标识为键的各路校验进度，仅保留运行中的项目。
  * @property speedBytesPerSec 各校验器每秒处理的字节总数，去重快照按逻辑字节统计。
  * @property issues 按归档标识区分内容损坏、认证失败和读取失败。
+ * @property persistWarning 批量校验结果写回归档索引失败时的如实提示；写入正常时为 `null`。
  */
 data class VerifyUiState(
     val stage: VerifyStage = VerifyStage.IDLE,
@@ -73,7 +74,8 @@ data class VerifyUiState(
     val isEngineFinished: Boolean = false,
     val activeFractions: Map<String, Float> = emptyMap(),
     val speedBytesPerSec: Long = 0L,
-    val issues: Map<String, VerifyIssue> = emptyMap()
+    val issues: Map<String, VerifyIssue> = emptyMap(),
+    val persistWarning: String? = null
 ) {
     /**
      * 后台已完成判定的总数，包含通过、损坏及暂时无法确认的归档。
