@@ -37,10 +37,11 @@ internal object ArchiveImportSupport {
      *
      * @param file 待导入的归档文件。
      * @param verification 原生归档校验结果。
+     * @param rootFileSize 由 Root 枚举并校验的普通文件大小，普通应用可能无法读取其属性。
      * @return 可登记的记录；非 `.cbak` 文件或其他校验失败时返回 `null`。
      */
-    fun createRecord(file: File, verification: NativeVerifyArchiveResult): ArchiveRecord? {
-        if (!file.isFile || !file.extension.equals("cbak", ignoreCase = true)) return null
+    fun createRecord(file: File, verification: NativeVerifyArchiveResult, rootFileSize: Long? = null): ArchiveRecord? {
+        if ((rootFileSize == null && !file.isFile) || !file.extension.equals("cbak", ignoreCase = true)) return null
 
         val canonicalPath = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
         val stableId = UUID.nameUUIDFromBytes(canonicalPath.toByteArray(Charsets.UTF_8)).toString()
@@ -84,7 +85,7 @@ internal object ArchiveImportSupport {
             versionName = versionName,
             backupMode = manifest?.backupMode ?: BackupMode.NON_ROOT,
             archivePath = canonicalPath,
-            archiveSizeBytes = file.length(),
+            archiveSizeBytes = rootFileSize ?: file.length(),
             blake3Hash = verification.actualBlake3,
             encrypted = manifest?.encrypted ?: (verification.encrypted || authFailure),
             createdAtEpochMs = createdAt,

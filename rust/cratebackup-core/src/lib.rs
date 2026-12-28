@@ -985,6 +985,45 @@ mod tests {
         );
     }
 
+    /// 验证只读校验接受正确快照并拒绝错误 ID、被替换和缺失的块，防止仅检查 JSON 而漏报损坏。
+    #[test]
+    fn verify_snapshot_checks_identity_and_chunk_contents() {
+        let temp = TempDir::new().unwrap();
+        let vault = temp.path().join("cdc_vault");
+        let source = temp.path().join("sample");
+        fs::write(&source, b"sample").unwrap();
+        let mut progress = NoopProgressCallback;
+        let snapshot = cdc_create_snapshot(
+            &vault.to_string_lossy(), "{}", &[source.to_string_lossy().into_owned()],
+            &["data".to_string()], 3, "", &mut progress,
+        ).unwrap();
+        let path = snapshot.snapshot_path.unwrap();
+        let id = snapshot.snapshot_id.as_deref();
+        use crate::cdc_vault::{chunk_file_path, verify_cdc_snapshot};
+        assert!(verify_cdc_snapshot(&path, id, &mut progress).is_ok());
+        assert!(verify_cdc_snapshot(&path, Some("snap_wrong"), &mut progress).is_err());
+        let digest = snapshot.snapshot_blake3.as_deref();
+        assert!(verify_cdc_snapshot(&path, digest, &mut progress).is_ok());
+        // 即使分块未变，修改快照中的布局也必须使新索引的摘要校验失败。
+        let original = fs::read(&path).unwrap();
+        let mut modified = original.clone();
+        modified.push(b' ');
+        fs::write(&path, modified).unwrap();
+        assert!(matches!(
+            verify_cdc_snapshot(&path, digest, &mut progress),
+            Err(CoreError::ChecksumMismatch { .. })
+        ));
+        fs::write(&path, original).unwrap();
+        let chunk = chunk_file_path(&vault, &blake3::hash(b"sample").to_hex()).unwrap();
+        fs::write(&chunk, zstd::bulk::compress(b"change", 3).unwrap()).unwrap();
+        assert!(matches!(
+            verify_cdc_snapshot(&path, id, &mut progress),
+            Err(CoreError::ChecksumMismatch { .. })
+        ));
+        fs::remove_file(chunk).unwrap();
+        assert!(verify_cdc_snapshot(&path, id, &mut progress).is_err());
+    }
+
     /// 验证 FastCDC 块级去重仓库（第二次微调文件后复用 >85% 分块）、完整还原及 GC 孤立块回收。
     ///
     /// 回归风险：FastCDC 切块不稳定导致去重率退化、块校验失效或 GC 误删仍被引用的分块。

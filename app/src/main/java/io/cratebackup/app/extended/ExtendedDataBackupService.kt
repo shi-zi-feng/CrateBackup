@@ -1221,7 +1221,8 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过 Root 权限备份当前系统默认桌面启动器的 `databases` 与 `shared_prefs`。
+     * 在调用方 IO 协程中导出主用户默认桌面的 CE 和 DE 数据库及偏好设置。
+     * 每次使用独立暂存目录，复制失败不替换旧布局，文件异常交给上层统一报告。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @return 桌面布局备份结果。
@@ -1259,7 +1260,12 @@ class ExtendedDataBackupService(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
                 filePath = pkgDir.absolutePath,
-                message = "未能读取默认桌面（$launcherPkg）的布局数据库或配置"
+                message = when {
+                    result.timedOut -> "桌面布局复制超时，请稍后重试"
+                    result.exitCode == 7 -> "桌面数据库正在变化，请停止调整布局后重试"
+                    !result.isSuccess -> "桌面布局复制失败，请检查 Root 授权（退出码 ${result.exitCode}）"
+                    else -> "默认桌面（$launcherPkg）的 CE 和 DE 目录中均未找到可备份的布局文件"
+                }
             )
         }
         swapDirectorySafely(stageDir, pkgDir)
@@ -1282,7 +1288,8 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过 Root 权限恢复已备份的默认桌面布局数据库与配置，并修复 UID 属主与 SELinux 上下文。
+     * 在调用方 IO 协程中恢复默认桌面的 CE 和 DE 布局，并修复属主与 SELinux 上下文。
+     * 目标包名不匹配时拒绝写入，脚本失败返回错误，元数据读取异常由上层处理。
      *
      * @param extendedDir `<backupDir>/extended/` 目录。
      * @return 桌面布局恢复结果。
@@ -1318,6 +1325,14 @@ class ExtendedDataBackupService(
             )
         }
 
+        // 归档来自外部目录时不能仅凭元数据决定以 Root 身份覆盖哪个应用。
+        if (launcherPkg != resolveDefaultLauncherPackage()) {
+            return ExtendedBackupResult(
+                type = ExtendedDataType.LAUNCHER_LAYOUT,
+                success = false,
+                message = "当前默认桌面与备份不一致，请切换到原桌面后重试"
+            )
+        }
         val srcDir = File(layoutRoot, launcherPkg)
         if (!srcDir.exists() || !srcDir.isDirectory) {
             return ExtendedBackupResult(
@@ -1344,7 +1359,7 @@ class ExtendedDataBackupService(
                 type = ExtendedDataType.LAUNCHER_LAYOUT,
                 success = false,
                 filePath = srcDir.absolutePath,
-                message = "恢复桌面布局失败：${result.stderr.ifBlank { "退出码 ${result.exitCode}" }}"
+                message = if (result.timedOut) "恢复桌面布局超时" else "恢复桌面布局失败（退出码 ${result.exitCode}）"
             )
         }
     }
@@ -1626,7 +1641,7 @@ class ExtendedDataBackupService(
     }
 
     /**
-     * 通过轻量 Root `du -sk` 命令估算默认桌面布局数据库与配置目录体积。
+     * 在调用方 IO 协程中通过 Root 统计默认桌面 CE 和 DE 布局目录，缺少权限或统计失败时标记不可用。
      *
      * @param rootAvailable 设备是否具备 Root 权限。
      * @param startedMs 统计起始时间戳（毫秒）。
@@ -1656,8 +1671,7 @@ class ExtendedDataBackupService(
                 scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
             )
         }
-        val qBase = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
-        val script = "du -sk $qBase/databases $qBase/shared_prefs 2>/dev/null | awk '{s+=\$1} END {print s+0}'"
+        val script = buildEstimateLauncherLayoutScript(launcherPkg)
         val res = rootShellHelper.execSu(script, timeoutMs = 5_000L)
         val kib = res.stdout.trim().lines().firstOrNull()?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
         val bytes = kib * 1024L
@@ -1665,8 +1679,8 @@ class ExtendedDataBackupService(
             type = ExtendedDataType.LAUNCHER_LAYOUT,
             itemCount = if (bytes > 0L) 1 else 0,
             estimatedSizeBytes = bytes,
-            available = true,
-            summaryText = "默认桌面配置",
+            available = res.isSuccess && bytes > 0L,
+            summaryText = if (res.isSuccess && bytes > 0L) "默认桌面配置" else "未检测到可读取的桌面布局",
             scanElapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
         )
     }
@@ -1822,7 +1836,7 @@ class ExtendedDataBackupService(
          * 生成备份系统 Wi-Fi 配置的特权 Shell 脚本。
          *
          * 可选 `chown` 使用子壳分组 `( ... || true )` 隔离，避免 POSIX `&&`/`||` 左结合吞掉前序复制失败；
-         * 文件权限收敛为 `600`，防止包含 Wi-Fi 凭据的配置对其他应用可读。
+         * 文件权限收敛为 `600` 并尝试修复暂存文件的 SELinux 标签，避免其他应用读取 Wi-Fi 凭据。
          *
          * @param destPath 目标备份文件绝对路径。
          * @param callerUid 调用应用进程 UID。
@@ -1835,7 +1849,8 @@ class ExtendedDataBackupService(
             return "if [ -f $qApex ]; then SRC=$qApex; elif [ -f $qLegacy ]; then SRC=$qLegacy; else exit 2; fi && " +
                 "cp -f \"\$SRC\" $qDest && " +
                 "(chown $callerUid:$callerUid $qDest 2>/dev/null || true) && " +
-                "chmod 600 $qDest"
+                "chmod 600 $qDest && " +
+                "(restorecon -F $qDest 2>/dev/null || true)"
         }
 
         /**
@@ -1859,65 +1874,132 @@ class ExtendedDataBackupService(
         }
 
         /**
-         * 生成备份默认桌面布局到暂存目录的特权 Shell 脚本。
-         *
-         * 可选 `chown` 使用子壳分组并收敛权限为 `u+rwX,go-rwx`，防止桌面数据库与配置暴露给其他用户。
+         * 统一限定主用户桌面数据范围，防止预估、备份和恢复各自遗漏目录。
+         * CE 保留旧归档的相对路径，DE 使用独立子目录，两个区域的同名文件互不覆盖。
          *
          * @param launcherPkg 已校验的默认桌面包名。
-         * @param stageDirPath 本次新建的暂存目录绝对路径。
-         * @param callerUid 调用应用进程 UID。
-         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         * @return 系统目录的 Shell 安全字面量与归档相对后缀，不执行 I/O。
+         */
+        private fun launcherLocations(launcherPkg: String) = listOf(
+            RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg") to "",
+            RootShellHelper.quoteShellArg("/data/user_de/0/$launcherPkg") to "/user_de"
+        )
+
+        /** 仅允许数据库及偏好设置参与布局迁移，不复制桌面缓存和其他私有文件。 */
+        private val launcherFolders = listOf("databases", "shared_prefs")
+
+        /**
+         * 生成只统计 CE 和 DE 中实际存在的布局目录的命令，缺少某一区域时保留另一区域的统计。
+         *
+         * @param launcherPkg 已校验的桌面包名。
+         * @return 由调用方在 Root 进程执行并读取 KiB 总数的脚本，构建过程无 I/O。
+         */
+        internal fun buildEstimateLauncherLayoutScript(launcherPkg: String): String {
+            val paths = launcherLocations(launcherPkg).flatMap { (base, _) ->
+                launcherFolders.map { "$base/$it" }
+            }
+            return "du -sk ${paths.joinToString(" ")} 2>/dev/null | awk '{s+=\$1} END {print s+0}'"
+        }
+
+        /**
+         * 生成从 CE、DE 导出布局的脚本，随数据库复制 WAL 等伴随文件。
+         * 复制期间发生变化时在新暂存目录内重试一次，持续变化则退出，防止提交不完整快照。
+         *
+         * @param launcherPkg 已校验的桌面包名。
+         * @param stageDirPath 应用为本次备份独占的新建空目录。
+         * @param callerUid 暂存文件归还的应用 UID。
+         * @return 由调用方在 Root 进程执行的脚本，复制或权限设置失败时返回非零退出码。
          */
         internal fun buildBackupLauncherLayoutScript(
             launcherPkg: String,
             stageDirPath: String,
             callerUid: Int
-        ): String {
-            val qSrcBase = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
-            val qStageBase = RootShellHelper.quoteShellArg(stageDirPath)
-            return "mkdir -p $qStageBase && " +
-                "if [ -d $qSrcBase/databases ]; then cp -a $qSrcBase/databases $qStageBase/; fi && " +
-                "if [ -d $qSrcBase/shared_prefs ]; then cp -a $qSrcBase/shared_prefs $qStageBase/; fi && " +
-                "(chown -R $callerUid:$callerUid $qStageBase 2>/dev/null || true) && " +
-                "chmod -R u+rwX,go-rwx $qStageBase"
+        ): String = buildString {
+            val stage = RootShellHelper.quoteShellArg(stageDirPath)
+            append("set -e; umask 077; mkdir -p $stage; ")
+            // ColorOS 上仅递归修复顶层目录可能漏掉子文件的应用标签，因此逐批传入完整路径。
+            // 失败时也归还已复制文件，保证应用能清理私有暂存目录。
+            append("cleanup() { chown -R $callerUid:$callerUid $stage 2>/dev/null || true; ")
+            append("find $stage -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true; }; trap cleanup EXIT; ")
+            for ((base, suffix) in launcherLocations(launcherPkg)) {
+                for (folder in launcherFolders) {
+                    val src = "$base/$folder"
+                    val dst = "$stage$suffix/$folder"
+                    // 不保留桌面 UID 和安全标签，也不允许通过符号链接引入其他应用的数据。
+                    append("if [ -d $src ]; then mkdir -p $stage$suffix; ")
+                    append("[ ! -L $src ] || exit 6; cp -RP $src $dst; ")
+                    if (folder == "databases") {
+                        append("if ! diff -qr $src $dst >/dev/null 2>&1; then ")
+                        append("rm -rf $dst; cp -RP $src $dst; diff -qr $src $dst >/dev/null 2>&1 || exit 7; fi; ")
+                    }
+                    append("fi; ")
+                }
+            }
+            append("links=\$(find $stage -type l -print); [ -z \"\$links\" ] || exit 6; ")
+            append("chmod -R u+rwX,go-rwx $stage; ")
+            append("(chown -R $callerUid:$callerUid $stage || exit 8); trap - EXIT; ")
+            append("find $stage -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true")
         }
 
         /**
-         * 生成恢复默认桌面布局的特权 Shell 脚本。
+         * 为旧版仅含 CE 的布局和新版 CE、DE 布局生成恢复脚本。每个区域在自己的文件系统中暂存，
+         * 全部复制完成后才开始替换。任一替换失败时回滚两个区域，回滚失败保留旧目录供恢复。
          *
-         * 强制先将源目录完整复制到同分区暂存目录并修复属主，再通过备份目录替换正式子目录；
-         * 任一步失败时由 `EXIT` trap 清理暂存并回滚原目录，可选 `am force-stop` 与按固定批次执行的 `restorecon`
-         * 均以子壳分组隔离，避免吞掉前序错误。
-         *
-         * @param launcherPkg 已校验的默认桌面包名。
-         * @param srcDirPath 已备份桌面布局目录绝对路径。
-         * @return 可直接交给 `su -c` 执行的 POSIX 脚本。
+         * @param launcherPkg 已与当前默认桌面核对的包名。
+         * @param srcDirPath 本次解包出的桌面目录，归档内容不得指定系统目标路径。
+         * @return 由调用方在 Root 进程执行的脚本，未发现可恢复目录或替换失败时返回非零退出码。
          */
-        internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String {
-            val qPkg = RootShellHelper.quoteShellArg(launcherPkg)
-            val qSrc = RootShellHelper.quoteShellArg(srcDirPath)
-            val qDst = RootShellHelper.quoteShellArg("/data/user/0/$launcherPkg")
-            return "set -e; " +
-                "if [ ! -d $qDst ]; then exit 3; fi; " +
-                "if [ ! -d $qSrc/databases ] && [ ! -d $qSrc/shared_prefs ]; then exit 5; fi; " +
-                "OWNER=\$(stat -c '%u:%g' $qDst); " +
-                "if [ -z \"\$OWNER\" ]; then exit 4; fi; " +
-                "(am force-stop $qPkg 2>/dev/null || true); " +
-                "STAGE=$qDst/.cb_launcher_stage_\$\$; " +
-                "BAK=$qDst/.cb_launcher_bak_\$\$; " +
-                "cleanup() { " +
-                "rm -rf \"\$STAGE\" 2>/dev/null || true; " +
-                "if { [ -e \"\$BAK/databases\" ] || [ -L \"\$BAK/databases\" ]; } && [ ! -e $qDst/databases ] && [ ! -L $qDst/databases ]; then mv \"\$BAK/databases\" $qDst/databases 2>/dev/null || true; fi; " +
-                "if { [ -e \"\$BAK/shared_prefs\" ] || [ -L \"\$BAK/shared_prefs\" ]; } && [ ! -e $qDst/shared_prefs ] && [ ! -L $qDst/shared_prefs ]; then mv \"\$BAK/shared_prefs\" $qDst/shared_prefs 2>/dev/null || true; fi; " +
-                "rm -rf \"\$BAK\" 2>/dev/null || true; " +
-                "}; " +
-                "trap cleanup EXIT; " +
-                "rm -rf \"\$STAGE\" \"\$BAK\"; " +
-                "mkdir -m 700 \"\$STAGE\" \"\$BAK\"; " +
-                "if [ -d $qSrc/databases ]; then cp -a $qSrc/databases \"\$STAGE/databases\"; chown -R \"\$OWNER\" \"\$STAGE/databases\"; fi; " +
-                "if [ -d $qSrc/shared_prefs ]; then cp -a $qSrc/shared_prefs \"\$STAGE/shared_prefs\"; chown -R \"\$OWNER\" \"\$STAGE/shared_prefs\"; fi; " +
-                "if [ -d \"\$STAGE/databases\" ]; then if [ -e $qDst/databases ] || [ -L $qDst/databases ]; then mv $qDst/databases \"\$BAK/databases\"; fi; mv \"\$STAGE/databases\" $qDst/databases; (find $qDst/databases -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi; " +
-                "if [ -d \"\$STAGE/shared_prefs\" ]; then if [ -e $qDst/shared_prefs ] || [ -L $qDst/shared_prefs ]; then mv $qDst/shared_prefs \"\$BAK/shared_prefs\"; fi; mv \"\$STAGE/shared_prefs\" $qDst/shared_prefs; (find $qDst/shared_prefs -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi"
+        internal fun buildRestoreLauncherLayoutScript(launcherPkg: String, srcDirPath: String): String = buildString {
+            val pkg = RootShellHelper.quoteShellArg(launcherPkg)
+            val src = RootShellHelper.quoteShellArg(srcDirPath)
+            val locations = launcherLocations(launcherPkg)
+            append("set -e; umask 077; COMMITTED=0; FOUND=0; ")
+            append("links=\$(find $src -type l -print); [ -z \"\$links\" ] || exit 6; ")
+            // 只清理本次成功创建的目录，不能接管上一次意外退出留下的备份。
+            append("cleanup() { set +e; ")
+            for ((index, location) in locations.withIndex()) {
+                val dst = location.first
+                append("if [ \"\$READY$index\" = 1 ]; then ")
+                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
+                append("if [ \"\$COMMITTED\" = 0 ]; then ")
+                for (folder in launcherFolders) {
+                    // 只有已移走原目录或已标记原目录不存在的项才需要回滚。
+                    append("if [ -e \"\$BAK/$folder\" ] || [ -L \"\$BAK/$folder\" ] || [ -f \"\$BAK/.$folder.absent\" ]; then ")
+                    append("if [ ! -e \"\$STAGE/$folder\" ]; then mv $dst/$folder \"\$STAGE/$folder\"; fi; ")
+                    append("if [ -f \"\$BAK/.$folder.absent\" ]; then rm -f \"\$BAK/.$folder.absent\"; ")
+                    append("elif [ ! -e $dst/$folder ] && [ ! -L $dst/$folder ]; then mv \"\$BAK/$folder\" $dst/$folder; fi; fi; ")
+                }
+                append("rmdir \"\$BAK\"; else rm -rf \"\$BAK\"; fi; rm -rf \"\$STAGE\"; fi; ")
+            }
+            append("}; trap cleanup EXIT; ")
+            for ((index, location) in locations.withIndex()) {
+                val (dst, suffix) = location
+                val source = "$src$suffix"
+                append("if [ -d $source/databases ] || [ -d $source/shared_prefs ]; then ")
+                append("[ -d $dst ] || exit 3; OWNER=\$(stat -c '%u:%g' $dst); [ -n \"\$OWNER\" ] || exit 4; ")
+                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
+                append("mkdir -m 700 \"\$STAGE\"; mkdir -m 700 \"\$BAK\" || { rmdir \"\$STAGE\"; exit 4; }; ")
+                append("READY$index=1; FOUND=1; ")
+                for (folder in launcherFolders) {
+                    append("if [ -d $source/$folder ]; then cp -RP $source/$folder \"\$STAGE/$folder\"; ")
+                    append("chown -R \"\$OWNER\" \"\$STAGE/$folder\"; fi; ")
+                }
+                append("fi; ")
+            }
+            append("[ \"\$FOUND\" = 1 ] || exit 5; am force-stop --user 0 $pkg; ")
+            for ((index, location) in locations.withIndex()) {
+                val dst = location.first
+                append("if [ \"\$READY$index\" = 1 ]; then ")
+                append("STAGE=$dst/.cb_launcher_stage_\$\$; BAK=$dst/.cb_launcher_bak_\$\$; ")
+                for (folder in launcherFolders) {
+                    append("if [ -d \"\$STAGE/$folder\" ]; then ")
+                    append("if [ -e $dst/$folder ] || [ -L $dst/$folder ]; then mv $dst/$folder \"\$BAK/$folder\"; ")
+                    append("else touch \"\$BAK/.$folder.absent\"; fi; mv \"\$STAGE/$folder\" $dst/$folder; ")
+                    append("(find $dst/$folder -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true); fi; ")
+                }
+                append("fi; ")
+            }
+            append("COMMITTED=1")
         }
 
         /**

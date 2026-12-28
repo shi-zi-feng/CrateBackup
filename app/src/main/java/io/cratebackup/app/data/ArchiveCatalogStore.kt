@@ -354,7 +354,7 @@ class ArchiveCatalogStore(private val indexFile: File) {
         }
 
         /**
-         * 从 JSON 数组文本反序列化归档记录列表，并为旧索引中的扩展归档补回照片或视频类型标记。
+         * 在内存中解析 JSON 归档索引，兼容旧版媒体类型和 CDC 底层路径，无文件 I/O，非法 JSON 向上抛出。
          *
          * @param rawJson 原始 JSON 文本。
          * @return 成功解析的 [ArchiveRecord] 列表；旧版媒体归档按保留元信息归入扩展数据。
@@ -370,7 +370,10 @@ class ArchiveCatalogStore(private val indexFile: File) {
                 val versionName = obj.optString("versionName", "1.0")
                 val userLabel = obj.optString("userLabel", "主空间").ifBlank { "主空间" }
                 val includesApk = obj.optBoolean("includesApk", true)
-                val archivePath = obj.optString("archivePath", "")
+                // 旧版 CLI 曾把 CDC 快照保存为底层路径，转换回挂载路径以免普通进程误剪枝。
+                val archivePath = RootStoragePathResolver.catalogPath(
+                    obj.optString("archivePath", ""), obj.optBoolean("isCdcSnapshot", false)
+                )
                 if (id.isBlank() || packageName.isBlank() || archivePath.isBlank()) continue
 
                 val mode = runCatching {

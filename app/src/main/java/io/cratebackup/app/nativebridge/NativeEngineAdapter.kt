@@ -227,6 +227,7 @@ data class BenchmarkSuiteReport(
  * @property cancelled 是否因取消中止。
  * @property snapshotPath 生成的快照清单 `.json` 路径。
  * @property snapshotId 快照唯一标识。
+ * @property snapshotBlake3 快照 JSON 的实际摘要，旧引擎未返回时为空。
  * @property totalLogicalBytes 原始逻辑总字节数。
  * @property newChunkBytes 本次新写入去重仓的压缩块字节数。
  * @property dedupSavedBytes 通过跨版本/跨应用复用块节省的字节数。
@@ -241,6 +242,7 @@ data class CdcSnapshotResult(
     val cancelled: Boolean = false,
     val snapshotPath: String = "",
     val snapshotId: String = "",
+    val snapshotBlake3: String = "",
     val totalLogicalBytes: Long = 0L,
     val newChunkBytes: Long = 0L,
     val dedupSavedBytes: Long = 0L,
@@ -946,7 +948,7 @@ object RustJsonResultParser {
     }
 
     /**
-     * 解析 `nativeCdcCreateSnapshot` 返回的 JSON 字符串。
+     * 在当前线程解析 JNI 或 CLI 的快照结果，兼容缺少摘要的旧版本，格式错误返回失败对象。
      *
      * @param rawJson 原始 JSON 文本。
      * @return 解析后的 [CdcSnapshotResult]。
@@ -959,6 +961,7 @@ object RustJsonResultParser {
                 cancelled = json.optBoolean("cancelled", false),
                 snapshotPath = json.optString("snapshotPath", ""),
                 snapshotId = json.optString("snapshotId", ""),
+                snapshotBlake3 = json.optString("snapshotBlake3", ""),
                 totalLogicalBytes = json.optLong("totalLogicalBytes", 0L),
                 newChunkBytes = json.optLong("newChunkBytes", 0L),
                 dedupSavedBytes = json.optLong("dedupSavedBytes", 0L),
