@@ -1647,7 +1647,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
              */
             suspend fun finalizeVerificationPersistence(): Pair<List<ArchiveRecord>, Throwable?> {
                 val cleanupStates = staleDiskVerifyingIds
-                    .filterNot { it in completedStates }
+                    // 显式按归档 ID 查键，避免将已完成的校验结果重置为未知。
+                    .filterNot { completedStates.containsKey(it) }
                     .associateWith { VerifyState.UNKNOWN }
                 val flushResult = batchPersister.finishAndFlushAll(cleanupStates)
                 val persistError = flushResult.error ?: batchPersister.currentError()
