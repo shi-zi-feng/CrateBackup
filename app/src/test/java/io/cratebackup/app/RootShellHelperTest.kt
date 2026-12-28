@@ -402,6 +402,26 @@ class RootShellHelperTest {
     }
 
     /**
+     * 验证打包前用于目标用户的强停和进程核对。确认失败按打包结果报告，防止系统进程仍在写入时继续读私有数据。
+     * @return 无返回值。同步检查命令与失败结果，断言失败由 JUnit 报告。
+     */
+    @Test
+    fun stopBeforeRootBackupChecksTargetProfileAndReportsFailure() {
+        val script = RootShellHelper.buildStopBeforeRootBackupScript(999, "com.tencent.mm")
+        val stop = script.indexOf("am force-stop --user 999 'com.tencent.mm' >/dev/null 2>&1 || break")
+        val inspect = script.indexOf("ps -A -w -o UID,ARGS")
+        val response = script.indexOf("""@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止""")
+        assertTrue(stop >= 0 && inspect > stop && response > inspect)
+        assertTrue(script.contains("if (int(\$1 / 100000) != user) next"))
+        assertTrue(script.contains("\$2 == pkg || index(\$2, pkg \":\") == 1"))
+        assertTrue(script.contains("stat -c %u -- '/data/user/999/com.tencent.mm'"))
+        assertTrue(script.contains("stat -c %u -- '/data/user_de/999/com.tencent.mm'"))
+        assertTrue(script.contains("uid > 0 && \$1 == uid && index(\$2, pkg \".\") == 1"))
+        assertTrue(script.contains("for attempt in 1 2 3; do"))
+        assertTrue(script.indexOf("exit 0", startIndex = response) > response)
+    }
+
+    /**
      * 按顺序检查实际应用阶段的命令，防止提交和回滚子脚本中重复的函数定义掩盖应用阶段漏掉的步骤。
      *
      * @param script 兼容入口生成的完整事务脚本。

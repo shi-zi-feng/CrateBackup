@@ -843,6 +843,10 @@ class BackupPipelineRepository(
                 return@withContext SingleBackupOutcome(error = "Root 打包工具不可用，无法写入当前备份目录")
             }
             val callerUid = if (rootCliExec != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
+            val appToStopBeforePacking = app.takeIf {
+                prepared.useRootDirectCli &&
+                    (prepared.includesPrivateData || prepared.includesDeviceEncryptedData || prepared.includesExternalData)
+            }
 
             if (settings.cdcDedupeEnabled && !encrypted) {
                 // JNI 与 Root CLI 分属不同进程，在启动前取得同一把锁，直至快照登记完成。
@@ -867,7 +871,8 @@ class BackupPipelineRepository(
                         cancelFlagFile = cancelFlagFile,
                         chownTargets = emptyList(),
                         callerUid = callerUid,
-                        callback = callback
+                        callback = callback,
+                        appToStop = appToStopBeforePacking
                     )
                     if (rawJson == null) {
                         return@withContext if (cancelFlagFile.exists()) {
@@ -933,7 +938,8 @@ class BackupPipelineRepository(
                         cancelFlagFile = cancelFlagFile,
                         chownTargets = listOf(outputFile.absolutePath, indexOutputFile.absolutePath),
                         callerUid = callerUid,
-                        callback = callback
+                        callback = callback,
+                        appToStop = appToStopBeforePacking
                     )
                     if (rawJson == null) {
                         return@withContext if (cancelFlagFile.exists()) {
@@ -995,7 +1001,8 @@ class BackupPipelineRepository(
                         cancelFlagFile = cancelFlagFile,
                         chownTargets = listOf(outputFile.absolutePath),
                         callerUid = callerUid,
-                        callback = callback
+                        callback = callback,
+                        appToStop = appToStopBeforePacking
                     )
                     if (rawJson == null) {
                         return@withContext if (cancelFlagFile.exists()) {
@@ -2548,7 +2555,8 @@ class BackupPipelineRepository(
      * @param includeExtensions 可选目录递归扩展名白名单（小写、不含前导点号；显式单文件不受限制）。
      * @param excludeDirs 可选目录递归排除路径列表（支持相对路径或归档内完整路径前缀）。
      * @param archivePrefix 可选归档条目统一路径前缀。
-     * @return CLI 输出的结果 JSON；失败或中断时返回 `null`。
+     * @param appToStop 直读取数前要停止的目标应用，仅使用包名及所属用户。
+     * @return CLI 结果或停进程失败的 JSON；Root 执行异常或中断时返回 `null`。
      */
     private suspend fun runDirectRootCliBackup(
         cliExecutable: File,
@@ -2569,7 +2577,8 @@ class BackupPipelineRepository(
         callback: BackupProgressCallback,
         includeExtensions: List<String> = emptyList(),
         excludeDirs: List<String> = emptyList(),
-        archivePrefix: String? = null
+        archivePrefix: String? = null,
+        appToStop: AppItem? = null
     ): String? {
         stagingRoot.mkdirs()
         val requestFile = File(
@@ -2610,6 +2619,7 @@ class BackupPipelineRepository(
                 chownTargets = chownTargets,
                 callerUid = callerUid,
                 cancelCheck = { cancelFlagFile.exists() },
+                appToStop = appToStop,
                 onProgress = { chunk, total, bytes, totalBytes, speed ->
                     callback.onProgress(chunk, total, bytes, totalBytes, speed)
                 }

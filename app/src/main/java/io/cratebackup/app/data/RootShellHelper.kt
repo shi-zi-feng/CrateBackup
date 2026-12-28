@@ -5,6 +5,7 @@ import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.util.Log
 import io.cratebackup.app.BuildConfig
+import io.cratebackup.app.domain.AppItem
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -83,7 +84,7 @@ data class BatchedRootStageResult(
  *
  * 负责通过 `su` 执行带超时保护的特权操作：
  * - 检测当前设备是否具备 `uid=0` 权限，并枚举所有 Android 用户空间（主空间、MIUI/HyperOS 999 分身、工作空间 10 等）；
- * - 备份前执行 `am force-stop --user <uid> <pkg>` 落盘 SQLite WAL/SHM 与 `shared_prefs`；
+ * - 备份前通过 `am force-stop --user <userId> <pkg>` 减少并发写入，直读时核对目标用户的进程状态；
  * - 分别暂存 CE（`/data/user/<uid>/<pkg>`）、DE（`/data/user_de/<uid>/<pkg>`）与外部 `/data/media/<uid>/Android/{data,obb,media}/<pkg>`；
  * - 采集已授予运行时权限与（仅限明文 XML 的）SSAID，绝不触碰或破坏 Android 12+ ABX 二进制 XML；
  * - 还原时按目标 `<uid>` 安装 Base+Split APK、恢复 CE/DE/外部数据、按 `stat -c '%u:%g'` 修复属主与 SELinux 上下文并重新授予权限。
@@ -346,15 +347,16 @@ open class RootShellHelper {
 
     /**
      * 以 `uid=0`（`su --mount-master`）直接启动 Rust 原生零暂存打包 CLI，
-     * 实时解析 `@@PROGRESS:` 进度行并在落盘后将目标文件属主归还给调用方应用。
+     * 读取实时进度并归还输出属主。直读应用数据时，在同一个 Root Shell 内先确认指定用户的应用进程已停止。
      *
      * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
      * @param requestJsonFile 包含打包参数的临时 UTF-8 JSON 文件。
      * @param chownTargets 仅包含本次普通归档及索引，CDC 仓库传空列表。
      * @param callerUid 调用方应用进程 UID。
      * @param cancelCheck 可选取消检测回调。
+     * @param appToStop 需要停止的目标应用。仅写入 Root 目标或打包扩展数据时为空。
      * @param onProgress 实时进度回调（参数依次为 `chunkIndex, totalChunks, bytesProcessed, totalBytes, speedBytesPerSec`）。
-     * @return Rust CLI 输出的 `@@RESULT:` 原始 JSON 字符串；失败或未输出时返回 `null`。
+     * @return `@@RESULT:` 中的 JSON。停进程失败返回业务错误，Shell 异常退出或缺少结果时返回空值。
      */
     open suspend fun runRootNativeBackupCli(
         cliExecutablePath: String,
@@ -362,8 +364,10 @@ open class RootShellHelper {
         chownTargets: List<String>,
         callerUid: Int,
         cancelCheck: (() -> Boolean)? = null,
+        appToStop: AppItem? = null,
         onProgress: ((Int, Int, Long, Long, Long) -> Unit)? = null
     ): String? {
+        if (cancelCheck?.invoke() == true) return null
         // 仅向这一条 CLI 命令传递整数额度，不修改应用、su 服务或其他批次的全局环境。
         val prefix = currentCoroutineContext()[NativeThreadBudget]?.let { budget ->
             val threads = budget.threads.coerceIn(1, 8)
@@ -371,7 +375,8 @@ open class RootShellHelper {
             val compression = if (threads <= 2) 0 else threads - rayon
             "RAYON_NUM_THREADS=$rayon CRATEBACKUP_ZSTD_THREADS=$compression "
         }.orEmpty()
-        val script = prefix + buildRootNativeBackupCliScript(
+        val stopScript = appToStop?.let { buildStopBeforeRootBackupScript(it.userId, it.packageName) }.orEmpty()
+        val script = stopScript + prefix + buildRootNativeBackupCliScript(
             cliExecutablePath = cliExecutablePath,
             requestJsonPath = requestJsonFile.absolutePath,
             chownTargets = chownTargets,
@@ -1830,6 +1835,47 @@ open class RootShellHelper {
                 }
                 append("pm install-commit \"\$SESSION\"")
             }
+        }
+
+        /**
+         * 生成原生打包前执行的停进程脚本。限制在目标 Android 用户，识别主进程、冒号子进程及同 UID 的点号子进程。
+         * 在早期目录探测之后执行，利用同一个 Root Shell 缩短强停与首次文件读取之间的间隔。
+         *
+         * @param userId 目标 Android 用户号，使用进程 UID 的用户区间核对。
+         * @param packageName 目标应用的合法包名。
+         * @return 同步构建的脚本文本。强停或进程复核失败时输出业务错误并终止脚本，非法参数抛出异常。
+         */
+        internal fun buildStopBeforeRootBackupScript(userId: Int, packageName: String): String {
+            require(userId >= 0 && isValidPackageName(packageName)) { "备份目标应用无效" }
+            val qPackage = quoteShellArg(packageName)
+            val qCe = quoteShellArg("/data/user/$userId/$packageName")
+            val qDe = quoteShellArg("/data/user_de/$userId/$packageName")
+            val qFailure = quoteShellArg(
+                """@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止，请检查 Root 授权后重试"}"""
+            )
+            // 部分系统会重新拉起子进程。进程仍可见时有限重试，进程表不可读时中止打包。
+            return $$"""
+                app_uid=$(stat -c %u -- $$qCe 2>/dev/null || stat -c %u -- $$qDe 2>/dev/null) || app_uid=
+                stopped=0
+                for attempt in 1 2 3; do
+                    am force-stop --user $$userId $$qPackage >/dev/null 2>&1 || break
+                    processes=$(ps -A -w -o UID,ARGS 2>/dev/null) || break
+                    printf '%s\n' "$processes" | awk -v user=$$userId -v pkg=$$qPackage -v uid="$app_uid" '
+                        $1 ~ /^[0-9]+$/ {
+                            seen=1
+                            if (int($1 / 100000) != user) next
+                            if ($2 == pkg || index($2, pkg ":") == 1) active=1
+                            if (uid > 0 && $1 == uid && index($2, pkg ".") == 1) active=1
+                        }
+                        END { if (!seen || active) exit 1 }
+                    ' && { stopped=1; break; }
+                    sleep 0.1
+                done
+                if [ "$stopped" != 1 ]; then
+                    printf '%s\n' $$qFailure
+                    exit 0
+                fi
+            """.trimIndent() + "\n"
         }
 
         /**
