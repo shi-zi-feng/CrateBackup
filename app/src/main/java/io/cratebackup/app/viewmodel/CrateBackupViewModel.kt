@@ -18,6 +18,7 @@ import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.BackupSelectionStore
 import io.cratebackup.app.data.DualTrackBackupScheduler
 import io.cratebackup.app.data.BatchConcurrency
+import io.cratebackup.app.data.RestoreBatchScheduler
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
@@ -63,7 +64,7 @@ import io.cratebackup.app.domain.OobeModePermissionCheck
 import io.cratebackup.app.domain.QrPairingPayload
 import io.cratebackup.app.domain.RestoreScope
 import io.cratebackup.app.domain.RestoreStage
-import io.cratebackup.app.domain.RestoreUiState
+import io.cratebackup.app.domain.isMediaArchive
 import io.cratebackup.app.domain.ScheduleBackupConfig
 import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyStage
@@ -89,6 +90,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -199,8 +201,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private var backupJob: Job? = null
     private var currentCancelFlagFile: File? = null
     private var currentBackupCancelRequested: java.util.concurrent.atomic.AtomicBoolean? = null
+    /** 单项及批量还原的共同生命周期，含全部子任务退出后的清理阶段。 */
     private var batchRestoreJob: Job? = null
+    /** JNI 和 Root 子进程共享本批独有的取消文件。 */
     private var currentRestoreCancelFlagFile: File? = null
+    /** 主线程发出一次停止信号，等待仓库和领取归档的工作协程均可读取。 */
+    private var restoreStop: CompletableDeferred<Unit>? = null
+    /** 主线程持有当前聚合器引用，取消时保留已完成项目。 */
+    private var restoreProgress: RestoreBatchProgress? = null
+    /** 写入标记与最终清理串联，禁止删除后重新生成。 */
+    private var restoreCancelWriter: Job? = null
     private var appsScanJob: Job? = null
     private var archivesRefreshJob: Job? = null
     private var dataSizeJob: Job? = null
@@ -362,27 +372,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun checkRootStatus() {
         viewModelScope.launch { verifyOobeModePermission() }
-    }
-
-    /**
-     * 在恢复协程启动后复核实际授权，避免 ColorOS 收回权限后仍按缓存状态进入解包流程。
-     * @return 授权有效时返回真，否则同步结束进度页并显示失败原因，取消异常交给调用者。
-     */
-    private suspend fun checkRestorePermission(): Boolean {
-        if (verifyOobeModePermission().isAllowed) return true
-        val message = "Root 授权已失效，已停止恢复"
-        _uiState.update { state ->
-            state.copy(
-                restoreState = state.restoreState.copy(
-                    isRunning = false,
-                    isEngineFinished = true,
-                    stage = RestoreStage.FAILED,
-                    message = message
-                ),
-                toastMessage = message
-            )
-        }
-        return false
     }
 
     /**
@@ -2067,276 +2056,117 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 启动当前还原批次内已勾选归档的满速批量还原任务。
-     *
-     * 按顺序解包并执行 Root 还原，实时推送当前归档及完成情况，
-     * `failedIds`、`bytesRestored`、`totalBytes`。SMS 归档要求调用方已通过系统默认短信应用角色确认，服务在 IO 协程中写入 Provider，
-     * 并将短信恢复结果并入最终状态；全部结束后标记 `isEngineFinished = true` 以供前端决定是否跳过追赶动画。
-     *
-     * @param passphraseOverride 可选本次临时覆盖解密口令（为空时回落设置中的默认口令；严禁记录日志）。
-     * @param fileRestoreTarget 本批次文件归档另选的 SAF 目录，留空时尝试原目录。
+     * 固定本次选择及顺序，按归档 ID 去重后交给共用恢复入口，同包分身不会被合并。
+     * @param passphraseOverride 仅本次使用的口令，空值回落设置中的默认值。
+     * @param fileRestoreTarget 文件归档另选的 SAF 目标，留空时尝试原目录。
      */
     fun startBatchRestore(passphraseOverride: String? = null, fileRestoreTarget: Uri? = null) {
         val snapshot = _uiState.value
-        if (snapshot.restoreState.isRunning || snapshot.restoreState.stage == RestoreStage.RESTORING) return
-
         val session = snapshot.backupSessions.firstOrNull { it.sessionId == snapshot.activeRestoreSessionId }
-        val targetArchives = session?.archives?.filter { it.id in snapshot.selectedRestoreIds }.orEmpty()
-        if (targetArchives.isEmpty()) {
-            _uiState.update { it.copy(toastMessage = "请先选择至少一个待还原的归档") }
+        val archives = session?.archives.orEmpty().filter { it.id in snapshot.selectedRestoreIds }.distinctBy { it.id }
+        launchRestore(archives, passphraseOverride, fileRestoreTarget)
+    }
+
+    /**
+     * 在主线程固定本批配置并同步置位，实际校验、解包及事务在仓库的 IO 协程执行。
+     * @param archives 按归档 ID 去重的队列，空队列仅提示。
+     * @param passphraseOverride 可选临时解密口令，不持久化。
+     * @param fileRestoreTarget 可选的文件恢复 SAF 目录。
+     * @return 启动后立即返回；权限失效、异常与协作取消均在子任务收尾后发布结果。
+     */
+    private fun launchRestore(archives: List<ArchiveRecord>, passphraseOverride: String?, fileRestoreTarget: Uri?) {
+        val snapshot = _uiState.value
+        if (batchRestoreJob?.isActive == true || snapshot.restoreState.isRunning) return
+        val settings = snapshot.settings
+        val passphrase = passphraseOverride?.takeIf { it.isNotEmpty() }
+            ?: settings.defaultPassphrase.takeIf { it.isNotEmpty() }
+        val problem = when {
+            archives.isEmpty() -> "请先选择至少一个待还原的归档"
+            archives.any { it.encrypted } && passphrase.isNullOrEmpty() -> "所选归档包含加密纸箱，请输入解密口令后再恢复"
+            !snapshot.rootAvailable -> "当前未检测到 Root 权限，无法执行还原"
+            else -> null
+        }
+        if (problem != null) {
+            _uiState.update { it.copy(toastMessage = problem) }
             return
         }
 
-        val effectivePassphrase = passphraseOverride?.takeIf { it.isNotEmpty() }
-            ?: snapshot.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-
-        if (targetArchives.any { it.encrypted } && effectivePassphrase.isNullOrEmpty()) {
-            _uiState.update { it.copy(toastMessage = "所选归档包含加密纸箱，请输入解密口令后再恢复") }
-            return
+        val application = getApplication<Application>()
+        val cancelFlag = File(application.cacheDir, "restore_${System.nanoTime()}.flag")
+        val stop = CompletableDeferred<Unit>()
+        val progress = RestoreBatchProgress(archives) { restore ->
+            _uiState.update { it.copy(restoreState = restore) }
         }
-
-        val activeMode = BackupMode.ROOT
-        if (!snapshot.rootAvailable) {
-            _uiState.update { it.copy(toastMessage = "当前未检测到 Root 权限，无法执行 Root 批量还原") }
-            return
-        }
-
-        val cancelDir = File(getApplication<Application>().cacheDir, "cratebackup_cancel").apply {
-            if (!exists()) mkdirs()
-        }
-        val cancelFlag = File(cancelDir, "restore_batch_cancel_${System.currentTimeMillis()}.flag")
         currentRestoreCancelFlagFile = cancelFlag
-
-        val totalBytes = targetArchives.sumOf { it.archiveSizeBytes.coerceAtLeast(0L) }
-        val totalCount = targetArchives.size
-        val showMediaThumbs = snapshot.settings.showMediaThumbnailsInAnimation
-        // 解包前先为所有扩展数据归档预填专属 4×4 色阵（优先使用归档记录已保存的色阵，否则回落专属默认配色）。
-        val initialRestoreFrames = targetArchives
-            .filter { it.isExtendedData && it.extendedDataType != null }
-            .associate { archive ->
-                val extType = archive.extendedDataType!!
-                val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
-                val grid = archive.iconPixelGrid.takeIf { it.size == 16 } ?: spec.defaultPixelGrid
-                archive.id to listOf(
-                    ExtendedVisualFrame(
-                        pixelGrid = grid,
-                        blurredBitmap = null,
-                        isVideo = spec.isVideo,
-                        sourceLabel = spec.badgeLabel
-                    )
-                )
-            }
-
-        // 同步置位运行态，防止双击在协程启动前触发并发批量还原。
-        _uiState.update { state ->
-            state.copy(
-                restoreState = RestoreUiState(
-                    stage = RestoreStage.RESTORING,
-                    isRunning = true,
-                    targetArchiveId = targetArchives.firstOrNull()?.id,
-                    currentArchive = targetArchives.firstOrNull(),
-                    currentIndex = 1,
-                    totalCount = totalCount,
-                    progressFraction = 0f,
-                    message = "正在准备批量还原（共 $totalCount 项）...",
-                    bytesRestored = 0L,
-                    totalBytes = totalBytes,
-                    isEngineFinished = false,
-                    extendedVisualFrames = initialRestoreFrames
-                )
-            )
-        }
-
+        restoreStop = stop
+        restoreProgress = progress
+        progress.start()
         batchRestoreJob = viewModelScope.launch {
-            val completedIds = LinkedHashSet<String>()
-            val failedIds = LinkedHashMap<String, String>()
-            val fileRestoreMessages = ArrayList<String>()
-            val smsRestoreMessages = ArrayList<String>()
-            val liveRestoreFrames = ConcurrentHashMap<String, List<ExtendedVisualFrame>>(initialRestoreFrames)
-            var bytesRestored = 0L
-            var cancelled = false
-
+            var error: String? = null
             try {
-                if (!checkRestorePermission()) return@launch
-                for ((idx, archive) in targetArchives.withIndex()) {
-                    if (cancelFlag.exists()) {
-                        cancelled = true
-                        break
-                    }
-
-                    _uiState.update { state ->
-                        state.copy(
-                            restoreState = RestoreUiState(
-                                stage = RestoreStage.RESTORING,
-                                isRunning = true,
-                                targetArchiveId = archive.id,
-                                currentArchive = archive,
-                                currentIndex = idx + 1,
-                                totalCount = totalCount,
-                                progressFraction = idx.toFloat() / totalCount.toFloat(),
-                                message = "正在拆箱恢复 ${archive.appName} (${idx + 1}/$totalCount)...",
-                                completedIds = completedIds.toSet(),
-                                failedIds = failedIds.toMap(),
-                                bytesRestored = bytesRestored,
-                                totalBytes = totalBytes,
-                                isEngineFinished = false,
-                                extendedVisualFrames = liveRestoreFrames.toMap()
-                            )
-                        )
-                    }
-
-                    val mediaExtType = archive.extendedDataType?.takeIf {
-                        archive.isExtendedData && (
-                            it == ExtendedDataType.PHOTOS ||
-                                it == ExtendedDataType.VIDEOS ||
-                                it == ExtendedDataType.PHOTOS_VIDEOS
-                            )
-                    }
-                    val outcome = pipelineRepository.restoreArchive(
-                        archive = archive,
-                        activeMode = activeMode,
-                        passphrase = effectivePassphrase,
-                        externalCancelFlag = cancelFlag,
+                if (!verifyOobeModePermission().isAllowed) {
+                    error = "Root 授权已失效，已停止恢复"
+                } else if (!stop.isCompleted) {
+                    pipelineRepository.restoreBatch(
+                        scheduler = RestoreBatchScheduler(application, settings),
+                        archives = archives,
+                        passphrase = passphrase,
+                        cancelFlag = cancelFlag,
+                        stop = stop,
                         fileRestoreTarget = fileRestoreTarget,
-                        onExtendedMediaExtracted = if (showMediaThumbs && mediaExtType != null) {
-                            { extractedDir ->
-                                // 归档解压出媒体文件后立即在内存中零落盘采样模糊缩略图帧并实时推入解包舞台。
-                                val sampledFrames = ExtendedAnimationVisualProvider.sampleExtractedDirectoryFrames(
-                                    extractedDir = extractedDir,
-                                    type = mediaExtType,
+                        onMedia = { archive, directory ->
+                            val type = archive.extendedDataType
+                            if (settings.showMediaThumbnailsInAnimation && settings.workshop.mode != WorkshopMode.OFF &&
+                                type != null && archive.isMediaArchive() && !stop.isCompleted
+                            ) {
+                                val frames = ExtendedAnimationVisualProvider.sampleExtractedDirectoryFrames(
+                                    extractedDir = directory,
+                                    type = type,
                                     showThumbnails = true
                                 )
-                                liveRestoreFrames[archive.id] = sampledFrames
-                                _uiState.update { state ->
-                                    if (!state.restoreState.isRunning) {
-                                        state
-                                    } else {
-                                        state.copy(
-                                            restoreState = state.restoreState.copy(
-                                                extendedVisualFrames = liveRestoreFrames.toMap()
-                                            )
-                                        )
-                                    }
-                                }
+                                progress.preview(archive.id, frames)
                             }
-                        } else {
-                            null
                         },
-                        onProgress = { itemProgress, msg ->
-                            val overall = ((idx + itemProgress.coerceIn(0f, 1f)) / totalCount.toFloat()).coerceIn(0f, 1f)
-                            val approxBytes = (bytesRestored + (archive.archiveSizeBytes * itemProgress).toLong())
-                                .coerceAtMost(totalBytes)
-                            _uiState.update { state ->
-                                state.copy(
-                                    restoreState = state.restoreState.copy(
-                                        stage = RestoreStage.RESTORING,
-                                        isRunning = true,
-                                        targetArchiveId = archive.id,
-                                        currentArchive = archive,
-                                        currentIndex = idx + 1,
-                                        totalCount = totalCount,
-                                        progressFraction = overall,
-                                        message = msg,
-                                        bytesRestored = approxBytes,
-                                        totalBytes = totalBytes,
-                                        isEngineFinished = false,
-                                        extendedVisualFrames = liveRestoreFrames.toMap()
-                                    )
-                                )
-                            }
-                        }
-                    )
-
-                    if (cancelFlag.exists()) {
-                        cancelled = true
-                        break
-                    } else if (outcome.success) {
-                        completedIds.add(archive.id)
-                        bytesRestored += archive.archiveSizeBytes.coerceAtLeast(0L)
-                        if (archive.extendedDataType == ExtendedDataType.FILES && outcome.message.isNotBlank()) {
-                            fileRestoreMessages.add(outcome.message)
-                        }
-                        if (archive.extendedDataType == ExtendedDataType.SMS && outcome.message.isNotBlank()) {
-                            smsRestoreMessages.add(outcome.message)
-                        }
-                    } else {
-                        failedIds[archive.id] = outcome.message
-                    }
-                }
-
-                val finalStage = when {
-                    cancelled -> RestoreStage.FAILED
-                    completedIds.isEmpty() && failedIds.isNotEmpty() -> RestoreStage.FAILED
-                    else -> RestoreStage.SUCCESS
-                }
-                val fileRestoreSuffix = if (fileRestoreMessages.isNotEmpty()) {
-                    " · ${fileRestoreMessages.joinToString("；")}"
-                } else {
-                    ""
-                }
-                val smsRestoreSuffix = if (smsRestoreMessages.isNotEmpty()) {
-                    " · ${smsRestoreMessages.joinToString("；")}"
-                } else {
-                    ""
-                }
-                val finalMessage = when {
-                    cancelled -> "已取消批量还原（已完成 ${completedIds.size}/$totalCount）"
-                    totalCount == 1 && fileRestoreMessages.size == 1 -> fileRestoreMessages.first()
-                    totalCount == 1 && smsRestoreMessages.size == 1 -> smsRestoreMessages.first()
-                    failedIds.isEmpty() -> "全部 ${completedIds.size} 项归档已还原完成（${formatByteSize(bytesRestored)}）$fileRestoreSuffix$smsRestoreSuffix"
-                    completedIds.isEmpty() -> "批量还原失败：${failedIds.values.firstOrNull() ?: "请检查权限"}"
-                    else -> "还原完成 ${completedIds.size} 个，失败 ${failedIds.size} 个$fileRestoreSuffix$smsRestoreSuffix"
-                }
-
-                _uiState.update { state ->
-                    state.copy(
-                        restoreState = RestoreUiState(
-                            stage = finalStage,
-                            isRunning = false,
-                            targetArchiveId = null,
-                            currentArchive = null,
-                            currentIndex = totalCount,
-                            totalCount = totalCount,
-                            progressFraction = if (finalStage == RestoreStage.SUCCESS) 1f else state.restoreState.progressFraction,
-                            message = finalMessage,
-                            completedIds = completedIds.toSet(),
-                            failedIds = failedIds.toMap(),
-                            bytesRestored = bytesRestored,
-                            totalBytes = totalBytes,
-                            isEngineFinished = true
-                        ),
-                        toastMessage = finalMessage
+                        onProgress = progress::update,
+                        onResult = progress::complete
                     )
                 }
+            } catch (cancelled: CancellationException) {
+                if (!isActive) throw cancelled
+                error = "恢复被中断，请检查已完成的项目"
+            } catch (_: Exception) {
+                error = "恢复未能完成，请检查 Root 授权、归档和可用空间"
             } finally {
-                liveRestoreFrames.clear()
+                // 先解除取消入口再等写入者退出，杜绝清理后迟到的取消文件影响下一批。
+                restoreStop = null
+                restoreProgress = null
+                currentRestoreCancelFlagFile = null
+                val writer = restoreCancelWriter
+                restoreCancelWriter = null
                 withContext(NonCancellable + Dispatchers.IO) {
-                    cancelFlag.delete()
-                }
-                if (currentRestoreCancelFlagFile == cancelFlag) {
-                    currentRestoreCancelFlagFile = null
+                    writer?.join()
+                    runCatching { cancelFlag.delete() }
                 }
             }
+            val result = progress.finish(error)
+            _uiState.update { it.copy(restoreState = result, toastMessage = result.message) }
         }
     }
 
     /**
-     * 协作式取消正在进行的批量还原任务。
+     * 在主线程立即停止派发并通知等待仓库的协程，IO 线程再写入原生引擎共享的标记。
+     * 等待已启动的事务提交或回滚，不强制终止执行文件切换的 Root 进程。
      */
     fun cancelBatchRestore() {
         val flag = currentRestoreCancelFlagFile ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                flag.parentFile?.mkdirs()
+        if (restoreStop?.complete(Unit) != true) return
+        restoreProgress?.cancelling()
+        restoreCancelWriter = viewModelScope.launch(Dispatchers.IO) {
+            try {
                 flag.writeText("cancel", Charsets.UTF_8)
+            } catch (_: Exception) {
+                _uiState.update { it.copy(toastMessage = "已停止派发，取消标记写入失败，正在等待在途恢复结束") }
             }
-        }
-        _uiState.update { state ->
-            state.copy(
-                restoreState = state.restoreState.copy(
-                    message = "正在取消批量还原..."
-                )
-            )
         }
     }
 
@@ -2417,136 +2247,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @param passphrase 可选解密口令（严禁输出到日志）。
      */
     fun restoreArchive(archive: ArchiveRecord, passphrase: String? = null) {
-        if (_uiState.value.restoreState.isRunning || _uiState.value.restoreState.stage == RestoreStage.RESTORING) return
-
-        val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
-            ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
-
-        if (archive.encrypted && effectivePassphrase.isNullOrEmpty()) {
-            _uiState.update { it.copy(toastMessage = "该归档已加密，请输入解密口令后再还原") }
-            return
-        }
-
-        val activeMode = BackupMode.ROOT
-        if (!_uiState.value.rootAvailable) {
-            _uiState.update { it.copy(toastMessage = "当前未检测到 Root 权限，无法执行 Root 还原") }
-            return
-        }
-
-        val showMediaThumbs = _uiState.value.settings.showMediaThumbnailsInAnimation
-        val extType = archive.extendedDataType
-        val initialFrames = if (archive.isExtendedData && extType != null) {
-            val spec = ExtendedAnimationVisualProvider.visualSpec(extType)
-            val grid = archive.iconPixelGrid.takeIf { it.size == 16 } ?: spec.defaultPixelGrid
-            mapOf(
-                archive.id to listOf(
-                    ExtendedVisualFrame(
-                        pixelGrid = grid,
-                        blurredBitmap = null,
-                        isVideo = spec.isVideo,
-                        sourceLabel = spec.badgeLabel
-                    )
-                )
-            )
-        } else {
-            emptyMap()
-        }
-
-        // 同步置位还原运行态，与 startBatchRestore 共享互斥守卫，防止双击并发启动还原任务。
-        _uiState.update {
-            it.copy(
-                restoreState = RestoreUiState(
-                    stage = RestoreStage.RESTORING,
-                    isRunning = true,
-                    targetArchiveId = archive.id,
-                    currentArchive = archive,
-                    currentIndex = 1,
-                    totalCount = 1,
-                    progressFraction = 0.02f,
-                    message = "正在准备还原 ${archive.appName} (${archive.userLabel})...",
-                    bytesRestored = 0L,
-                    totalBytes = archive.archiveSizeBytes,
-                    isEngineFinished = false,
-                    extendedVisualFrames = initialFrames
-                )
-            )
-        }
-
-        viewModelScope.launch {
-            if (!checkRestorePermission()) return@launch
-            val mediaExtType = extType?.takeIf {
-                archive.isExtendedData && (
-                    it == ExtendedDataType.PHOTOS ||
-                        it == ExtendedDataType.VIDEOS ||
-                        it == ExtendedDataType.PHOTOS_VIDEOS
-                    )
-            }
-            val outcome = pipelineRepository.restoreArchive(
-                archive = archive,
-                activeMode = activeMode,
-                passphrase = effectivePassphrase,
-                onExtendedMediaExtracted = if (showMediaThumbs && mediaExtType != null) {
-                    { extractedDir ->
-                        val sampledFrames = ExtendedAnimationVisualProvider.sampleExtractedDirectoryFrames(
-                            extractedDir = extractedDir,
-                            type = mediaExtType,
-                            showThumbnails = true
-                        )
-                        _uiState.update { state ->
-                            if (!state.restoreState.isRunning) {
-                                state
-                            } else {
-                                state.copy(
-                                    restoreState = state.restoreState.copy(
-                                        extendedVisualFrames = state.restoreState.extendedVisualFrames +
-                                            (archive.id to sampledFrames)
-                                    )
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    null
-                },
-                onProgress = { progress, message ->
-                    _uiState.update { state ->
-                        state.copy(
-                            restoreState = state.restoreState.copy(
-                                stage = RestoreStage.RESTORING,
-                                isRunning = true,
-                                targetArchiveId = archive.id,
-                                currentArchive = archive,
-                                progressFraction = progress,
-                                message = message,
-                                bytesRestored = (archive.archiveSizeBytes * progress).toLong(),
-                                totalBytes = archive.archiveSizeBytes
-                            )
-                        )
-                    }
-                }
-            )
-
-            _uiState.update { state ->
-                state.copy(
-                    restoreState = RestoreUiState(
-                        stage = if (outcome.success) RestoreStage.SUCCESS else RestoreStage.FAILED,
-                        isRunning = false,
-                        targetArchiveId = archive.id,
-                        currentArchive = archive,
-                        currentIndex = 1,
-                        totalCount = 1,
-                        progressFraction = if (outcome.success) 1f else state.restoreState.progressFraction,
-                        message = outcome.message,
-                        completedIds = if (outcome.success) setOf(archive.id) else emptySet(),
-                        failedIds = if (outcome.success) emptyMap() else mapOf(archive.id to outcome.message),
-                        bytesRestored = if (outcome.success) archive.archiveSizeBytes else 0L,
-                        totalBytes = archive.archiveSizeBytes,
-                        isEngineFinished = true
-                    ),
-                    toastMessage = outcome.message
-                )
-            }
-        }
+        launchRestore(listOf(archive), passphrase, null)
     }
 
     /**

@@ -1015,22 +1015,25 @@ data class BackupFailureRecord(
 /**
  * 纸箱仓库单条及批量还原任务的界面状态。
  *
- * 支持驱动前端独立的逆向“拆箱还原”连续动画队列与“后台已全部恢复·跳过动画”交互。
+ * 以本批归档快照和各自真实进度驱动多工位拆箱，任务完成顺序不影响归档身份。
  *
  * @property stage 当前还原阶段。
  * @property isRunning 后台还原引擎是否仍在运行。
  * @property targetArchiveId 正在还原或最近一次还原的目标归档 ID。
  * @property currentArchive 当前后台正在解包/还原的归档记录。
- * @property currentIndex 当前已处理到的第几个应用（1-based，空闲时为 0）。
+ * @property currentIndex 已领取的任务数，终态仅包含已取得结果的任务。
  * @property totalCount 本次批量还原选中的归档总数。
  * @property progressFraction 总体或当前归档的还原进度比例（0.0f..1.0f）。
  * @property message 面向用户的还原状态说明。
  * @property completedIds 本批次已成功还原的归档 ID 集合。
  * @property failedIds 本批次还原失败的归档 ID 到错误原因的映射。
- * @property bytesRestored 本批次累计已还原的归档字节数。
+ * @property bytesRestored 已成功还原的归档大小之和，不计入失败和正在解包的项目。
  * @property totalBytes 本批次选中归档的总字节数。
  * @property isEngineFinished 后台还原引擎是否已全部结束（用于提示前端可跳过剩余追赶动画）。
- * @property extendedVisualFrames 归档 ID（`archive.id`）到解包期间实时采样模糊缩略图帧列表的映射（全内存，任务结束后释放）。
+ * @property extendedVisualFrames 归档 ID 到解包期间采样的预览帧列表，任务结束后释放。
+ * @property batchArchives 启动时的有序归档列表，不因仓库刷新改变正在展示的队列。
+ * @property activeFractions 按归档 ID 记录实时进度，只包含正在运行的项。
+ * @property isCancelling 是否已停止派发并等待正在执行的事务收尾。
  */
 data class RestoreUiState(
     val stage: RestoreStage = RestoreStage.IDLE,
@@ -1046,5 +1049,8 @@ data class RestoreUiState(
     val bytesRestored: Long = 0L,
     val totalBytes: Long = 0L,
     val isEngineFinished: Boolean = false,
-    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap()
+    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap(),
+    val batchArchives: List<ArchiveRecord> = emptyList(),
+    val activeFractions: Map<String, Float> = emptyMap(),
+    val isCancelling: Boolean = false
 )
