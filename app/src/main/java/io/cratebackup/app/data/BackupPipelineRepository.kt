@@ -283,26 +283,6 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 多线程并发备份下用于生成全局唯一暂存目录、请求文件与防冲突归档后缀的原子自增序号。
-     */
-    private val uniqueSequence = AtomicLong(0L)
-
-    /**
-     * 单调递增毫秒时间戳生成器，避免高并发场景下同一毫秒内产生重复的 [ArchiveRecord.id]。
-     */
-    private val monotonicTimestampMs = AtomicLong(0L)
-
-    /**
-     * 保护输出目录创建与并发输出归档路径预占集合的互斥锁，防止多线程同时写入同一 `.cbak` 文件。
-     */
-    private val fileAllocationLock = Any()
-
-    /**
-     * 当前正在写入中的输出归档绝对路径集合（受 [fileAllocationLock] 保护），用于消除并发同名冲突。
-     */
-    private val activeOutputPaths = HashSet<String>()
-
-    /**
      * 线程安全地确保目标目录存在。
      *
      * @param dir 待确保存在的目录对象。
@@ -2316,6 +2296,26 @@ class BackupPipelineRepository(
 
         /** 同一应用进程的前台与 Worker 实例共用，避免回收尚未提交快照引用的新块。 */
         private val cdcMutex = Mutex()
+
+        /**
+         * 多线程并发备份下用于生成全局唯一暂存目录、请求文件与防冲突归档后缀的原子自增序号。
+         */
+        private val uniqueSequence = AtomicLong(0L)
+
+        /**
+         * 单调递增毫秒时间戳生成器，避免高并发场景下同一毫秒内产生重复的 [ArchiveRecord.id]。
+         */
+        private val monotonicTimestampMs = AtomicLong(0L)
+
+        /**
+         * 保护输出目录创建与并发输出归档路径预占集合的互斥锁，防止多线程同时写入同一 `.cbak` 文件。
+         */
+        private val fileAllocationLock = Any()
+
+        /**
+         * 当前正在写入中的输出归档绝对路径集合（受 [fileAllocationLock] 保护），用于消除并发同名冲突。
+         */
+        private val activeOutputPaths = HashSet<String>()
 
         /**
          * 将原生校验结果转为可持久化的状态及脱敏文案，不回显摘要、原始错误或路径。

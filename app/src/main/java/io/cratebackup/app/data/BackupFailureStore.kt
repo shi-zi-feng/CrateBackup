@@ -25,8 +25,11 @@ import org.json.JSONObject
  * @property indexFile 失败索引 JSON 文件路径（通常位于 `filesDir/cratebackup_failures.json`）。
  */
 class BackupFailureStore(private val indexFile: File) {
-    /** 保护索引文件读-改-写临界区的协程互斥锁。 */
-    private val mutex = Mutex()
+    /** 前台与定时任务共用同一失败索引，跨实例串行执行读改写。 */
+    private companion object {
+        /** 仅保护索引访问，不阻塞应用采集和压缩。 */
+        val mutex = Mutex()
+    }
 
     /**
      * 读取全部已持久化的备份失败记录（按创建时间倒序排列）。

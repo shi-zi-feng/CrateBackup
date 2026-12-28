@@ -701,6 +701,7 @@ data class FtpConfig(
  * @property completedPackages 本批次已成功打包的应用唯一键（`appKey`）集合。
  * @property failedPackages 本批次打包失败的应用唯一键（`appKey`）到错误原因的映射。
  * @property extendedVisualFrames 扩展数据项唯一键（如 `"0:ext.photos"`）到实时采样模糊缩略图帧列表的映射（全内存，任务结束后释放）。
+ * @property activeFractions 本批正在打包的各应用实际进度，按应用唯一键索引。
  */
 data class ActiveBackupState(
     val isRunning: Boolean = false,
@@ -718,7 +719,8 @@ data class ActiveBackupState(
     val statusMessage: String = "",
     val completedPackages: Set<String> = emptySet(),
     val failedPackages: Map<String, String> = emptyMap(),
-    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap()
+    val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap(),
+    val activeFractions: Map<String, Float> = emptyMap()
 )
 
 /**

@@ -54,7 +54,7 @@ data class VerificationUiState(
  * @property availableUsers 当前设备检测到的 Android 用户空间列表（`userId` 到中文空间标签的映射）。
  * @property activeBackup 正在执行的批量打包流水线状态与 2.5D 动画驱动数据。
  * @property activeBackupMainKey 双轨并发打包期间主线大应用轨道当前活跃项唯一键（与快车道严格分离，避免状态抖动）。
- * @property activeBackupFastTrackKeys 双轨并发打包期间快车道 3 路线程池中当前活跃的小应用唯一键集合。
+ * @property activeBackupFastTrackKeys 与主线同时打包的应用唯一键集合。
  * @property extendedEstimatedSizes 本次打包前异步估算得到的扩展数据体积映射（字节，用于总计体积展示兜底）。
  * @property archives 纸箱仓库中的所有归档记录（按创建时间倒序）。
  * @property backupSessions 按备份批次聚合的历史备份会话列表（按最新时间倒序）。

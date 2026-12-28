@@ -15,6 +15,7 @@ import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.BackupSelectionStore
 import io.cratebackup.app.data.DualTrackBackupScheduler
+import io.cratebackup.app.data.BatchConcurrency
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.LanDiscoveryManager
@@ -129,7 +130,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private val safMirrorHelper = SafMirrorHelper(application)
     private val lanDiscoveryManager = LanDiscoveryManager(application, nativeEngine)
     private val lanPinStore = LanPinStore(application)
-    private val dualTrackScheduler = DualTrackBackupScheduler()
     private val pipelineRepository = BackupPipelineRepository(
         workCacheDir = File(application.cacheDir, "cratebackup_work"),
         nativeEngine = nativeEngine,
@@ -1092,11 +1092,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     syncBatchProgress()
                 }
 
-                // 双轨并发调度：>= 100MB 大应用主线单协程顺序打包，< 100MB 小应用独立 3 线程池并发推进。
+                // 每批冻结用户并发设置，调度器在领取新任务前复核系统压力。
                 if (enrichedApps.isNotEmpty() && !isCancelRequested()) {
                     val lastProgressUiEmitNanos = AtomicLong(0L)
                     val uiEmitIntervalNanos = 40_000_000L
-                    val dualTrackResult = dualTrackScheduler.execute(
+                    val dualTrackResult = DualTrackBackupScheduler(
+                        policy = BatchConcurrency(getApplication<Application>(), settings)
+                    ).execute(
                         apps = enrichedApps,
                         cancelCheck = { isCancelRequested() },
                         onProgress = { progressSnapshot ->
@@ -1138,7 +1140,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             )
                             _uiState.update { state ->
                                 val prevActive = state.activeBackup
-                                // 严格分离主线大应用与快车道小应用活跃状态，避免 4 路并发工作线程互相覆写 currentApp 与 chunkIndex。
+                                // 主线负责展示切片动画，其他应用的进度分别显示在队列卡片。
                                 val resolvedCurrentApp = when {
                                     primaryMainApp != null -> primaryMainApp
                                     prevActive.currentApp != null &&
@@ -1163,6 +1165,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 }
                                 val mergedStatus = if (cancellingNow) {
                                     "正在安全取消并清理临时文件..."
+                                } else if (activeCount > 1) {
+                                    "正在同时备份 $activeCount 个应用 · 已完成 $finishedCount/$totalItemsCount"
                                 } else {
                                     val candidateMsg = primaryMainState?.statusMessage?.takeIf { it.isNotBlank() }
                                         ?: latestState?.statusMessage?.takeIf { it.isNotBlank() }
@@ -1193,6 +1197,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                         completedPackages = completedSnapshot,
                                         failedPackages = failedSnapshot,
                                         statusMessage = mergedStatus,
+                                        activeFractions = progressSnapshot.fractions,
                                         extendedVisualFrames = prevActive.extendedVisualFrames
                                     ),
                                     activeBackupMainKey = progressSnapshot.activeMainTrackKey,
@@ -1260,6 +1265,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             activeBackup = state.activeBackup.copy(
                                 currentIndex = terminalItems.coerceAtMost(totalItemsCount),
                                 completedPackages = completed.toSet(),
+                                activeFractions = emptyMap(),
                                 failedPackages = failed.toMap(),
                                 batchProgressFraction = maxOf(
                                     state.activeBackup.batchProgressFraction,

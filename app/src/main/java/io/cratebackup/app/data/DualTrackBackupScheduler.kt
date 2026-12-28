@@ -28,12 +28,12 @@ import kotlinx.coroutines.isActive
  */
 enum class BackupTrack(val label: String) {
     /**
-     * 主线大应用轨道：处理预估体积 `>= 100 MB` 的大型应用，严格单路顺序执行以独占大 I/O 与压缩内存带宽。
+     * 主线突出显示一个正在打包的大应用，其他任务独立上报各自进度。
      */
     MAIN_LARGE("主线大应用轨道"),
 
     /**
-     * 快车道小应用轨道：处理预估体积 `< 100 MB` 的轻量应用，由独立 3 路固定线程池并发打包并与主线同时推进。
+     * 并发轨道显示小应用，以及启用动态调度时同时运行的其他大应用。
      */
     FAST_SMALL("快车道小应用轨道")
 }
@@ -61,7 +61,7 @@ data class DualTrackSplit(
  * @property failedKeys 打包失败的应用唯一键（`appKey`）到失败原因的映射快照。
  * @property activeKeys 当前正在运行的应用唯一键总集合（主线正在运行项 + 快车道并发运行项）。
  * @property activeMainTrackKey 当前主线轨道正在打包的大应用唯一键；空闲时为 `null`。
- * @property activeFastTrackKeys 当前快车道线程池中正在并发打包的小应用唯一键集合。
+ * @property activeFastTrackKeys 除主线外同时打包的应用唯一键集合。
  * @property overallProgressFraction 整批次汇总进度比例（`0.0f..1.0f`），由已终态项与各活跃项实时进度共同计算。
  * @property latestApp 触发本次进度更新的应用项（若有）。
  * @property latestTrack 触发本次进度更新的所属轨道（若有）。
@@ -72,6 +72,7 @@ data class DualTrackSplit(
  * @property totalSpeedBytesPerSec 当前所有在途工作线程的汇总瞬时速率（字节/秒）。
  * @property inFlightBytesProcessed 当前所有在途应用累计已处理的字节数估算。
  * @property inFlightTotalBytes 当前所有在途应用累计待处理的总字节数估算。
+ * @property fractions 当前活跃应用各自的单调进度，锁内复制后用于队列展示。
  */
 data class DualTrackProgressSnapshot(
     val totalApps: Int,
@@ -89,7 +90,8 @@ data class DualTrackProgressSnapshot(
     val activeMainState: ActiveBackupState? = null,
     val totalSpeedBytesPerSec: Long = 0L,
     val inFlightBytesProcessed: Long = 0L,
-    val inFlightTotalBytes: Long = 0L
+    val inFlightTotalBytes: Long = 0L,
+    val fractions: Map<String, Float> = emptyMap()
 )
 
 /**
@@ -118,13 +120,10 @@ data class DualTrackBatchResult(
 /**
  * 大小应用双轨并发备份调度器。
  *
- * 核心调度策略：
- * - 以 [smallAppThresholdBytes]（默认 100 MB）将待备份应用自动分流为两条并行推进的轨道：
- *   1. **主线轨道（大应用 `>= 100 MB`）**：单协程严格顺序执行，独占大 I/O 与高内存压缩带宽，避免多个大应用互抢 I/O 或引发 OOM。
- *   2. **快车道线程池（小应用 `< 100 MB`）**：使用独立固定大小线程池（默认 3 路并发）并行执行打包，与大应用主线同时推进。
- * - 两条轨道共享取消信号（外部 [cancelCheck] 与协程取消联动）；单个应用抛异常或返回错误均严格隔离，不影响其余任务继续完成。
- * - 所有进度、活跃键集合、已完成与失败映射均在内部锁保护下原子更新，并在锁外派发不可变 [DualTrackProgressSnapshot] 回调避免死锁。
- * - 独立固定线程池在 `finally` 中保证关闭，避免后台线程泄漏。
+ * 生产入口传入 [policy] 在动态并发额度内领取任务，主线仅用于突出显示首个活跃大应用。
+ * 省略策略的调用保留原双轨分流规则。各路共享取消信号，进度快照在状态锁内复制后顺序派发。
+ *
+ * @property policy 批次并发策略，传空时使用固定大小的双轨队列。
  *
  * @property smallAppThresholdBytes 大小应用分流阈值（字节），默认 `100 MiB`。
  * @property smallAppConcurrency 快车道并发线程数，默认 `3`。
@@ -135,7 +134,8 @@ class DualTrackBackupScheduler(
     private val smallAppThresholdBytes: Long = SMALL_APP_THRESHOLD_BYTES,
     private val smallAppConcurrency: Int = DEFAULT_SMALL_APP_CONCURRENCY,
     private val mainTrackDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val progressEmitIntervalMs: Long = DEFAULT_PROGRESS_EMIT_INTERVAL_MS
+    private val progressEmitIntervalMs: Long = DEFAULT_PROGRESS_EMIT_INTERVAL_MS,
+    private val policy: BatchConcurrency? = null
 ) {
     init {
         require(smallAppThresholdBytes > 0L) { "大小应用分流阈值必须大于 0 字节" }
@@ -144,12 +144,8 @@ class DualTrackBackupScheduler(
     }
 
     /**
-     * 启动双轨并发调度，同时推进主线大应用顺序队列与快车道小应用固定线程池。
-     *
-     * 线程与取消契约：
-     * - 主线轨道在 [mainTrackDispatcher] 上严格串行执行，任何时刻最多运行 1 个大应用。
-     * - 快车道轨道在本次调用创建的独立固定线程池（最多 [smallAppConcurrency] 个守护线程）上并发执行，
-     *   并在方法返回或异常退出时的 `finally` 块中释放线程池与调度器。
+     * 调度应用打包并隔离进度回调。当提供策略时，任务在 IO 协程上按设备负载动态领取；
+     * 固定双轨模式下主线顺序执行，附加线程池在批次结束或取消时关闭。
      * - 当 [cancelCheck] 返回 `true`、任一任务返回 `cancelled = true` 或外层协程取消时，两条轨道不再领取新任务。
      * - 单个应用在 [taskRunner] 中抛出的非取消异常会被捕获并记录为该应用失败，不会中断同轨或另一轨道的其余应用。
      *
@@ -194,6 +190,8 @@ class DualTrackBackupScheduler(
 
         val sharedCancelled = AtomicBoolean(cancelCheck())
         val stateLock = Any()
+        // 多路进度在状态锁外串行派发，防止旧快照晚到导致已完成的卡片重新亮起。
+        val dispatchLock = Any()
         val completedKeys = LinkedHashSet<String>()
         val failedKeys = LinkedHashMap<String, String>()
         val records = ArrayList<ArchiveRecord>()
@@ -238,11 +236,11 @@ class DualTrackBackupScheduler(
             latestTrack: BackupTrack?,
             latestState: ActiveBackupState?,
             forceEmit: Boolean = true
-        ) {
+        ): Unit = synchronized(dispatchLock) dispatch@{
             val snapshot = synchronized(stateLock) {
                 val nowNanos = System.nanoTime()
                 if (!forceEmit && emitIntervalNanos > 0L && (nowNanos - lastThrottledEmitNanos) < emitIntervalNanos) {
-                    return
+                    return@dispatch
                 }
                 lastThrottledEmitNanos = nowNanos
 
@@ -286,7 +284,8 @@ class DualTrackBackupScheduler(
                     activeMainState = activeMainState,
                     totalSpeedBytesPerSec = speedSum,
                     inFlightBytesProcessed = bytesSum,
-                    inFlightTotalBytes = totalsSum
+                    inFlightTotalBytes = totalsSum,
+                    fractions = inProgressFractions.toMap()
                 )
             }
             onProgress(snapshot)
@@ -295,7 +294,7 @@ class DualTrackBackupScheduler(
         /**
          * 执行单个应用的完整生命周期：登记活跃态、运行打包体、隔离异常、落账终态并通知进度。
          */
-        suspend fun runSingleTask(app: AppItem, track: BackupTrack) {
+        suspend fun runSingleTask(app: AppItem, preferred: BackupTrack) {
             // 在进入活跃态前再次复核取消信号，避免并发队列刚取出任务瞬间取消已生效仍启动新打包。
             if (isCancelledNow() || !currentCoroutineContext().isActive) {
                 sharedCancelled.set(true)
@@ -304,8 +303,11 @@ class DualTrackBackupScheduler(
             val key = app.appKey
             val itemIndex = appIndexByKey[key] ?: 1
 
-            synchronized(stateLock) {
-                if (track == BackupTrack.MAIN_LARGE) {
+            val track = synchronized(stateLock) {
+                val chosen = if (preferred == BackupTrack.MAIN_LARGE && activeMainKey == null) {
+                    BackupTrack.MAIN_LARGE
+                } else BackupTrack.FAST_SMALL
+                if (chosen == BackupTrack.MAIN_LARGE) {
                     activeMainKey = key
                     activeMainApp = app
                     activeMainState = null
@@ -316,6 +318,7 @@ class DualTrackBackupScheduler(
                 inProgressSpeeds[key] = 0L
                 inProgressBytes[key] = 0L
                 inProgressTotals[key] = resolveAppTotalSizeBytes(app)
+                chosen
             }
             emitSnapshot(latestApp = app, latestTrack = track, latestState = null, forceEmit = true)
 
@@ -403,52 +406,64 @@ class DualTrackBackupScheduler(
             }
         }
 
-        val fastWorkerCount = minOf(smallAppConcurrency, split.smallApps.size)
-        val fastTrackExecutor: ExecutorService? = if (fastWorkerCount > 0) {
-            createFastTrackExecutor(fastWorkerCount)
+        if (policy != null) {
+            policy.execute(
+                items = apps,
+                key = { it.appKey },
+                bytes = { resolveAppTotalSizeBytes(it) },
+                cancelled = { isCancelledNow() }
+            ) { app ->
+                val large = resolveAppTotalSizeBytes(app) >= smallAppThresholdBytes
+                runSingleTask(app, if (large) BackupTrack.MAIN_LARGE else BackupTrack.FAST_SMALL)
+            }
         } else {
-            null
-        }
-        val fastTrackDispatcher = fastTrackExecutor?.asCoroutineDispatcher()
+            val fastWorkerCount = minOf(smallAppConcurrency, split.smallApps.size)
+            val fastTrackExecutor: ExecutorService? = if (fastWorkerCount > 0) {
+                createFastTrackExecutor(fastWorkerCount)
+            } else {
+                null
+            }
+            val fastTrackDispatcher = fastTrackExecutor?.asCoroutineDispatcher()
 
-        try {
-            coroutineScope {
-                val mainTrackJob = async(mainTrackDispatcher) {
-                    for (app in split.largeApps) {
-                        if (isCancelledNow() || !isActive) {
-                            sharedCancelled.set(true)
-                            break
+            try {
+                coroutineScope {
+                    val mainTrackJob = async(mainTrackDispatcher) {
+                        for (app in split.largeApps) {
+                            if (isCancelledNow() || !isActive) {
+                                sharedCancelled.set(true)
+                                break
+                            }
+                            runSingleTask(app, BackupTrack.MAIN_LARGE)
                         }
-                        runSingleTask(app, BackupTrack.MAIN_LARGE)
                     }
-                }
 
-                val fastTrackJob = async {
-                    if (fastTrackDispatcher == null || split.smallApps.isEmpty()) return@async
-                    // 使用无锁并发队列供固定数量 worker 拉取，确保严格不超过 smallAppConcurrency 路并发。
-                    val smallQueue = ConcurrentLinkedQueue(split.smallApps)
-                    val workers = List(fastWorkerCount) {
-                        async(fastTrackDispatcher) {
-                            while (true) {
-                                if (isCancelledNow() || !isActive) {
-                                    sharedCancelled.set(true)
-                                    break
+                    val fastTrackJob = async {
+                        if (fastTrackDispatcher == null || split.smallApps.isEmpty()) return@async
+                        // 使用无锁并发队列供固定数量 worker 拉取，确保严格不超过 smallAppConcurrency 路并发。
+                        val smallQueue = ConcurrentLinkedQueue(split.smallApps)
+                        val workers = List(fastWorkerCount) {
+                            async(fastTrackDispatcher) {
+                                while (true) {
+                                    if (isCancelledNow() || !isActive) {
+                                        sharedCancelled.set(true)
+                                        break
+                                    }
+                                    val nextApp = smallQueue.poll() ?: break
+                                    runSingleTask(nextApp, BackupTrack.FAST_SMALL)
                                 }
-                                val nextApp = smallQueue.poll() ?: break
-                                runSingleTask(nextApp, BackupTrack.FAST_SMALL)
                             }
                         }
+                        workers.awaitAll()
                     }
-                    workers.awaitAll()
-                }
 
-                mainTrackJob.await()
-                fastTrackJob.await()
+                    mainTrackJob.await()
+                    fastTrackJob.await()
+                }
+            } finally {
+                // 无论正常完成、取消还是异常，均确保独立固定线程池被及时关闭回收。
+                runCatching { fastTrackDispatcher?.close() }
+                runCatching { fastTrackExecutor?.shutdownNow() }
             }
-        } finally {
-            // 无论正常完成、取消还是异常，均确保独立固定线程池被及时关闭回收。
-            runCatching { fastTrackDispatcher?.close() }
-            runCatching { fastTrackExecutor?.shutdownNow() }
         }
 
         return synchronized(stateLock) {

@@ -12,6 +12,8 @@ import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
+import io.cratebackup.app.data.BatchConcurrency
+import io.cratebackup.app.data.DualTrackBackupScheduler
 import io.cratebackup.app.data.InstalledAppScanner
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.RootStoragePathResolver
@@ -40,7 +42,7 @@ import kotlinx.coroutines.flow.first
  * 1. 校验触发条件：若非强制执行（[ScheduleBackupManager.INPUT_FORCE_RUN]），则检查定时开关与夜间时段（`00:00..05:59`）；
  * 2. 尝试通过 [setForeground] 提升为 `dataSync` 前台任务以绕过 WorkManager 10 分钟限制（Android 12+ 后台受限时安全降级）；
  * 3. 确定目标应用集合：优先对历史已备份应用执行增量更新，若仓库为空则备份全部第三方用户应用；
- * 4. 确认 Root 与加密凭据可用后，由 [BackupPipelineRepository] 逐个执行增量打包；
+ * 4. 校验 Root 与加密凭据，按前台共用的设备并发额度执行增量打包。
  * 5. 全部目标完成才允许清理，保护锁定记录及所有保留版本依赖的增量链；
  *    在仓库索引与磁盘快照一致时允许回收孤立数据块；
  * 6. 在 `finally` 中释放临时取消标记、刷新桌面小组件统计并恢复后台守护通知文案。
@@ -146,70 +148,66 @@ class ScheduledBackupWorker(
                 null
             }
 
-            val completed = LinkedHashSet<String>()
-            val failed = LinkedHashMap<String, String>()
-            val failedNames = ArrayList<String>()
-
-            for ((idx, app) in targetApps.withIndex()) {
-                if (isStopped) {
-                    runCatching { cancelFlagFile.createNewFile() }
-                    Log.i(TAG, "后台自动增量备份收到停止信号，提前终止于 ${idx + 1}/${targetApps.size}")
-                    break
+            val scheduler = DualTrackBackupScheduler(policy = BatchConcurrency(applicationContext, effectiveSettings))
+            val result = scheduler.execute(
+                apps = targetApps,
+                cancelCheck = { isStopped || cancelFlagFile.exists() },
+                onProgress = { snapshot ->
+                    // 仅任务边界刷新通知，多个原生回调不再争抢同一通知栏。
+                    if (snapshot.latestState == null && KeepAliveForegroundService.isRunning) {
+                        val done = snapshot.completedKeys.size + snapshot.failedKeys.size
+                        KeepAliveForegroundService.updateStatus(
+                            applicationContext,
+                            "后台增量备份 · 已完成 $done/${targetApps.size} · 运行中 ${snapshot.activeKeys.size}"
+                        )
+                    }
+                },
+                onItemFinished = { app, _, outcome ->
+                    if (outcome.cancelled || isStopped) {
+                        runCatching { cancelFlagFile.createNewFile() }
+                    } else if (outcome.record == null) {
+                        val safeReason = BackupFailureDetails.sanitizeFailureReason(outcome.error ?: "备份未完成")
+                        try {
+                            failureStore.upsert(
+                                BackupFailureRecord(
+                                    appKey = app.appKey,
+                                    packageName = app.packageName,
+                                    appName = app.appName,
+                                    userId = app.userId,
+                                    userLabel = app.userLabel,
+                                    sessionId = sessionId,
+                                    sessionLabel = sessionLabel,
+                                    createdAtEpochMs = System.currentTimeMillis(),
+                                    backupMode = effectiveSettings.mode,
+                                    reason = safeReason,
+                                    possibleCause = BackupFailureDetails.possibleCauseForReason(safeReason)
+                                )
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Log.w(TAG, "写入定时备份失败明细异常")
+                        }
+                    }
                 }
-                val outcome = pipelineRepository.backupSingleApp(
+            ) { app, index, _, progress ->
+                pipelineRepository.backupSingleApp(
                     app = app,
-                    index = idx + 1,
+                    index = index,
                     totalApps = targetApps.size,
                     settings = effectiveSettings,
                     effectivePassphrase = passphrase,
                     cancelFlagFile = cancelFlagFile,
-                    completedPackages = completed.toSet(),
-                    failedPackages = failed.toMap(),
+                    completedPackages = emptySet(),
+                    failedPackages = emptyMap(),
                     sessionId = sessionId,
                     sessionLabel = sessionLabel,
-                    onStateUpdate = { state ->
-                        if (KeepAliveForegroundService.isRunning && state.statusMessage.isNotBlank()) {
-                            KeepAliveForegroundService.updateStatus(
-                                applicationContext,
-                                "后台增量备份 (${idx + 1}/${targetApps.size})：${app.appName}"
-                            )
-                        }
-                    }
+                    onStateUpdate = progress
                 )
-                if (outcome.record != null) {
-                    completed.add(app.appKey)
-                } else if (outcome.cancelled || isStopped) {
-                    runCatching { cancelFlagFile.createNewFile() }
-                    break
-                } else if (!outcome.error.isNullOrBlank()) {
-                    val safeReason = BackupFailureDetails.sanitizeFailureReason(outcome.error)
-                    failed[app.appKey] = safeReason
-                    failedNames.add(app.appName)
-                    // 将单应用失败记录持久化到本地索引，写入异常仅记录日志而不中断后续应用的备份。
-                    runCatching {
-                        failureStore.upsert(
-                            BackupFailureRecord(
-                                appKey = app.appKey,
-                                packageName = app.packageName,
-                                appName = app.appName,
-                                userId = app.userId,
-                                userLabel = app.userLabel,
-                                sessionId = sessionId,
-                                sessionLabel = sessionLabel,
-                                createdAtEpochMs = System.currentTimeMillis(),
-                                backupMode = effectiveSettings.mode,
-                                reason = safeReason,
-                                possibleCause = BackupFailureDetails.possibleCauseForReason(safeReason)
-                            )
-                        )
-                    }.onFailure { err ->
-                        Log.w(TAG, "写入定时备份失败明细异常: ${err.javaClass.simpleName}")
-                    }
-                }
             }
 
-            // 部分成功的会话不能替代上一次完整会话，尤其不能触发过期基线删除。
-            if (!isStopped && failed.isEmpty() && completed.size == targetApps.size) {
+            // 等待所有工作协程退出，部分成功或取消的批次绝不触发清理。
+            if (!isStopped && !result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size) {
                 val maxRetained = settings.scheduleConfig.maxRetainedSnapshots.coerceAtLeast(1)
                 pruneExpiredUnlockedSessions(
                     catalogStore = catalogStore,
@@ -223,11 +221,9 @@ class ScheduledBackupWorker(
                 }
             }
 
-            val failedSummary = BackupFailureDetails.buildFailureSummaryText(failedNames)
-            val summarySuffix = if (failedSummary.isNotEmpty()) "（$failedSummary）" else ""
             Log.i(
                 TAG,
-                "后台自动增量备份结束：已停止=$isStopped，成功=${completed.size}，失败=${failed.size}，总目标=${targetApps.size}$summarySuffix"
+                "后台自动增量备份结束，成功 ${result.completedKeys.size}，失败 ${result.failedKeys.size}，总目标 ${targetApps.size}"
             )
             return Result.success()
         } catch (ce: CancellationException) {

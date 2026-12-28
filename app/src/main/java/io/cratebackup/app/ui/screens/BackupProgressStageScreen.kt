@@ -467,6 +467,7 @@ fun BackupProgressStageScreen(
                         visualFrames = visualFrameCache[entry.key].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
+                        progress = active.activeFractions[entry.key],
                         isLaserScanning = isPrimaryCurrent,
                         isCompleted = isDone,
                         isFailed = isFailed
@@ -669,6 +670,7 @@ fun BackupProgressStageScreen(
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
  * @param isCurrent 是否为当前视觉活跃项。
  * @param isLaserScanning 是否开启青色激光扫描光束。
+ * @param progress 正在打包的单项进度，非活跃项为空。
  * @param isCompleted 后端是否已打包完成。
  * @param isFailed 后端是否打包失败。
  */
@@ -679,6 +681,7 @@ private fun StageQueueAppCard(
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isLaserScanning: Boolean,
+    progress: Float?,
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
@@ -806,7 +809,7 @@ private fun StageQueueAppCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = entry.subLabel,
+                    text = progress?.let { "备份中 ${(it * 100).toInt()}%" } ?: entry.subLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     ),
