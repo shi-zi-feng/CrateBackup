@@ -1529,19 +1529,19 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 为指定批次启动 BLAKE3 完整性校验任务，实时驱动 2.5D X 光质检舞台 [VerifyUiState] 与兼容摘要状态。
      *
      * 启动时立即将 [CrateBackupUiState.verifyState] 置为 [VerifyStage.SCANNING] 并预填待检列表，
-     * 在本批次的目录和模式下逐项执行 IO 校验，区分内容异常和暂时无法验证，同步更新 `currentArchive`、`passedIds`、`corruptedIds`、
-     * `bytesVerified` 与 `progressFraction`；全部完成后置 `isEngineFinished = true` 并刷新仓库状态。
+     * 在受限的 IO 协程中并行校验，区分内容异常和暂时无法验证。按归档标识归并乱序回调，
+     * 全部工作协程退出后再刷新仓库状态，取消期间禁止启动下一批。
      *
-     * @param archives 本批次待校验的归档记录列表。
+     * @param records 本批次待校验的归档记录列表，按归档标识去重。
      * @param passphrase 可选解密口令（严禁输出到日志）。
      */
-    private fun startVerification(archives: List<ArchiveRecord>, passphrase: String?) {
-        if (archives.isEmpty() || verificationJob?.isActive == true) return
+    private fun startVerification(records: List<ArchiveRecord>, passphrase: String?) {
+        if (records.isEmpty() || verificationJob?.isCompleted == false) return
+        val archives = records.distinctBy { it.id }
         val effectivePassphrase = passphrase?.takeIf { it.isNotEmpty() }
             ?: _uiState.value.settings.defaultPassphrase.takeIf { it.isNotEmpty() }
         val verificationSettings = _uiState.value.settings
         val totalBytes = archives.sumOf { it.archiveSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
-        val completedBytes = AtomicLong(0L)
         val targetArchiveIds = archives.mapTo(HashSet()) { it.id }
 
         _uiState.update { state ->
@@ -1580,86 +1580,118 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             var completedCount = 0
             val passedIds = LinkedHashSet<String>()
             val corruptedIds = LinkedHashMap<String, String>()
-            try {
-                for ((idx, archive) in archives.withIndex()) {
-                    val itemBytes = archive.archiveSizeBytes.coerceAtLeast(1L)
-                    val itemProgress = AtomicLong(0L)
-                    val currentIdx = idx + 1
-                    _uiState.update { state ->
-                        state.copy(
-                            verification = state.verification.copy(
-                                currentAppName = archive.appName,
-                                statusMessage = "正在校验 " + archive.appName
-                            ),
-                            verifyState = state.verifyState.copy(
-                                stage = VerifyStage.SCANNING,
-                                isRunning = true,
-                                currentArchive = archive,
-                                currentIndex = currentIdx,
-                                message = "正在校验 ${archive.appName} ($currentIdx/${archives.size})…"
-                            )
+            val lock = Any()
+            val active = linkedMapOf<String, ArchiveRecord>()
+            val fractions = linkedMapOf<String, Float>()
+            var completedWeight = 0L
+            var lastEmit = 0L
+            var sampleTime = System.nanoTime()
+            var sampleBytes = 0L
+            var bytesRead = 0L
+            var speed = 0L
+
+            /**
+             * 调用者持有批次锁，合并工作线程上报的进度，仅在任务终态复制结果集。
+             * 原生回调中的 CDC 字节是逻辑量，整体进度仍以每个归档在批次中的权重计算。
+             *
+             * @param boundary 任务开始和结束时立即刷新，中间帧合并至约每秒二十次。
+             * @param finished 有新结果时更新通过与未通过集合，无文件访问。
+             */
+            fun publish(boundary: Boolean, finished: Boolean = false) {
+                if (!isActive) return
+                val now = System.nanoTime()
+                if (!boundary && now - lastEmit < 50_000_000L) return
+                lastEmit = now
+                val elapsed = now - sampleTime
+                if (elapsed >= 500_000_000L) {
+                    speed = ((bytesRead - sampleBytes) * 1e9 / elapsed).toLong()
+                    sampleTime = now
+                    sampleBytes = bytesRead
+                }
+                val current = active.values.firstOrNull()
+                val inFlight = active.values.sumOf { item ->
+                    (item.archiveSizeBytes.coerceAtLeast(1L) * fractions.getValue(item.id).toDouble()).toLong()
+                }
+                val verified = (completedWeight + inFlight).coerceAtMost(totalBytes)
+                val progress = if (completedCount == archives.size) 1f else
+                    (verified.toDouble() / totalBytes).toFloat().coerceIn(0f, 0.9999f)
+                val message = "已校验 $completedCount/${archives.size} · 并发 ${active.size} · 剩余 ${archives.size - completedCount}"
+                val snapshot = fractions.toMap()
+                _uiState.update { state ->
+                    state.copy(
+                        verification = state.verification.copy(
+                            currentAppName = current?.appName.orEmpty(),
+                            completedCount = completedCount,
+                            progressFraction = progress,
+                            validCount = validCount,
+                            invalidCount = invalidCount,
+                            statusMessage = message
+                        ),
+                        verifyState = state.verifyState.copy(
+                            currentArchive = current,
+                            currentIndex = (completedCount + active.size).coerceAtMost(archives.size),
+                            activeFractions = snapshot,
+                            speedBytesPerSec = if (current == null) 0L else speed,
+                            progressFraction = progress,
+                            passedIds = if (finished) passedIds.toSet() else state.verifyState.passedIds,
+                            corruptedIds = if (finished) corruptedIds.toMap() else state.verifyState.corruptedIds,
+                            bytesVerified = verified,
+                            message = message
                         )
+                    )
+                }
+            }
+
+            try {
+                BatchConcurrency(getApplication<Application>(), verificationSettings, verifying = true).execute(
+                    items = archives,
+                    key = { it.id },
+                    bytes = { it.archiveSizeBytes }
+                ) { archive ->
+                    var previousBytes = 0L
+                    synchronized(lock) {
+                        active[archive.id] = archive
+                        fractions[archive.id] = 0f
+                        publish(boundary = true)
                     }
-                    val outcome = runCatching {
-                        pipelineRepository.verifyArchive(archive, effectivePassphrase, verificationSettings) { bytesProcessed, totalArchiveBytes ->
-                            // CDC 报告解压后逻辑字节，换算回本项权重，避免单项提前占满整批进度。
-                            val ratio = bytesProcessed.toDouble() / totalArchiveBytes.coerceAtLeast(1L)
-                            val currentBytes = (itemBytes * ratio.coerceIn(0.0, 1.0)).toLong()
-                            val monotonicBytes = itemProgress.updateAndGet { previous -> maxOf(previous, currentBytes) }
-                            val verifiedNow = (completedBytes.get() + monotonicBytes).coerceAtMost(totalBytes)
-                            val overall = (verifiedNow.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
-                            val statusText = "正在校验 ${archive.appName} · ${(overall * 100).toInt()}%"
-                            _uiState.update { state ->
-                                state.copy(
-                                    verification = state.verification.copy(
-                                        progressFraction = overall,
-                                        statusMessage = statusText
-                                    ),
-                                    verifyState = state.verifyState.copy(
-                                        progressFraction = overall,
-                                        bytesVerified = verifiedNow,
-                                        message = statusText
-                                    )
-                                )
+                    val outcome = try {
+                        pipelineRepository.verifyArchive(archive, effectivePassphrase, verificationSettings) { bytes, total ->
+                            synchronized(lock) {
+                                if (archive.id in active) {
+                                    val ratio = (bytes.toDouble() / total.coerceAtLeast(1L)).toFloat().coerceIn(0f, 1f)
+                                    fractions[archive.id] = maxOf(fractions.getValue(archive.id), ratio)
+                                    bytesRead += (bytes - previousBytes).coerceAtLeast(0L)
+                                    previousBytes = maxOf(previousBytes, bytes)
+                                    publish(boundary = false)
+                                }
                             }
                         }
-                    }.getOrElse { error ->
-                        if (error is CancellationException) throw error
-                        runCatching { catalogStore.updateVerifyState(archive.id, VerifyState.UNKNOWN) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        try {
+                            catalogStore.updateVerifyState(archive.id, VerifyState.UNKNOWN)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // 索引暂时不可写时仍保留本项未能校验的结果，继续检查其余归档。
+                        }
                         BackupPipelineRepository.verificationOutcome(null, archive.isCdcSnapshot)
                     }
-                    if (outcome.verifyState == VerifyState.VALID) {
-                        validCount++
-                        passedIds.add(archive.id)
-                    } else {
-                        invalidCount++
-                        if (outcome.verifyState == VerifyState.CORRUPTED) damagedCount++
-                        corruptedIds[archive.id] = outcome.message
-                    }
-                    completedCount++
-                    completedBytes.addAndGet(itemBytes)
-                    val verifiedNow = completedBytes.get().coerceAtMost(totalBytes)
-                    val fraction = if (completedCount == archives.size) 1f else
-                        (verifiedNow.toDouble() / totalBytes).toFloat().coerceIn(0f, 1f)
-                    val stepSummary = "已校验 $completedCount / ${archives.size} 个归档"
-                    _uiState.update { state ->
-                        state.copy(
-                            verification = state.verification.copy(
-                                completedCount = completedCount,
-                                progressFraction = fraction,
-                                validCount = validCount,
-                                invalidCount = invalidCount,
-                                statusMessage = stepSummary
-                            ),
-                            verifyState = state.verifyState.copy(
-                                currentIndex = completedCount,
-                                progressFraction = fraction,
-                                passedIds = passedIds.toSet(),
-                                corruptedIds = corruptedIds.toMap(),
-                                bytesVerified = verifiedNow,
-                                message = stepSummary
-                            )
-                        )
+                    synchronized(lock) {
+                        active.remove(archive.id)
+                        fractions.remove(archive.id)
+                        if (outcome.verifyState == VerifyState.VALID) {
+                            validCount++
+                            passedIds.add(archive.id)
+                        } else {
+                            invalidCount++
+                            if (outcome.verifyState == VerifyState.CORRUPTED) damagedCount++
+                            corruptedIds[archive.id] = outcome.message
+                        }
+                        completedWeight += archive.archiveSizeBytes.coerceAtLeast(1L)
+                        completedCount++
+                        publish(boundary = true, finished = true)
                     }
                 }
                 val summary = if (invalidCount == 0) {
@@ -1708,6 +1740,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 stage = VerifyStage.CANCELLED,
                                 isRunning = false,
                                 currentArchive = null,
+                                activeFractions = emptyMap(),
+                                speedBytesPerSec = 0L,
                                 passedIds = passedIds.toSet(),
                                 corruptedIds = corruptedIds.toMap(),
                                 message = "完整性校验已取消",
@@ -1737,6 +1771,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             stage = VerifyStage.COMPLETED,
                             isRunning = false,
                             currentArchive = null,
+                            activeFractions = emptyMap(),
+                            speedBytesPerSec = 0L,
                             passedIds = passedIds.toSet(),
                             corruptedIds = corruptedIds.toMap(),
                             message = summary,
@@ -1751,27 +1787,18 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 取消当前正在进行的完整性校验任务，并将质检舞台置为已取消终态。
+     * 请求取消，保留作业引用直至所有子任务关闭文件、撤销进度并刷新索引。
+     * 主线程不等待原生读取，终态由校验协程统一发布。
      */
     fun cancelVerification() {
-        verificationJob?.cancel()
-        verificationJob = null
+        val job = verificationJob?.takeIf { it.isActive } ?: return
         _uiState.update { state ->
             state.copy(
-                verification = state.verification.copy(
-                    isRunning = false,
-                    dialogVisible = false,
-                    statusMessage = "完整性校验已取消"
-                ),
-                verifyState = state.verifyState.copy(
-                    stage = VerifyStage.CANCELLED,
-                    isRunning = false,
-                    currentArchive = null,
-                    message = "完整性校验已取消",
-                    isEngineFinished = true
-                )
+                verification = state.verification.copy(dialogVisible = false, statusMessage = "正在取消校验…"),
+                verifyState = state.verifyState.copy(message = "正在取消校验…")
             )
         }
+        job.cancel()
     }
 
     /**

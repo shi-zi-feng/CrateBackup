@@ -232,13 +232,16 @@ fun VerifyProgressStageScreen(
                     items = batchArchives,
                     key = { it.id }
                 ) { archive ->
-                    val isCurrent = !isVisuallyFinished && highlightId == archive.id
+                    val progress = verifyState.activeFractions[archive.id]
+                    val isCurrent = !isVisuallyFinished && (progress != null ||
+                        (verifyState.activeFractions.isEmpty() && highlightId == archive.id))
                     val isPassed = archive.id in verifyState.passedIds
                     val isCorrupted = archive.id in verifyState.corruptedIds
 
                     VerifyQueueCard(
                         archive = archive,
                         isCurrent = isCurrent,
+                        progress = progress,
                         isPassed = isPassed,
                         isCorrupted = isCorrupted
                     )
@@ -373,7 +376,10 @@ fun VerifyProgressStageScreen(
                     enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
                     exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
                 ) {
-                    val displayMessage = verifyState.message.ifBlank { lastNonBlankMessage }
+                    val displayMessage = verifyState.message.ifBlank { lastNonBlankMessage } +
+                        if (verifyState.isRunning && verifyState.speedBytesPerSec > 0) {
+                            " · ${formatBytes(verifyState.speedBytesPerSec)}/s"
+                        } else ""
                     val targetMessageColor = when {
                         verifyState.corruptedIds.isNotEmpty() -> MaterialTheme.colorScheme.error
                         isEngineFinished && verifyState.stage == VerifyStage.COMPLETED -> semantics.onSuccessContainer
@@ -442,6 +448,7 @@ fun VerifyProgressStageScreen(
  *
  * @param archive 归档记录元数据。
  * @param isCurrent 是否为当前正在 X 光扫描的归档。
+ * @param progress 当前归档的实际进度，非运行项为空。
  * @param isPassed 后端是否已判定校验通过。
  * @param isCorrupted 后端是否报告未通过或无法读取。
  */
@@ -449,6 +456,7 @@ fun VerifyProgressStageScreen(
 private fun VerifyQueueCard(
     archive: ArchiveRecord,
     isCurrent: Boolean,
+    progress: Float?,
     isPassed: Boolean,
     isCorrupted: Boolean
 ) {
@@ -561,6 +569,7 @@ private fun VerifyQueueCard(
                 )
                 Text(
                     text = when {
+                        progress != null -> "校验中 ${(progress * 100).toInt()}%"
                         archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"
                         else -> formatBytes(archive.archiveSizeBytes)
                     },

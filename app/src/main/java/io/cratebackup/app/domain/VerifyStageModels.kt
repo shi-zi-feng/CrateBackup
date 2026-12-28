@@ -39,6 +39,8 @@ enum class VerifyStage {
  * @property bytesVerified 本批次累计已完成校验的归档字节数。
  * @property totalBytes 本批次全部待校验归档的总字节数。
  * @property isEngineFinished 后台校验引擎是否已全部结束（用于控制「跳过动画」按钮显示）。
+ * @property activeFractions 以归档标识为键的各路校验进度，仅保留运行中的项目。
+ * @property speedBytesPerSec 各校验器每秒处理的字节总数，去重快照按逻辑字节统计。
  */
 data class VerifyUiState(
     val stage: VerifyStage = VerifyStage.IDLE,
@@ -53,7 +55,9 @@ data class VerifyUiState(
     val corruptedIds: Map<String, String> = emptyMap(),
     val bytesVerified: Long = 0L,
     val totalBytes: Long = 0L,
-    val isEngineFinished: Boolean = false
+    val isEngineFinished: Boolean = false,
+    val activeFractions: Map<String, Float> = emptyMap(),
+    val speedBytesPerSec: Long = 0L
 ) {
     /**
      * 后台已完成终态判定（通过 + 损坏）的归档总数。
