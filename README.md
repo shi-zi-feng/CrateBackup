@@ -31,7 +31,7 @@
 CrateBackup/
 ├── app/
 │   └── src/main/
-│       ├── jniLibs/                    # Rust 交叉编译产出的 arm64-v8a / armeabi-v7a .so
+│       ├── jniLibs/                    # APK 仅打包 arm64-v8a 原生库
 │       └── java/io/cratebackup/app/
 │           ├── MainActivity.kt         # Edge-to-Edge Compose 入口
 │           ├── nativebridge/           # JNI 桥接与 JSON 结果解析
@@ -49,7 +49,7 @@ CrateBackup/
 
 ### 1. 构建 Rust 原生动态库
 
-需要安装 Rust 工具链、Android NDK 以及 Android 目标平台（`aarch64-linux-android`、`armv7-linux-androideabi`）：
+APK 仅支持 `arm64-v8a`。构建原生库需要安装 Rust 工具链、Android NDK 和 `aarch64-linux-android` 目标平台。
 
 运行以下命令前，请将 NDK 中 `toolchains/llvm/prebuilt/<主机平台>/bin` 目录加入 `PATH`，供 Cargo 查找对应的 Android Clang 与 `llvm-ar`。
 
@@ -59,16 +59,11 @@ cd rust/cratebackup-core
 # 运行 Rust 单元测试（明文/加密打包还原、错误口令拒绝、篡改检测、取消清理）
 cargo test
 
-# 交叉编译 Android ABI 动态库
+# 交叉编译 ARM64 动态库和 Root 命令行工具
 cargo build --release --target aarch64-linux-android
-cargo build --release --target armv7-linux-androideabi
-cargo build --release --target x86_64-linux-android
 ```
 
-将编译生成的 `libcratebackup_core.so` 分别复制到：
-- `app/src/main/jniLibs/arm64-v8a/libcratebackup_core.so`
-- `app/src/main/jniLibs/armeabi-v7a/libcratebackup_core.so`
-- `app/src/main/jniLibs/x86_64/libcratebackup_core.so`
+将 ARM64 构建产物复制到 `app/src/main/jniLibs/arm64-v8a/`，保留 `libcratebackup_core.so` 的文件名，并将可执行文件 `cratebackup_cli` 命名为 `libcratebackup_cli.so`，以便 Android 安装时解压。
 
 ### 2. 构建 Android APK 与运行单元测试
 

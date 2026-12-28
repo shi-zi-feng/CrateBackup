@@ -19,7 +19,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            // APK 仅打包 ARM64 设备使用的原生库，依赖中其他架构的库也会一并过滤。
+            abiFilters += "arm64-v8a"
         }
     }
 
