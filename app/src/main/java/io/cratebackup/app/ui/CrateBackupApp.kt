@@ -251,13 +251,10 @@ fun CrateBackupApp(
                         uiState = uiState,
                         onUpdateThemeStyle = viewModel::updateThemeStyle,
                         onCheckRoot = viewModel::checkRootStatus,
-                        onCheckShizuku = viewModel::checkShizukuStatus,
-                        onRequestShizukuPermission = viewModel::requestShizukuPermission,
                         onVerifyModePermission = viewModel::verifyOobeModePermission,
                         onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
-                        onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
+                        onCompleteOobe = { customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
                             viewModel.completeOobe(
-                                mode = mode,
                                 customDirPath = customDirPath,
                                 treeUri = treeUri,
                                 themeStyle = themeStyle,
@@ -359,15 +356,10 @@ fun CrateBackupApp(
                                             SettingsScreen(
                                                 settings = uiState.settings,
                                                 rootAvailable = uiState.rootAvailable,
-                                                shizukuAvailable = uiState.shizukuAvailable,
-                                                shizukuGranted = uiState.shizukuGranted,
                                                 batteryOptimizationIgnored = uiState.batteryOptimizationIgnored,
                                                 onUpdateThemeStyle = viewModel::updateThemeStyle,
                                                 onUpdateShowMediaThumbnailsInAnimation = viewModel::updateShowMediaThumbnailsInAnimation,
                                                 onCheckRoot = viewModel::checkRootStatus,
-                                                onCheckShizuku = viewModel::checkShizukuStatus,
-                                                onRequestShizukuPermission = viewModel::requestShizukuPermission,
-                                                onUpdateBackupMode = viewModel::updateBackupMode,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
                                                 onUpdateEncryption = viewModel::updateEncryption,
                                                 onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,

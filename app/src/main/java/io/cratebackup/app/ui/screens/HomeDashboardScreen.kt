@@ -53,7 +53,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
-import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.ui.animation.CardboardPullToRefreshContainer
 import io.cratebackup.app.ui.animation.CartoonBoxMascot
 import io.cratebackup.app.ui.components.CartoonButton
@@ -103,7 +102,7 @@ private suspend fun queryBackupUsableSpaceBytes(
  * 清爽简洁的 CrateBackup 首页仪表盘。
  *
  * 首页不直接平铺冗长的应用列表，而是聚焦三项核心信息：
- * 1. 品牌工坊头图（含迷你卡通纸箱吉祥物与当前 Root/无Root 模式标识）。
+ * 1. 品牌工坊头图（含迷你卡通纸箱吉祥物与当前 Root 授权状态）。
  * 2. 存储与体积统计卡片（已备份总大小与归档数、可备份应用总估大小与分类统计、备份目录剩余可用空间及占比条）。
  * 3. 两大核心操作卡片：**「开始备份」**（进入竖版应用选择页）与 **「恢复备份」**（进入纸箱仓库还原页）。
  *
@@ -209,12 +208,8 @@ fun HomeDashboardScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         CartoonChip(
-                            text = when (uiState.settings.mode) {
-                                BackupMode.ROOT -> "Root 全量"
-                                BackupMode.SHIZUKU -> "Shizuku 增强"
-                                BackupMode.NON_ROOT -> "无 Root"
-                            },
-                            containerColor = if (uiState.settings.mode != BackupMode.NON_ROOT) {
+                            text = if (uiState.rootAvailable) "Root 已就绪" else "Root 未就绪",
+                            containerColor = if (uiState.rootAvailable) {
                                 CrateColors.StampGreenLight
                             } else {
                                 CrateColors.TapeAmber.copy(alpha = 0.5f)

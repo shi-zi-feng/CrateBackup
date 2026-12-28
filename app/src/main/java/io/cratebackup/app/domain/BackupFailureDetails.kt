@@ -63,7 +63,7 @@ object BackupFailureDetails {
             value.contains("no space") || value.contains("空间不足") || value.contains("enospc") ->
                 "备份目录或暂存目录空间不足，请清理空间后重试。"
             value.contains("permission") || value.contains("denied") || value.contains("权限") || value.contains("eacces") ->
-                "可能未授予 Root、Shizuku 或目录访问权限，请检查授权。"
+                "请检查 Root 授权及备份目录读写权限。"
             value.contains("password") || value.contains("passphrase") || value.contains("口令") || value.contains("decrypt") ->
                 "加密口令不正确或当前加密设置不可用，请检查口令。"
             value.contains("not found") || value.contains("no such file") || value.contains("未能采集") || value.contains("不存在") ->

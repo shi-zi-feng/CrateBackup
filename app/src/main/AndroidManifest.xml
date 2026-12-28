@@ -13,9 +13,6 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
-    <!-- 非 Root 模式下还原时调起系统安装器安装已解包的 APK -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-
     <!-- 局域网 P2P 传输、UDP/NSD 自动发现、可选 Wi-Fi Direct 直连与云端/FTP 远程备份所需网络权限 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -129,17 +126,6 @@
                 <data android:scheme="mmsto" />
             </intent-filter>
         </service>
-
-        <!-- 提供临时解包 APK 的安全内容 URI 给系统安装器 -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
 
         <!-- 预埋 adb 自动化性能压测广播接收器（仅 Debug 保留；Release 由 app/src/release/AndroidManifest.xml 移除） -->
         <receiver

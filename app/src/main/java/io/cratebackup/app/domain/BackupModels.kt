@@ -22,9 +22,7 @@ enum class AppThemeStyle(val label: String) {
 }
 
 /**
- * 备份运行模式。
- *
- * 决定 CrateBackup 在扫描、打包与还原应用时使用 Root 特权、Shizuku 增强权限还是标准无 Root 权限。
+ * 归档来源模式。新任务仅使用 Root，保留旧枚举名称供历史归档与失败记录反序列化。
  */
 enum class BackupMode {
     /**
@@ -33,12 +31,12 @@ enum class BackupMode {
     ROOT,
 
     /**
-     * Shizuku 免 Root 增强模式：无需解锁 Root 即可静默安装 Split APK 并备份外部 `Android/data` 与 `Android/obb` 目录。
+     * 历史 Shizuku 归档标记，仅用于识别旧数据。
      */
     SHIZUKU,
 
     /**
-     * 无 Root 轻享模式：备份与还原 APK、Split APK 以及可读的外部存储数据，还原时调起系统安装器。
+     * 历史普通权限归档标记，也用于兼容缺失来源的旧清单。
      */
     NON_ROOT
 }
@@ -628,7 +626,7 @@ data class AppItem(
  * 应用全局备份配置（由 DataStore Preferences 持久化）。
  *
  * @property oobeCompleted 是否已完成首次启动引导（为 `false` 时展示模式选择引导页）。
- * @property mode 当前选中的备份模式（Root 或无 Root）。
+ * @property mode 新任务固定使用 Root，与历史归档记录的来源模式分开。
  * @property backupDirPath 本地默认归档输出目录绝对路径。
  * @property backupDirTreeUri 可选的 SAF 目录树 URI。非 Root 模式用于打包完成后的镜像同步，Root 模式可解析为真实外置卷路径并直接落盘。
  * @property compressionLevel Zstandard 压缩等级档位。
@@ -646,7 +644,7 @@ data class AppItem(
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
-    val mode: BackupMode = BackupMode.NON_ROOT,
+    val mode: BackupMode = BackupMode.ROOT,
     val backupDirPath: String = "",
     val backupDirTreeUri: String? = null,
     val compressionLevel: CompressionLevel = CompressionLevel.BALANCED,

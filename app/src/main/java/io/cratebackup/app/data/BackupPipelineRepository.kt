@@ -1,11 +1,8 @@
 package io.cratebackup.app.data
 
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Process
-import androidx.core.content.FileProvider
 import io.cratebackup.app.domain.ActiveBackupState
 import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppItem
@@ -27,7 +24,6 @@ import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.note.CrossBrandNoteRestore
 import io.cratebackup.app.note.NoteMigrationException
 import io.cratebackup.app.note.NoteVendor
-import io.cratebackup.app.shizuku.ShizukuShellHelper
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -135,8 +131,8 @@ data class RestoreOutcome(
 /**
  * 核心备份、校验与还原流水线仓库。
  *
- * 统筹协调 Root（单次批处理 `su` 暂存、多用户分身、系统应用、CE/DE 双区私有数据与登录态保留）与无 Root 两种模式的文件采集、
- * 下一应用并发预热、Rust 原生引擎调用、64 分片阶段节拍推进、SAF 镜像拷贝以及系统安装器拉起，
+ * 统筹 Root 文件采集、多用户分身、系统应用、CE/DE 双区私有数据与登录态元信息，
+ * 协调应用预热、Rust 原生引擎调用与 SAF 兼容镜像，
  * 并保证所有临时目录与取消标记文件在 `finally` 中回收。
  *
  * @property workCacheDir 应用私有临时缓存目录（用于暂存与解包）。
@@ -153,7 +149,6 @@ class BackupPipelineRepository(
     private val rootShellHelper: RootShellHelper,
     private val catalogStore: ArchiveCatalogStore,
     private val safMirrorHelper: SafMirrorHelper? = null,
-    private val shizukuShellHelper: ShizukuShellHelper? = null,
     private val extendedDataBackupService: ExtendedDataBackupService? = null,
     private val apkInstallerLauncher: ((File) -> Boolean)? = null,
     private val pacing: StagePacingConfig = StagePacingConfig(),
@@ -584,22 +579,6 @@ class BackupPipelineRepository(
                     sourcePaths.add(metaDir.absolutePath)
                     archiveEntries.add("meta")
                 }
-            } else if (settings.mode == BackupMode.SHIZUKU && shizukuShellHelper != null) {
-                // Shizuku 免 Root 增强模式：采集受限的 Android/data、Android/obb 与 Android/media 目录
-                val extStage = shizukuShellHelper.stageExternalAndroidDirs(app.packageName, stagingRoot)
-                if (extStage.hasData) {
-                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
-                    archiveEntries.add("external_data")
-                }
-                if (extStage.hasObb) {
-                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
-                    archiveEntries.add("external_obb")
-                }
-                if (extStage.hasMedia) {
-                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
-                    archiveEntries.add("external_media")
-                }
-                includesExternalData = extStage.hasAny
             } else {
                 val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
                 if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
@@ -2091,24 +2070,6 @@ class BackupPipelineRepository(
                     success = true,
                     message = "${archive.appName} (${archive.userLabel}) 应用与数据已还原完成"
                 )
-            } else if (activeMode == BackupMode.SHIZUKU && shizukuShellHelper != null) {
-                if (includesApk && apkFiles.isNotEmpty()) {
-                    onProgress(0.70f, "正在静默安装 ${archive.appName}...")
-                    val installed = shizukuShellHelper.installApksSilently(apkFiles)
-                    if (!installed) {
-                        return@withContext RestoreOutcome(
-                            success = false,
-                            message = "Shizuku 静默安装失败，请检查 Shizuku 授权状态"
-                        )
-                    }
-                }
-                onProgress(0.88f, "正在恢复外部应用数据...")
-                shizukuShellHelper.restoreExternalAndroidDirs(archive.packageName, restoreDir)
-                onProgress(1f, "应用与外部数据已还原完成")
-                RestoreOutcome(
-                    success = true,
-                    message = "${archive.appName} 已通过 Shizuku 静默还原完成"
-                )
             } else {
                 val baseApk = apkFiles.firstOrNull()
                     ?: return@withContext RestoreOutcome(
@@ -2431,28 +2392,6 @@ class BackupPipelineRepository(
          * Rust Root 零暂存直读 CLI 在 `nativeLibraryDir` 中的固定文件名。
          */
         const val ROOT_CLI_BIN_NAME: String = "libcratebackup_cli.so"
-
-        /**
-         * 构造非 Root 模式下通过 [FileProvider] 拉起系统 APK 安装器的标准启动器。
-         *
-         * @param context 应用上下文。
-         * @return 接收解包 APK 文件并返回是否成功启动安装器的函数。
-         */
-        fun createSystemApkInstaller(context: Context): (File) -> Boolean = { apkFile ->
-            try {
-                val authority = "${context.packageName}.fileprovider"
-                val contentUri = FileProvider.getUriForFile(context, authority, apkFile)
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(contentUri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(installIntent)
-                true
-            } catch (_: Throwable) {
-                false
-            }
-        }
     }
 }
 

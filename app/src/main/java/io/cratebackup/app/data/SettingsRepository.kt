@@ -70,22 +70,19 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * 完成首次启动引导（OOBE），持久化用户选择的模式、可选主题风格与备份目录。
-     *
-     * @param mode 用户选定的备份模式（Root 或无 Root）。
+     * 完成 Root 授权引导，在调用方协程中通过 DataStore 一次保存主题与目录，写入失败向上传播。
      * @param customDirPath 可选自定义本地路径；为空时保留默认路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
      * @param themeStyle 可选界面主题风格；非空时一并持久化。
      */
     suspend fun completeOobe(
-        mode: BackupMode,
         customDirPath: String?,
         treeUri: String?,
         themeStyle: AppThemeStyle? = null
     ) {
         context.crateBackupDataStore.edit { prefs ->
             prefs[KEY_OOBE_COMPLETED] = true
-            prefs[KEY_BACKUP_MODE] = mode.name
+            prefs[KEY_BACKUP_MODE] = BackupMode.ROOT.name
             if (themeStyle != null) {
                 prefs[KEY_THEME_STYLE] = themeStyle.name
             }
@@ -141,17 +138,6 @@ class SettingsRepository(private val context: Context) {
             }
             prefs[KEY_FTP_REMOTE_DIR] = config.remoteDir.trim().ifBlank { "/CrateBackup" }
             prefs[KEY_FTP_AUTO_UPLOAD] = config.autoUploadAfterBackup
-        }
-    }
-
-    /**
-     * 更新备份模式（Root / 无 Root）。设置页可随时切换。
-     *
-     * @param mode 新的备份模式。
-     */
-    suspend fun updateBackupMode(mode: BackupMode) {
-        context.crateBackupDataStore.edit { prefs ->
-            prefs[KEY_BACKUP_MODE] = mode.name
         }
     }
 
@@ -310,9 +296,8 @@ class SettingsRepository(private val context: Context) {
      * @return 解析后的 [BackupSettings]。
      */
     private fun mapPreferencesToSettings(prefs: Preferences): BackupSettings {
-        val mode = runCatching {
-            BackupMode.valueOf(prefs[KEY_BACKUP_MODE] ?: BackupMode.NON_ROOT.name)
-        }.getOrDefault(BackupMode.NON_ROOT)
+        // 已完成引导的旧用户保留仓库和个人设置，历史模式不再决定新任务的权限。
+        val mode = BackupMode.ROOT
 
         val compressionLevel = runCatching {
             CompressionLevel.valueOf(
