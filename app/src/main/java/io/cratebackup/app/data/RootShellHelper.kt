@@ -350,7 +350,7 @@ open class RootShellHelper {
      *
      * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
      * @param requestJsonFile 包含打包参数的临时 UTF-8 JSON 文件。
-     * @param chownTargets 打包完成后需要归还给 [callerUid] 属主的输出文件或目录路径列表。
+     * @param chownTargets 仅包含本次普通归档及索引，CDC 仓库传空列表。
      * @param callerUid 调用方应用进程 UID。
      * @param cancelCheck 可选取消检测回调。
      * @param onProgress 实时进度回调（参数依次为 `chunkIndex, totalChunks, bytesProcessed, totalBytes, speedBytesPerSec`）。
@@ -867,38 +867,81 @@ open class RootShellHelper {
     }
 
     /**
-     * 通过 Root 将外置存储卷上的目录复制到应用私有暂存目录。
+     * 通过 Root 让原生工具只读取快照引用的分块。归属、权限和标签仅作用于本次私有解包树。
      *
-     * CDC 去重归档需要同时读取快照和块仓，本方法用于把整个去重仓临时复制到还原工作目录。
-     * IO 协程保留源目录，归还副本属主并逐批修复标签，复制失败或取消时清理目标目录。
-     *
-     * @param sourceDir Root 可读的源目录绝对路径。
-     * @param destinationDir 应用私有暂存目标目录。
-     * @param cancelCheck 可选取消状态检查回调。
-     * @return 复制成功且目标目录存在时返回 `true`。
+     * @param cli 当前 APK 随附的可执行文件。
+     * @param request 由调用方写入并回收的 UTF-8 私有请求，必须与目标目录同级。
+     * @param target 调用方新建的空目录，拒绝符号链接和路径别名。
+     * @param callerUid 应用进程 UID，须与创建目录的进程相同。
+     * @param cancelFlag 共享取消标记，轮询期间通知原生进程停止。
+     * @param callback 在 IO 管道协程转发分块进度，忽略非协议输出。
+     * @return 成功时返回清单，缺少结果、权限修复失败或取消时返回空；协程取消继续传播。
      */
-    open suspend fun copyRootDirectoryToApp(
-        sourceDir: String,
-        destinationDir: File,
-        cancelCheck: (() -> Boolean)? = null
-    ): Boolean {
-        if (!RootStoragePathResolver.isRootManagedPath(sourceDir)) return false
-        val parent = destinationDir.parentFile ?: return false
-        if (!parent.exists() && !parent.mkdirs()) return false
-        val uid = runCatching { AndroidProcess.myUid() }.getOrDefault(-1)
-        if (uid < 0) return false
-        val qSource = quoteShellArg(sourceDir)
-        val qDestination = quoteShellArg(destinationDir.absolutePath)
-        val script = "test -d $qSource && test ! -L $qSource || exit 2; rm -rf -- $qDestination || exit 3; " +
-            "mkdir -p -- $qDestination || exit 4; cp -R -- $qSource/. $qDestination/ || exit 5; " +
-            "chown -R $uid:$uid -- $qDestination && chmod -R u+rwX,go-rwx -- $qDestination || exit 6; " +
-            "(find $qDestination -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"
-        val result = execSu(script, timeoutMs = 300_000L, cancelCheck = cancelCheck, onStdoutLine = null)
-        val ok = result.isSuccess && destinationDir.isDirectory
-        if (!ok) {
-            runCatching { destinationDir.deleteRecursively() }
+    internal suspend fun restoreCdcAsRoot(
+        cli: File,
+        request: File,
+        target: File,
+        callerUid: Int,
+        cancelFlag: File,
+        callback: io.cratebackup.app.nativebridge.BackupProgressCallback
+    ): String? = withContext(Dispatchers.IO) {
+        if (callerUid <= 0 || callerUid != AndroidProcess.myUid() || cancelFlag.exists() ||
+            target.name != "payload" || target.parentFile != request.parentFile ||
+            target.canonicalFile != target.absoluteFile || request.canonicalFile != request.absoluteFile ||
+            !request.isFile || target.list()?.isEmpty() != true
+        ) return@withContext null
+        val qTarget = quoteShellArg(target.absolutePath)
+        val qRequest = quoteShellArg(request.absolutePath)
+        val qCli = quoteShellArg(cli.absolutePath)
+        val qCancel = quoteShellArg(cancelFlag.absolutePath)
+        // 不对源仓库或请求所在的父目录递归授权。异常和取消时只移除本次解包目录。
+        val script = """
+            umask 077
+            [ -d $qTarget ] && [ ! -L $qTarget ] && [ "${'$'}(stat -c %u $qTarget)" = $callerUid ] || exit 2
+            [ -z "${'$'}(ls -A $qTarget)" ] && [ ! -e $qCancel ] || exit 2
+            $qCli --restore-cdc $qRequest || exit 3
+            [ ! -e $qCancel ] && [ ! -L $qTarget ] || exit 4
+            unsafe=${'$'}(find $qTarget ! -type d ! -type f -print) || exit 5
+            [ -z "${'$'}unsafe" ] || exit 5
+            chown -R $callerUid:$callerUid $qTarget && chmod -R u+rwX,go-rwx $qTarget || exit 6
+            restorecon -RF $qTarget || exit 7
+        """.trimIndent()
+        var manifest: String? = null
+        var success = false
+        try {
+            val result = execSu(
+                command = script,
+                timeoutMs = 2_700_000L,
+                cancelCheck = { cancelFlag.exists() },
+                onStdoutLine = { line ->
+                    when {
+                        line.startsWith("@@PROGRESS:") -> runCatching {
+                            val event = JSONObject(line.removePrefix("@@PROGRESS:"))
+                            callback.onProgress(
+                                event.optInt("chunkIndex"), event.optInt("totalChunks", 64),
+                                event.optLong("bytesProcessed"), event.optLong("totalBytes"),
+                                event.optLong("speedBytesPerSec")
+                            )
+                        }
+                        line.startsWith("@@RESULT:") -> {
+                            manifest = runCatching {
+                                val payload = JSONObject(line.removePrefix("@@RESULT:"))
+                                if (payload.getBoolean("ok")) payload.getString("manifestJson") else null
+                            }.getOrNull()
+                        }
+                    }
+                }
+            )
+            success = result.isSuccess && !cancelFlag.exists() && !manifest.isNullOrBlank() &&
+                target.isDirectory && target.canRead() && target.canWrite()
+            manifest.takeIf { success }
+        } finally {
+            if (!success) withContext(kotlinx.coroutines.NonCancellable) {
+                if (!target.deleteRecursively() && target.exists()) {
+                    execSu("rm -rf -- $qTarget", timeoutMs = 120_000L)
+                }
+            }
         }
-        return ok
     }
 
     /**
@@ -1796,7 +1839,7 @@ open class RootShellHelper {
          *
          * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
          * @param requestJsonPath 临时 UTF-8 请求 JSON 文件路径。
-         * @param chownTargets 需要移交属主的输出文件或目录路径列表。
+         * @param chownTargets 仅移交本次生成的普通文件，禁止递归修改目录。
          * @param callerUid 调用方应用进程 UID。
          * @return 安全转义后的 POSIX Shell 脚本。
          */
@@ -1814,10 +1857,10 @@ open class RootShellHelper {
             }
             val chownCmd = validTargets.joinToString(" ; ") { target ->
                 val qTarget = quoteShellArg(target)
-                "if [ -e $qTarget ]; then " +
-                    "chown -R $callerUid:$callerUid $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
-                    "chmod -R u+rwX $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
-                    "fi"
+                "if [ -f $qTarget ] && [ ! -L $qTarget ]; then " +
+                    "chown $callerUid:$callerUid -- $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
+                    "chmod u+rw -- $qTarget 2>/dev/null || CHOWN_RC=\$? ; " +
+                    "elif [ -e $qTarget ] || [ -L $qTarget ]; then CHOWN_RC=1 ; fi"
             }
             return "$qCli --request $qReq ; RC=\$? ; CHOWN_RC=0 ; $chownCmd ; " +
                 "if [ \"\$RC\" -ne 0 ]; then exit \"\$RC\"; fi ; exit \"\$CHOWN_RC\""

@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
@@ -840,7 +841,7 @@ class BackupPipelineRepository(
                         compressionLevel = settings.compressionLevel.zstdLevel,
                         passphrase = null,
                         cancelFlagFile = cancelFlagFile,
-                        chownTargets = listOf(vaultDir.absolutePath),
+                        chownTargets = emptyList(),
                         callerUid = callerUid,
                         callback = callback
                     )
@@ -1414,7 +1415,7 @@ class BackupPipelineRepository(
                         compressionLevel = settings.compressionLevel.zstdLevel,
                         passphrase = null,
                         cancelFlagFile = cancelFlagFile,
-                        chownTargets = listOf(vaultDir.absolutePath),
+                        chownTargets = emptyList(),
                         callerUid = callerUid,
                         callback = callback,
                         includeExtensions = includeExtensions,
@@ -1730,8 +1731,10 @@ class BackupPipelineRepository(
         val source = File(archive.archivePath)
         val cdc = archive.isCdcSnapshot
         val directory = if (cdc) resolveCdcVaultDir(archive.archivePath)?.parentFile else source.parentFile
-        val asRoot = settings != null && isRootDirectOutput(settings) &&
-            directory == File(settings.backupDirPath) && RootStoragePathResolver.isRootManagedPath(archive.archivePath)
+        val asRoot = settings != null && settings.mode == BackupMode.ROOT &&
+            directory == File(settings.backupDirPath) &&
+            (if (cdc) canReadCdcAsRoot(source) else isRootDirectOutput(settings) &&
+                RootStoragePathResolver.isRootManagedPath(archive.archivePath))
         val expected = archive.blake3Hash.takeIf { it.isNotBlank() }
         val temporaryRoot = File(workCacheDir, "verify_root_${System.nanoTime()}")
         try {
@@ -1868,6 +1871,82 @@ class BackupPipelineRepository(
                 manifest.createdAtEpochMs == record.createdAtEpochMs || record.id.startsWith("import_"))
 
     /**
+     * 限制 CDC 特权读取范围。仓库必须位于受管挂载卷或本应用默认的私有备份目录。
+     * @param snapshot 索引记录中的原始快照路径。
+     * @return IO 线程核对路径后给出是否可使用 Root，拒绝穿越段和异常目录结构。
+     */
+    private fun canReadCdcAsRoot(snapshot: File): Boolean {
+        val vault = resolveCdcVaultDir(snapshot.absolutePath) ?: return false
+        if (!snapshot.isAbsolute || snapshot.parentFile?.name != "snapshots" ||
+            !snapshot.name.matches(Regex("snap_[a-zA-Z0-9_-]+[.]json"))
+        ) return false
+        if (RootStoragePathResolver.isRootManagedPath(snapshot.absolutePath)) return true
+        val appDir = workCacheDir.parentFile?.parentFile ?: return false
+        return vault.parentFile == File(appDir, "files/CrateBackups") &&
+            snapshot.canonicalFile == snapshot.absoluteFile
+    }
+
+    /**
+     * 发送按需解包请求。请求文件与空目标目录互为兄弟，禁止把清单或鉴权信息写到公共卷。
+     * @param snapshot 原始快照路径，保持原仓库相对关系。
+     * @param target 本次新建的私有空目录。
+     * @param cancelFlag 批量任务共享的取消文件，由上层管理生命周期。
+     * @param callback 原生分块进度回调，在管道读取线程执行。
+     * @return IO 协程中的 UTF-8 清单，无法启动、失败或取消时为空，异常时仍清理请求。
+     */
+    private suspend fun restoreCdcWithCli(
+        snapshot: File,
+        target: File,
+        cancelFlag: File,
+        callback: BackupProgressCallback
+    ): String? {
+        if (cancelFlag.exists() || !canReadCdcAsRoot(snapshot)) return null
+        val cli = resolveRootCliExecutable() ?: return null
+        val uid = Process.myUid()
+        val request = File.createTempFile("restore_cdc_", ".json", target.parentFile)
+        try {
+            val payload = JSONObject().apply {
+                put("snapshotPath", snapshot.absolutePath)
+                put("targetDir", target.absolutePath)
+                put("cancelFlagPath", cancelFlag.absolutePath)
+                put("callerUid", uid)
+            }
+            request.writeText(payload.toString(), Charsets.UTF_8)
+            return rootShellHelper.restoreCdcAsRoot(cli, request, target, uid, cancelFlag, callback)
+        } finally {
+            request.delete()
+        }
+    }
+
+    /**
+     * 只读验证 CDC 及全部引用块，在外部取消标记出现时终止校验子进程。
+     * @param snapshot 原始快照文件。
+     * @param expected 历史快照 ID 或当前快照摘要。
+     * @param asRoot 由调用方校验路径后决定是否读取特权卷。
+     * @param cancelFlag 用户取消信号，在 IO 协程轮询。
+     * @return 结构化校验结果，无法执行或用户取消返回空，父协程取消向上传播。
+     */
+    private suspend fun verifyCdcForRestore(
+        snapshot: File,
+        expected: String?,
+        asRoot: Boolean,
+        cancelFlag: File
+    ): NativeVerifyArchiveResult? = kotlinx.coroutines.coroutineScope {
+        val cli = resolveRootCliExecutable() ?: return@coroutineScope null
+        val task = async(Dispatchers.IO) {
+            verifyWithCli(cli, snapshot, expected, null, true, asRoot, false)
+        }
+        while (!task.isCompleted) {
+            if (cancelFlag.exists()) {
+                task.cancel()
+                return@coroutineScope null
+            }
+            kotlinx.coroutines.delay(150L)
+        }
+        task.await()
+    }
+
+    /**
      * 独占仓库直至本次恢复结束。在 IO 协程校验每层内容和身份，解包完成后再安装或切换应用数据。
      * 归档副本与解包目录相互隔离。失败或取消清理私有暂存，应用事务另行执行不可取消的回滚。
      *
@@ -1906,25 +1985,35 @@ class BackupPipelineRepository(
         try {
             val chain = restoreDependencies(archive)
             if (chain.isEmpty()) return@withContext RestoreOutcome(false, "增量依赖缺失、重复或不匹配，已停止恢复")
+            var useRootCdc = false
             val files = ArrayList<File>(chain.size)
             val cache = File(workspace, "archives")
             for ((index, layer) in chain.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 onProgress(0.04f * index / chain.size, "正在校验归档及依赖 (${index + 1}/${chain.size})")
-                val file = materializeRootArchive(layer.archivePath, cache, activeMode == BackupMode.ROOT) { cancelFlag.exists() }
-                if (!file.isFile || !file.canRead()) {
-                    return@withContext RestoreOutcome(false, "无法读取归档或依赖，请检查授权与可用空间")
-                }
                 val expected = layer.blake3Hash.takeIf { it.isNotBlank() }
-                val verified = if (layer.isCdcSnapshot) {
-                    val root = activeMode == BackupMode.ROOT && RootStoragePathResolver.isRootManagedPath(layer.archivePath)
-                    resolveRootCliExecutable()?.let { cli ->
-                        verifyWithCli(cli, File(layer.archivePath), expected, null, true, root, false)
-                    }
+                val file: File
+                val verified: NativeVerifyArchiveResult?
+                if (layer.isCdcSnapshot) {
+                    // 快照文件可见并不代表 FUSE 允许读取所有分块。以完整验证判断 JNI 是否可用。
+                    file = File(layer.archivePath)
+                    val direct = if (file.isFile && file.canRead()) {
+                        verifyCdcForRestore(file, expected, false, cancelFlag)
+                    } else null
+                    if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                    useRootCdc = (direct == null || !direct.ok || !direct.valid) &&
+                        activeMode == BackupMode.ROOT && canReadCdcAsRoot(file) &&
+                        verificationOutcome(direct, true).verifyState != VerifyState.CORRUPTED
+                    verified = if (useRootCdc) verifyCdcForRestore(file, expected, true, cancelFlag) else direct
                 } else {
-                    nativeEngine.verifyArchive(file.absolutePath, expected, passphrase)
+                    file = materializeRootArchive(layer.archivePath, cache, activeMode == BackupMode.ROOT) { cancelFlag.exists() }
+                    if (!file.isFile || !file.canRead()) {
+                        return@withContext RestoreOutcome(false, "无法读取归档或依赖，请检查授权与可用空间")
+                    }
+                    verified = nativeEngine.verifyArchive(file.absolutePath, expected, passphrase)
                 }
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                 val outcome = verificationOutcome(verified, layer.isCdcSnapshot)
                 if (outcome.verifyState != VerifyState.VALID) {
                     return@withContext RestoreOutcome(false, "恢复前校验失败，${outcome.message}")
@@ -1966,39 +2055,24 @@ class BackupPipelineRepository(
                         success = false,
                         message = "去重快照路径无效：未找到 $CDC_VAULT_DIR_NAME 目录"
                     )
-                val vaultDir = if (activeMode != BackupMode.ROOT ||
-                    (sourceVaultDir.isDirectory && archiveFile.absolutePath == archive.archivePath)
-                ) {
-                    sourceVaultDir
+                unpackManifestJson = if (useRootCdc) {
+                    restoreCdcWithCli(archiveFile, restoreDir, cancelFlag, callback)
                 } else {
-                    val localVaultDir = File(restoreDir, CDC_VAULT_DIR_NAME)
-                    val copied = rootShellHelper.copyRootDirectoryToApp(
-                        sourceDir = sourceVaultDir.absolutePath,
-                        destinationDir = localVaultDir,
-                        cancelCheck = { cancelFlag.exists() }
+                    val restored = nativeEngine.cdcRestoreSnapshot(
+                        vaultDir = sourceVaultDir.absolutePath,
+                        snapshotPath = archiveFile.absolutePath,
+                        targetDir = restoreDir.absolutePath,
+                        cancelFlagPath = cancelFlag.absolutePath,
+                        callback = callback
                     )
-                    if (!copied) {
-                        return@withContext RestoreOutcome(
-                            success = false,
-                            message = "无法读取 Root 外置卷中的去重仓"
-                        )
-                    }
-                    localVaultDir
+                    restored.manifestJson.takeIf { restored.ok }
                 }
-                val cdcRestore = nativeEngine.cdcRestoreSnapshot(
-                    vaultDir = vaultDir.absolutePath,
-                    snapshotPath = archiveFile.absolutePath,
-                    targetDir = restoreDir.absolutePath,
-                    cancelFlagPath = cancelFlag.absolutePath,
-                    callback = callback
-                )
-                if (!cdcRestore.ok) {
+                if (unpackManifestJson.isNullOrBlank()) {
                     return@withContext RestoreOutcome(
-                        success = false,
-                        message = cdcRestore.error ?: "去重快照解包失败"
+                        false,
+                        if (cancelFlag.exists()) "已取消还原" else "去重快照解包失败，请检查分块、Root 授权和可用空间"
                     )
                 }
-                unpackManifestJson = cdcRestore.manifestJson
             } else if (archive.isIncremental) {
                 val chainPaths = files.map { it.absolutePath }
                 val incRestore = nativeEngine.restoreIncrementalChain(
