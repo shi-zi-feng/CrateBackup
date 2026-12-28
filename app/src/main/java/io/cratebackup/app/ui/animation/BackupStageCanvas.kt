@@ -151,6 +151,7 @@ internal fun Modifier.workshopStaticBackdrop(
 
 /**
  * 三模式合一（正向打包 / 反向拆箱恢复 / BLAKE3 X 光质检）2.5D 多工位流水线工厂舞台。
+ * 正向打包保留原有体素绘制顺序，舞台帧循环由 Compose 生命周期管理。
  *
  * 核心视觉与工程特性：
  * - **单主箱聚焦布局**：左侧保留 4×4×4 亚克力立方体底座，右侧居中呈现唯一一只活跃主纸箱（移除冗余静置候场箱）；
@@ -558,7 +559,8 @@ fun BackupStageCanvas(
                         voxelUnit = voxelUnit * flyScale,
                         scratch = scratch,
                         drawFloorShadow = false,
-                        alphaScale = alpha
+                        alphaScale = alpha,
+                        cullOccludedVoxels = false
                     )
                 }
 
@@ -590,7 +592,8 @@ fun BackupStageCanvas(
                         originY = cubeOriginY,
                         voxelUnit = voxelUnit,
                         scratch = scratch,
-                        drawFloorShadow = true
+                        drawFloorShadow = true,
+                        cullOccludedVoxels = direction != ChoreographyDirection.BACKUP
                     )
                 }
 

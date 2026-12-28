@@ -8,6 +8,11 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -72,7 +77,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -91,10 +95,11 @@ import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.ExtendedVisualFrame
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
-import io.cratebackup.app.domain.WorkshopMode
-import io.cratebackup.app.ui.animation.LiveWorkshop
+import io.cratebackup.app.ui.animation.BackupStageCanvas
+import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
 import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
+import io.cratebackup.app.ui.animation.FAST_LANE_SIZE_THRESHOLD_BYTES
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.BackupFailureDetailDialog
 import io.cratebackup.app.ui.components.CartoonButton
@@ -109,7 +114,6 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
-import java.util.IdentityHashMap
 import kotlinx.coroutines.delay
 
 /**
@@ -123,6 +127,7 @@ import kotlinx.coroutines.delay
  * @property iconPixelGrid 默认 4×4（16 色）像素色阵。
  * @property accentColors 备用高亮色板。
  * @property estimatedSizeBytes 估算字节体积（用于底部汇总兜底）。
+ * @property isFastLane 是否进入顶部并行快车道（扩展数据统一走主舞台以完整展示模糊缩略图与色阵切片）。
  */
 private data class StageBackupQueueEntry(
     val key: String,
@@ -132,17 +137,21 @@ private data class StageBackupQueueEntry(
     val extendedDataType: ExtendedDataType? = null,
     val iconPixelGrid: List<Int> = emptyList(),
     val accentColors: List<Int> = emptyList(),
-    val estimatedSizeBytes: Long = 0L
+    val estimatedSizeBytes: Long = 0L,
+    val isFastLane: Boolean = false
 )
 
 /**
- * 实时工坊按应用实例和扩展数据标识展示并发工位，纸箱退场不阻塞后台操作。
- * 顶部队列按实际活跃标识高亮，数量和单项进度由同一批后台快照提供。
+ * 专属 2.5D 打包动画舞台界面（解耦生产-消费连续编排版，完整支持应用与扩展数据）。
+ *
+ * [BackupStageCanvas] 根据任务快照独立推进视觉队列，展示图标或模糊缩略图切片、体素装箱、封箱盖章和发运。
+ * 视觉快车道按应用估算体积分组，后端并发快照只用于判断该车道内项目的活跃状态。
+ * - 顶部横向轮播展示本次选中的应用队列与展开后的扩展数据队列，自动跟随视觉活跃项平滑滚动并扫描激光。
  * - 相册照片/视频在开启模糊缩略图开关时轮换展示隐私模糊缩略图（视频叠加播放角标），非媒体或关闭开关时展示专属矢量卡通图标与配色底板。
  * - 当后端已完成全部打包而动画仍在收尾播放时，在舞台右下角呈现「后台已全部完成 · 跳过动画」悬浮胶囊。
  * - 底部展示真实速率、已处理/总字节数与压缩结果汇总。
  *
- * @param uiState 全局 UI 状态快照。
+ * @param uiState 批次所需的选择、进度与设置快照；页面随 Compose 生命周期消费状态，缩略图不可用时使用默认色阵。
  * @param onCancelBackup 取消正在进行的打包任务回调。
  * @param onFinishGoHome 打包结束或用户返回首页回调。
  * @param onFinishOpenVault 打包结束后前往纸箱仓库查看归档回调。
@@ -155,9 +164,8 @@ fun BackupProgressStageScreen(
     onFinishOpenVault: () -> Unit
 ) {
     val active = uiState.activeBackup
-    val config = uiState.settings.workshop
-    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation && config.mode != WorkshopMode.OFF
-    val reducedMotion = rememberReducedMotionEnabled() || config.mode == WorkshopMode.OFF
+    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
+    val reducedMotion = rememberReducedMotionEnabled()
 
     // 合并本次选中的应用与展开后的扩展数据队列；严禁将 active.currentApp 放入 remember 键，
     // 防止并发工作线程切换活跃项时高频重建列表并打断顶部 LazyRow 的平滑滚动。
@@ -178,7 +186,8 @@ fun BackupProgressStageScreen(
                     app = app,
                     iconPixelGrid = app.iconPixelGrid,
                     accentColors = app.accentColors,
-                    estimatedSizeBytes = app.estimatedSizeBytes
+                    estimatedSizeBytes = app.estimatedSizeBytes,
+                    isFastLane = app.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
                 )
             )
         }
@@ -200,7 +209,8 @@ fun BackupProgressStageScreen(
                     extendedDataType = extType,
                     iconPixelGrid = spec.defaultPixelGrid,
                     accentColors = spec.accentColors,
-                    estimatedSizeBytes = estBytes
+                    estimatedSizeBytes = estBytes,
+                    isFastLane = false
                 )
             )
         }
@@ -229,7 +239,8 @@ fun BackupProgressStageScreen(
                             extendedDataType = detectedExtType,
                             iconPixelGrid = fallbackApp.iconPixelGrid.ifEmpty { spec.defaultPixelGrid },
                             accentColors = fallbackApp.accentColors.ifEmpty { spec.accentColors },
-                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes
+                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes,
+                            isFastLane = false
                         )
                     )
                 } else {
@@ -241,7 +252,8 @@ fun BackupProgressStageScreen(
                             app = fallbackApp,
                             iconPixelGrid = fallbackApp.iconPixelGrid,
                             accentColors = fallbackApp.accentColors,
-                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes
+                            estimatedSizeBytes = fallbackApp.estimatedSizeBytes,
+                            isFastLane = fallbackApp.estimatedSizeBytes < FAST_LANE_SIZE_THRESHOLD_BYTES
                         )
                     )
                 }
@@ -252,24 +264,10 @@ fun BackupProgressStageScreen(
     }
     val batchEntries = if (selectedBatchEntries.isNotEmpty()) selectedBatchEntries else fallbackEntry
 
-    // 复用已转换的 ImageBitmap 缓存并按当前存活位图及时裁剪，避免高频刷新时反复包装位图或泄漏内存。
-    val imageBitmapCache = remember { IdentityHashMap<Bitmap, ImageBitmap>() }
+    // 提前在 Compose 层将后台采样的模糊 Bitmap 安全转换为 ImageBitmap，供顶部轮播卡片与 2.5D 舞台共享。
     val visualFrameCache = remember(active.extendedVisualFrames, showMediaThumbnails) {
-        if (!showMediaThumbnails) {
-            imageBitmapCache.clear()
-        } else {
-            val aliveBitmaps = HashSet<Bitmap>()
-            active.extendedVisualFrames.values.forEach { list ->
-                list.forEach { frame -> frame.blurredBitmap?.let { aliveBitmaps.add(it) } }
-            }
-            imageBitmapCache.keys.retainAll(aliveBitmaps)
-        }
         active.extendedVisualFrames.mapValues { (_, frames) ->
-            convertExtendedVisualFrames(
-                frames = frames,
-                showThumbnails = showMediaThumbnails,
-                bitmapCache = imageBitmapCache
-            )
+            convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
         }
     }
 
@@ -283,6 +281,7 @@ fun BackupProgressStageScreen(
                 label = entry.label,
                 iconPixelGrid = entry.iconPixelGrid,
                 accentColors = entry.accentColors,
+                isFastLane = entry.isFastLane,
                 extendedDataType = entry.extendedDataType,
                 isVideo = isVideo,
                 visualFrames = frames
@@ -290,21 +289,29 @@ fun BackupProgressStageScreen(
         }
     }
 
+    // 上游非主线调度键也可能包含大应用，只将本地视觉快车道中的活跃键交给舞台。
+    val liveFastLaneKeys = remember(choreographyItems, uiState.activeBackupFastTrackKeys) {
+        choreographyItems.asSequence()
+            .filter { it.isFastLane && it.key in uiState.activeBackupFastTrackKeys }
+            .map { it.key }
+            .toSet()
+    }
     val isEngineFinished = !active.isRunning && (
         active.stage == BackupStage.COMPLETED ||
             active.stage == BackupStage.FAILED ||
             active.stage == BackupStage.CANCELLED
         )
 
-    var skipAnimation by remember(active.isRunning) { mutableStateOf(false) }
+    var skipAnimation by remember { mutableStateOf(false) }
+    var visualActiveKey by remember { mutableStateOf<String?>(null) }
+    var visualCompletedCount by remember { mutableIntStateOf(0) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
     var showFailureDetailsDialog by remember { mutableStateOf(false) }
     var lastNonZeroFailedCount by remember { mutableIntStateOf(0) }
     var lastNonBlankStatusMessage by remember { mutableStateOf(active.statusMessage) }
 
     val carouselState = rememberLazyListState()
-    val highlightKey = uiState.activeBackupMainKey?.takeIf { it in active.activeFractions }
-        ?: active.activeFractions.keys.firstOrNull()
+    val highlightKey = visualActiveKey ?: uiState.activeBackupMainKey ?: active.currentApp?.appKey
     val totalCount = batchEntries.size.coerceAtLeast(active.totalApps)
     val failedCount = active.failedPackages.size
     val backendSucceededCount = active.completedPackages.size
@@ -356,7 +363,7 @@ fun BackupProgressStageScreen(
         val targetKey = highlightKey ?: return@LaunchedEffect
         val idx = batchEntries.indexOfFirst { it.key == targetKey }
         if (idx >= 0) {
-            if (reducedMotion) carouselState.scrollToItem(idx) else carouselState.animateScrollToItem(idx)
+            carouselState.animateScrollToItem(index = idx)
         }
     }
 
@@ -415,9 +422,9 @@ fun BackupProgressStageScreen(
             }
             // 统一计数口径：「已封箱」仅统计成功项，存在失败时明确标注「失败 N」并支持点击查看明细。
             val sealedText = if (failedCount > 0) {
-                "已封箱 ${backendSucceededCount}/$totalCount · 失败 $failedCount"
+                "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount · 失败 $failedCount"
             } else {
-                "已封箱 ${backendSucceededCount}/$totalCount"
+                "已封箱 ${visualCompletedCount.coerceAtMost(totalCount)}/$totalCount"
             }
             AnimatedContent(
                 targetState = sealedText,
@@ -459,23 +466,17 @@ fun BackupProgressStageScreen(
                 ) { entry ->
                     val isDone = entry.key in active.completedPackages
                     val isFailed = entry.key in active.failedPackages
-                    val rawProgress = active.activeFractions[entry.key]
-                    val isCurrent = active.isRunning && !isDone && !isFailed && rawProgress != null
-                    // 将单项进度量化为整数百分比再传入卡片，避免高并发细粒度浮点变化触发顶部队列频繁重组。
-                    val progressPercent = if (isCurrent && rawProgress != null) {
-                        (rawProgress.coerceIn(0f, 1f) * 100f).toInt()
-                    } else {
-                        -1
-                    }
+                    val isPrimaryCurrent = !isVisuallyFinished && highlightKey == entry.key
+                    val isFastTrackActive = !isVisuallyFinished && !isDone && !isFailed &&
+                        entry.key in liveFastLaneKeys
+                    val isCurrent = isPrimaryCurrent || isFastTrackActive
+
                     StageQueueAppCard(
                         entry = entry,
                         visualFrames = visualFrameCache[entry.key].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
-                        progressPercent = progressPercent,
-                        showPercent = config.showPercent,
-                        reducedMotion = reducedMotion,
-                        isLaserScanning = isCurrent && !reducedMotion,
+                        isLaserScanning = isPrimaryCurrent,
                         isCompleted = isDone,
                         isFailed = isFailed
                     )
@@ -489,23 +490,28 @@ fun BackupProgressStageScreen(
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            LiveWorkshop(
+            BackupStageCanvas(
+                direction = ChoreographyDirection.BACKUP,
                 items = choreographyItems,
-                progress = active.activeFractions,
-                passed = active.completedPackages,
-                failed = active.failedPackages.keys,
-                verify = false,
-                ended = isEngineFinished,
-                cancelled = active.stage == BackupStage.CANCELLED,
-                config = config,
-                skip = skipAnimation,
-                onSettled = { isVisuallyFinished = it },
+                completedKeys = active.completedPackages,
+                failedKeys = active.failedPackages.keys,
+                liveChunkIndex = active.chunkIndex,
+                liveActiveKey = uiState.activeBackupMainKey ?: active.currentApp?.appKey,
+                liveActiveFastKeys = liveFastLaneKeys,
+                isEngineFinished = isEngineFinished,
+                skipAnimation = skipAnimation,
+                statusMessage = active.statusMessage,
+                onVisualStateChanged = { key, doneCount, done ->
+                    visualActiveKey = key
+                    visualCompletedCount = doneCount
+                    isVisuallyFinished = done
+                },
                 modifier = Modifier.fillMaxSize()
             )
 
             // 后台已全部完成但视觉队列仍在收尾时，提供优雅的一键跳过动画按钮。
             androidx.compose.animation.AnimatedVisibility(
-                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation && !reducedMotion,
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation,
                 enter = stageSkipChipEnter(reducedMotion = reducedMotion),
                 exit = stageSkipChipExit(reducedMotion = reducedMotion),
                 modifier = Modifier
@@ -513,7 +519,7 @@ fun BackupProgressStageScreen(
                     .padding(12.dp)
             ) {
                 CartoonChip(
-                    text = "跳过收尾动画",
+                    text = "后台已全部完成 · 跳过动画",
                     icon = Icons.Rounded.FastForward,
                     containerColor = CrateColors.TapeAmber,
                     contentColor = CrateColors.InkOutline,
@@ -672,9 +678,6 @@ fun BackupProgressStageScreen(
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
  * @param isCurrent 是否为当前视觉活跃项。
  * @param isLaserScanning 是否开启青色激光扫描光束。
- * @param progressPercent 正在打包的单项整数百分比（`0..100`），非活跃项为 `-1`。
- * @param showPercent 是否在卡片上显示单项百分比。
- * @param reducedMotion 系统或用户是否关闭动效。
  * @param isCompleted 后端是否已打包完成。
  * @param isFailed 后端是否打包失败。
  */
@@ -685,16 +688,28 @@ private fun StageQueueAppCard(
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isLaserScanning: Boolean,
-    progressPercent: Int,
-    showPercent: Boolean,
-    reducedMotion: Boolean,
     isCompleted: Boolean,
     isFailed: Boolean
 ) {
+    val reducedMotion = rememberReducedMotionEnabled()
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
 
-    // 共享量化后的实际进度，无需为每个队列卡片单独运行无限帧循环或逐帧创建渐变着色器。
-    val laserProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
+    // 仅在当前扫描高亮卡片且未开启减弱动效时运行激光扫频，避免静止卡片或无障碍模式下空耗帧调度。
+    val laserProgress = if (isLaserScanning && !reducedMotion) {
+        val scanTransition = rememberInfiniteTransition(label = "stageLaserScan")
+        val value by scanTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 900, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "stageLaserBeamY"
+        )
+        value
+    } else {
+        0f
+    }
 
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
@@ -744,23 +759,19 @@ private fun StageQueueAppCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isLaserScanning && progressPercent >= 0 && !reducedMotion) {
+                    if (isLaserScanning && !reducedMotion) {
                         val beamY = size.height * laserProgress
                         val band = 18f
-                        val outerTop = (beamY - band).coerceAtLeast(0f)
-                        val outerBottom = (beamY + band).coerceAtMost(size.height)
-                        val innerTop = (beamY - band * 0.45f).coerceAtLeast(0f)
-                        val innerBottom = (beamY + band * 0.45f).coerceAtMost(size.height)
-                        // 使用双层纯色光晕替代逐帧 Brush.verticalGradient 分配，减少多卡片并发扫描时的 GC 压力。
                         drawRect(
-                            color = CrateColors.LaserCyan.copy(alpha = 0.16f),
-                            topLeft = Offset(0f, outerTop),
-                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
-                        )
-                        drawRect(
-                            color = CrateColors.LaserCyan.copy(alpha = 0.26f),
-                            topLeft = Offset(0f, innerTop),
-                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    CrateColors.LaserCyan.copy(alpha = 0.5f),
+                                    Color.Transparent
+                                ),
+                                startY = (beamY - band).coerceAtLeast(0f),
+                                endY = (beamY + band).coerceAtMost(size.height)
+                            )
                         )
                         drawLine(
                             color = CrateColors.LaserCyan,
@@ -783,7 +794,7 @@ private fun StageQueueAppCard(
                         contentDescription = entry.label,
                         visualFrames = visualFrames,
                         showMediaThumbnails = showMediaThumbnails,
-                        animateRotation = isLaserScanning,
+                        animateRotation = isCurrent,
                         size = 42.dp
                     )
                 } else {
@@ -804,7 +815,7 @@ private fun StageQueueAppCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (showPercent && progressPercent >= 0) "备份中 $progressPercent%" else entry.subLabel,
+                    text = entry.subLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     ),

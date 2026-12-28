@@ -99,7 +99,11 @@ internal class RestoreBatchProgress(
             ) details.add(outcome.message)
             state = state.copy(
                 completedIds = state.completedIds + record.id,
-                bytesRestored = state.bytesRestored + record.archiveSizeBytes.coerceAtLeast(0L)
+                awaitingInstallerIds = if (outcome.awaitingInstaller) {
+                    state.awaitingInstallerIds + record.id
+                } else state.awaitingInstallerIds,
+                bytesRestored = state.bytesRestored +
+                    if (outcome.awaitingInstaller) 0L else record.archiveSizeBytes.coerceAtLeast(0L)
             )
         } else if (!state.isCancelling || !outcome.message.startsWith("已取消")) {
             state = state.copy(failedIds = state.failedIds + (record.id to outcome.message))
@@ -150,6 +154,7 @@ internal class RestoreBatchProgress(
         val success = state.completedIds.size
         val failures = state.failedIds.size
         val allDone = success + failures == queue.size
+        val awaitingInstaller = state.awaitingInstallerIds.size
         val summary = when {
             error != null -> error
             state.isCancelling && !allDone -> "已取消恢复，成功 $success 项，失败 $failures 项"
@@ -159,9 +164,15 @@ internal class RestoreBatchProgress(
             failures > 0 -> "已恢复 $success 项，失败 $failures 项"
             else -> "全部 $success 项归档已恢复"
         }
-        val message = if (queue.size > 1 && details.isNotEmpty()) {
-            summary + " · " + details.joinToString("；")
+        val displaySummary = if (error == null && queue.size > 1 && awaitingInstaller > 0) {
+            val restored = success - awaitingInstaller
+            val status = if (state.isCancelling && !allDone) "已取消恢复，" else ""
+            "待确认安装 $awaitingInstaller 项 · 已恢复 $restored 项 · 失败 $failures 项"
+                .let { status + it }
         } else summary
+        val message = if (queue.size > 1 && details.isNotEmpty()) {
+            displaySummary + " · " + details.joinToString("；")
+        } else displaySummary
         state = state.copy(
             stage = if (error == null && success == queue.size) RestoreStage.SUCCESS else RestoreStage.FAILED,
             isRunning = false,

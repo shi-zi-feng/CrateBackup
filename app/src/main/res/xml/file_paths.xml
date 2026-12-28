@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 内部缓存目录，用于非 Root 还原解包后的临时 APK 共享 -->
+    <cache-path
+        name="restore_cache"
+        path="." />
+    <!-- 应用内部文件目录 -->
+    <files-path
+        name="internal_files"
+        path="." />
+    <!-- 应用专属外部存储目录 -->
+    <external-files-path
+        name="external_files"
+        path="." />
+</paths>

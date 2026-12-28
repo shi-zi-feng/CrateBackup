@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -15,22 +16,24 @@ internal object BackupDirectoryAccess {
     const val UNAVAILABLE = "备份目录读写检查未通过，请确认存储已挂载、Root 已授权，或重新选择目录"
 
     /**
-     * 在 IO 调度器核对目标，只有无法解析成本地卷的文档树才需要持久化 SAF 授权和镜像。
+     * 在 IO 调度器核对目标。Root 可探测本地卷直写，普通权限及 Shizuku 使用应用目录和获准的 SAF 镜像。
      * @param context 应用上下文。
      * @param shell 当前会话的超级用户操作助手。
      * @param directPath 内置选择器指定的共享目录，未选择时为空。
      * @param treeUri 系统选择器返回的目录树，优先于本地路径。
+     * @param mode 本次保存目录所使用的运行模式。
      * @return 可保存的本地输出路径，授权或探测失败返回 null，取消向上传播。
      */
     suspend fun prepare(
         context: Context,
         shell: RootShellHelper,
         directPath: String?,
-        treeUri: String?
+        treeUri: String?,
+        mode: BackupMode
     ): String? = withContext(Dispatchers.IO) {
         try {
             val local = if (treeUri.isNullOrBlank()) directPath else RootStoragePathResolver.resolve(treeUri)
-            if (local != null) {
+            if (mode == BackupMode.ROOT && local != null) {
                 // ColorOS 文档提供方可能错误上报写权限，直接使用与打包相同的特权身份核对所选子目录。
                 val volume = RootStoragePathResolver.managedVolumeRoot(local) ?: return@withContext null
                 return@withContext local.takeIf { it != volume && it == it.trim() && shell.probeBackupDirectory(it) }
@@ -64,6 +67,11 @@ internal object BackupDirectoryAccess {
             try {
                 val path = settings.backupDirPath
                 if (path == SettingsRepository(context).defaultBackupDirPath()) {
+                    val dir = java.io.File(path)
+                    return@withContext dir.isDirectory && dir.canWrite()
+                }
+                if (settings.mode != BackupMode.ROOT) {
+                    // 兼容旧版本保存在应用可写目录中的配置，免 Root 工作流不调用 su。
                     val dir = java.io.File(path)
                     return@withContext dir.isDirectory && dir.canWrite()
                 }

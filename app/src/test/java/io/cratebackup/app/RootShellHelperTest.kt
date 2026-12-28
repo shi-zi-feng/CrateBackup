@@ -241,29 +241,47 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证 CE/DE 私有数据恢复脚本强停目标应用、读取真实属主和现有 MCS 标签，并使用有界批次修复标签。
+     * 验证分身用户的 CE、DE 都在强停后准备，各自沿用目标属主与 MCS 标签，全部准备成功才发布。
+     * 标签修复只向 chcon 传入一个暂存目录，避免大目录展开超出参数上限，修复失败必须在发布前退出。
      *
-     * 该断言防止旧 MCS 分类留在嵌套文件上、分身用户空间无法按包名查标签，以及大量路径超过系统参数长度后造成恢复中断。
-     *
-     * @return 无返回值；当恢复脚本缺少 CE/DE 路径校正或仍依赖递归标签修复时，JUnit 会将测试判为失败。
+     * @return 无返回值。用 JUnit 临时目录下的路径构造脚本，在当前线程检查，断言失败由 JUnit 报告。
      */
     @Test
     fun buildRestorePrivateDataScript_restoresBothCeAndDeWithBoundedSelinuxRepair() {
+        val ceSource = File(tempFolder.root, "data_ce").absolutePath
+        val deSource = File(tempFolder.root, "data_de").absolutePath
         val script = RootShellHelper.buildRestorePrivateDataScript(
             userId = 999,
             packageName = "com.example.demo",
-            unpackedCeDirPath = "/data/local/tmp/unpacked/data_ce",
-            unpackedDeDirPath = "/data/local/tmp/unpacked/data_de"
+            unpackedCeDirPath = ceSource,
+            unpackedDeDirPath = deSource
         )
-        assertTrue(script.contains("am force-stop --user 999 'com.example.demo'"))
-        assertTrue(script.contains("stat -c '%u:%g' '/data/user/999/com.example.demo'"))
-        assertTrue(script.contains("'/data/user/999/com.example.demo'"))
-        assertTrue(script.contains("'/data/user_de/999/com.example.demo'"))
-        assertTrue(script.contains("chown -R"))
-        assertTrue(script.contains("APP_CONTEXT=\$(ls -Zd '/data/user/999/com.example.demo' 2>/dev/null | awk '{print \$1}')"))
-        assertTrue(script.contains("chcon -R \"\$APP_CONTEXT\" '/data/user/999/com.example.demo'"))
-        assertTrue(script.contains("find '/data/user/999/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
-        assertTrue(script.contains("find '/data/user_de/999/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertApplyCommandsInOrder(
+            script,
+            "user=999",
+            "pkg='com.example.demo'",
+            "base=/data/user_de/\$user",
+            "ce) parent=/data/user/\$user ;;",
+            "de) parent=\$base ;;",
+            "dst=\"\$parent/\$pkg\"",
+            "prepare() {",
+            "select_tree \"\$1\"",
+            "owner=\$(stat -c '%u:%g' \"\$dst\") || exit 42",
+            "label=\$(ls -Zd \"\$dst\" | awk '{print \$1}')",
+            "case \"\$label\" in u:object_r:*:s0*) ;; *) exit 43;; esac",
+            "ce|de) [ \"\${owner%:*}\" = \"\$appuid\" ] || exit 42; mode='u+rwX,go-rwx' ;;",
+            "cp -R -- \"\$src/.\" \"\$slot/new/\" || exit 40",
+            "chown -R \"\$owner\" \"\$slot/new\" && chmod -R \"\$mode\" \"\$slot/new\" || exit 43",
+            "chcon -R \"\$label\" \"\$slot/new\" || exit 43",
+            "apply) ;;",
+            "am force-stop --user \"\$user\" \"\$pkg\" || exit 42",
+            "prepare ce ${RootShellHelper.quoteShellArg(ceSource)} || exit 40",
+            "prepare de ${RootShellHelper.quoteShellArg(deSource)} || exit 40",
+            "move_entries \"\$dst\" \"\$slot/old\"",
+            "for key in ce de data obb media; do",
+            "select_tree \"\$key\"",
+            "move_entries \"\$slot/new\" \"\$dst\""
+        )
         assertFalse(script.contains("-exec restorecon -F {} +"))
         assertFalse(script.contains("restorecon -RF"))
     }
@@ -319,11 +337,10 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证外部存储恢复脚本在 `mkdir -p` 前优先保留已存在目标目录的属主，缺失或为 `0:0` 时从
-     * `/data/user/<uid>/<pkg>` 取应用 UID 搭配父目录 GID（最后才回退父目录属主），并逐路径执行 `restorecon -F`。
+     * 验证已有外部包目录沿用原属主，缺失时以应用 UID 和父目录 GID 创建，并将目标标签赋给暂存树。
+     * 防止恢复时覆盖已有属主，或把属主为 Root 的外部目录当作普通应用目录发布。
      *
-     * 回归风险：防止把已存在包目录的 `<appUid>:ext_data_rw` 覆盖成父目录的 `media_rw:ext_data_rw`，
-     * 导致 Android 12–15 FUSE 模式下恢复后的应用报 `EACCES`。
+     * @return 无返回值。使用 JUnit 临时目录构造脚本，在当前线程检查，断言失败由 JUnit 报告。
      */
     @Test
     fun buildRestoreExternalMediaScript_preservesExistingOwnerOrUsesAppUidWithParentGid() {
@@ -331,35 +348,72 @@ class RootShellHelperTest {
         val script = RootShellHelper.buildRestoreExternalMediaScript(
             listOf(srcDir to "/data/media/0/Android/data/com.example.demo")
         )
-        val preExistingOwnerIdx = script.indexOf("if [ -d '/data/media/0/Android/data/com.example.demo' ]; then OWNER=\$(stat -c '%u:%g' '/data/media/0/Android/data/com.example.demo' 2>/dev/null) ; fi")
-        val mkdirIdx = script.indexOf("mkdir -p '/data/media/0/Android/data/com.example.demo'")
-        assertTrue("必须在 mkdir -p 之前探测已有目标目录属主", preExistingOwnerIdx in 0 until mkdirIdx)
-        assertTrue(script.contains("if [ -z \"\$OWNER\" ] || [ \"\$OWNER\" = '0:0' ]; then"))
-        assertTrue(script.contains("APP_UID=\$(stat -c '%u' '/data/user/0/com.example.demo' 2>/dev/null)"))
-        assertTrue(script.contains("PARENT_GID=\$(stat -c '%g' '/data/media/0/Android/data' 2>/dev/null)"))
-        assertTrue(script.contains("OWNER=\"\$APP_UID:\$PARENT_GID\""))
-        assertTrue(script.contains("else OWNER=\$(stat -c '%u:%g' '/data/media/0/Android/data' 2>/dev/null) ; fi"))
-        assertTrue(script.contains("chown -R \"\$OWNER\" '/data/media/0/Android/data/com.example.demo'"))
-        assertTrue(script.contains("find '/data/media/0/Android/data/com.example.demo' -print0 | xargs -0 -n 32 restorecon -F"))
+        assertApplyCommandsInOrder(
+            script,
+            "user=0",
+            "pkg='com.example.demo'",
+            "data|obb|media) parent=/data/media/\$user/Android/\$kind ;;",
+            "dst=\"\$parent/\$pkg\"",
+            "prepare() {",
+            "select_tree \"\$1\"",
+            "if [ ! -d \"\$dst\" ]; then",
+            "gid=\$(stat -c %g \"\$parent\") || exit 42",
+            "mkdir \"\$dst\" || exit 42",
+            "chown \"\$appuid:\$gid\" \"\$dst\" && chmod 2770 \"\$dst\" && restorecon -F \"\$dst\" || exit 43",
+            "fi",
+            "owner=\$(stat -c '%u:%g' \"\$dst\") || exit 42",
+            "label=\$(ls -Zd \"\$dst\" | awk '{print \$1}')",
+            "*) [ \"\${owner%:*}\" != 0 ] || exit 42; mode='ug+rwX,o-rwx' ;;",
+            "chown -R \"\$owner\" \"\$slot/new\" && chmod -R \"\$mode\" \"\$slot/new\" || exit 43",
+            "chcon -R \"\$label\" \"\$slot/new\" || exit 43",
+            "apply) ;;",
+            "appuid=\$(pm list packages -U --user \"\$user\" \"\$pkg\" | awk -v p=\"package:\$pkg\" '\$1==p {sub(/^uid:/,\"\",\$2); print \$2}')",
+            "case \"\$appuid\" in ''|*[!0-9]*|0) exit 42;; esac",
+            "prepare data ${RootShellHelper.quoteShellArg(srcDir.absolutePath)} || exit 40",
+            "move_entries \"\$slot/new\" \"\$dst\""
+        )
         assertFalse(script.contains("-exec restorecon -F {} +"))
     }
 
     /**
-     * 验证 Root 直读 CLI 脚本不会用 `|| true` 吞掉 `chown`/`chmod` 失败，且在 CLI 退出码非零时优先返回 CLI 错误码。
+     * 验证 Root 直读 CLI 只归还非链接普通文件的权限，防止递归授权、吞掉授权错误或覆盖 CLI 退出码。
+     *
+     * @return 无返回值。同步检查生成的脚本，断言失败由 JUnit 报告。
      */
     @Test
     fun buildRootNativeBackupCliScript_propagatesChownFailureAndCliExitCode() {
+        val target = "/storage/emulated/0/CrateBackup/demo.cbak"
         val script = RootShellHelper.buildRootNativeBackupCliScript(
             cliExecutablePath = "/data/app/libcratebackup_cli.so",
             requestJsonPath = "/data/user/0/io.cratebackup.app/cache/req.json",
-            chownTargets = listOf("/storage/emulated/0/CrateBackup/demo.cbak"),
+            chownTargets = listOf(target),
             callerUid = 10256
         )
-        assertFalse(script.contains("|| true"))
-        assertTrue(script.contains("CHOWN_RC=0"))
-        assertTrue(script.contains("chown -R 10256:10256 '/storage/emulated/0/CrateBackup/demo.cbak' 2>/dev/null || CHOWN_RC=\$?"))
-        assertTrue(script.contains("chmod -R u+rwX '/storage/emulated/0/CrateBackup/demo.cbak' 2>/dev/null || CHOWN_RC=\$?"))
-        assertTrue(script.contains("if [ \"\$RC\" -ne 0 ]; then exit \"\$RC\"; fi ; exit \"\$CHOWN_RC\""))
+        assertEquals(
+            "'/data/app/libcratebackup_cli.so' --request '/data/user/0/io.cratebackup.app/cache/req.json' ; " +
+                "RC=\$? ; CHOWN_RC=0 ; " +
+                "if [ -f '$target' ] && [ ! -L '$target' ]; then " +
+                "chown 10256:10256 -- '$target' 2>/dev/null || CHOWN_RC=\$? ; " +
+                "chmod u+rw -- '$target' 2>/dev/null || CHOWN_RC=\$? ; " +
+                "elif [ -e '$target' ] || [ -L '$target' ]; then CHOWN_RC=1 ; fi ; " +
+                "if [ \"\$RC\" -ne 0 ]; then exit \"\$RC\"; fi ; exit \"\$CHOWN_RC\"",
+            script
+        )
+    }
+
+    /**
+     * 按顺序检查实际应用阶段的命令，防止提交和回滚子脚本中重复的函数定义掩盖应用阶段漏掉的步骤。
+     *
+     * @param script 兼容入口生成的完整事务脚本。
+     * @param expected 去除首尾空白后应按序出现的完整命令行，允许其间包含其他步骤。
+     * @return 无返回值。同步读取内存中的文本，缺失或乱序时由 JUnit 指出首个未匹配的命令。
+     */
+    private fun assertApplyCommandsInOrder(script: String, vararg expected: String) {
+        val applyScript = script.substringBefore("\n) && (\n", missingDelimiterValue = "")
+        val lines = applyScript.lineSequence().map { it.trim() }.iterator()
+        for (command in expected) {
+            assertTrue("应用阶段缺少命令或顺序错误：$command", lines.asSequence().any { it == command })
+        }
     }
 
     /**

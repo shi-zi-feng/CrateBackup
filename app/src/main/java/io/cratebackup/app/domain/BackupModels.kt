@@ -22,7 +22,9 @@ enum class AppThemeStyle(val label: String) {
 }
 
 /**
- * 归档来源模式。新任务仅使用 Root，保留旧枚举名称供历史归档与失败记录反序列化。
+ * 备份运行模式。
+ *
+ * 决定 CrateBackup 在扫描、打包与还原应用时使用 Root 特权、Shizuku 增强权限还是标准无 Root 权限。
  */
 enum class BackupMode {
     /**
@@ -31,12 +33,12 @@ enum class BackupMode {
     ROOT,
 
     /**
-     * 历史 Shizuku 归档标记，仅用于识别旧数据。
+     * Shizuku 免 Root 增强模式：无需解锁 Root 即可静默安装 Split APK 并备份外部 `Android/data` 与 `Android/obb` 目录。
      */
     SHIZUKU,
 
     /**
-     * 历史普通权限归档标记，也用于兼容缺失来源的旧清单。
+     * 无 Root 轻享模式：备份与还原 APK、Split APK 以及可读的外部存储数据，还原时调起系统安装器。
      */
     NON_ROOT
 }
@@ -626,7 +628,7 @@ data class AppItem(
  * 应用全局备份配置（由 DataStore Preferences 持久化）。
  *
  * @property oobeCompleted 是否已完成首次启动引导（为 `false` 时展示模式选择引导页）。
- * @property mode 新任务固定使用 Root，与历史归档记录的来源模式分开。
+ * @property mode 当前选中的备份模式（Root 或无 Root）。
  * @property backupDirPath 本地默认归档输出目录绝对路径。
  * @property backupDirTreeUri 可选的 SAF 目录树 URI。非 Root 模式用于打包完成后的镜像同步，Root 模式可解析为真实外置卷路径并直接落盘。
  * @property compressionLevel Zstandard 压缩等级档位。
@@ -646,7 +648,7 @@ data class AppItem(
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
-    val mode: BackupMode = BackupMode.ROOT,
+    val mode: BackupMode = BackupMode.NON_ROOT,
     val backupDirPath: String = "",
     val backupDirTreeUri: String? = null,
     val compressionLevel: CompressionLevel = CompressionLevel.BALANCED,
@@ -1025,7 +1027,7 @@ data class BackupFailureRecord(
  * @property totalCount 本次批量还原选中的归档总数。
  * @property progressFraction 总体或当前归档的还原进度比例（0.0f..1.0f）。
  * @property message 面向用户的还原状态说明。
- * @property completedIds 本批次已成功还原的归档 ID 集合。
+ * @property completedIds 本批次已完成恢复流程或已移交系统安装器的归档 ID。
  * @property failedIds 本批次还原失败的归档 ID 到错误原因的映射。
  * @property bytesRestored 已成功还原的归档大小之和，不计入失败和正在解包的项目。
  * @property totalBytes 本批次选中归档的总字节数。
@@ -1034,6 +1036,7 @@ data class BackupFailureRecord(
  * @property batchArchives 启动时的有序归档列表，不因仓库刷新改变正在展示的队列。
  * @property activeFractions 按归档 ID 记录实时进度，只包含正在运行的项。
  * @property isCancelling 是否已停止派发并等待正在执行的事务收尾。
+ * @property awaitingInstallerIds 已移交系统安装器并等待用户确认的归档 ID，属于已处理项。
  */
 data class RestoreUiState(
     val stage: RestoreStage = RestoreStage.IDLE,
@@ -1052,5 +1055,6 @@ data class RestoreUiState(
     val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap(),
     val batchArchives: List<ArchiveRecord> = emptyList(),
     val activeFractions: Map<String, Float> = emptyMap(),
-    val isCancelling: Boolean = false
+    val isCancelling: Boolean = false,
+    val awaitingInstallerIds: Set<String> = emptySet()
 )

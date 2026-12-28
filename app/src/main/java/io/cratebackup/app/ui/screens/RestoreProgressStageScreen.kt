@@ -135,7 +135,8 @@ fun RestoreProgressStageScreen(
         !restore.isRunning && (restore.stage == RestoreStage.SUCCESS || restore.stage == RestoreStage.FAILED)
         )
     val totalCount = batchArchives.size.coerceAtLeast(restore.totalCount)
-    val succeededCount = restore.completedIds.size
+    val awaitingInstallerCount = restore.awaitingInstallerIds.size
+    val succeededCount = restore.completedIds.size - awaitingInstallerCount
     val failedCount = restore.failedIds.size
 
     // 严格区分取消结束、全部成功、部分失败、全失败与未完成，杜绝取消或失败场景被误判为成功。
@@ -150,7 +151,7 @@ fun RestoreProgressStageScreen(
         failedCount == 0 &&
         totalCount > 0 &&
         succeededCount >= totalCount
-    val hasUnfinished = isEngineFinished && (succeededCount + failedCount) < totalCount
+    val hasUnfinished = isEngineFinished && (restore.completedIds.size + failedCount) < totalCount
 
     // 仅保留仍在运行且尚未进入终态集合的归档进度，确保乱序完成与取消后立即退出活跃态。
     val activeFractions = remember(
@@ -293,6 +294,7 @@ fun RestoreProgressStageScreen(
                     !isEngineFinished -> "正在拆箱恢复"
                     isCancelledEnd -> "恢复已取消"
                     allSucceeded -> "恢复全部完成"
+                    isEngineFinished && awaitingInstallerCount > 0 && failedCount == 0 && !hasUnfinished -> "待确认安装"
                     failedCount > 0 && succeededCount > 0 -> "部分归档恢复失败"
                     failedCount > 0 || restore.stage == RestoreStage.FAILED -> "恢复失败"
                     hasUnfinished -> "恢复未全部完成"
@@ -320,6 +322,8 @@ fun RestoreProgressStageScreen(
                 }
             }
             val headerChipText = when {
+                awaitingInstallerCount > 0 && failedCount == 0 ->
+                    "已恢复 $succeededCount · 待安装 $awaitingInstallerCount"
                 failedCount > 0 -> "已恢复 $succeededCount/$totalCount · 失败 $failedCount"
                 !isEngineFinished && runningCount > 0 -> "并发 $runningCount · $succeededCount/$totalCount"
                 else -> "已恢复 $succeededCount/$totalCount"
@@ -381,7 +385,8 @@ fun RestoreProgressStageScreen(
                         progressPercent = progressPercent,
                         showPercent = config.showPercent,
                         reducedMotion = reducedMotion,
-                        isCompleted = isDone,
+                        isCompleted = isDone && archive.id !in restore.awaitingInstallerIds,
+                        awaitingInstaller = archive.id in restore.awaitingInstallerIds,
                         isFailed = isFailed,
                         isBatchFinished = isEngineFinished,
                         isCancelledEnd = isCancelledEnd
@@ -639,6 +644,7 @@ private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType
  * @param showPercent 是否在卡片副标题中展示单项恢复百分比。
  * @param reducedMotion 系统或用户工坊配置是否关闭动效。
  * @param isCompleted 后端是否已恢复完成。
+ * @param awaitingInstaller APK 已移交系统安装器，仍需用户确认。
  * @param isFailed 后端是否恢复失败。
  * @param isBatchFinished 整批恢复是否已结束（用于标注未执行项状态）。
  * @param isCancelledEnd 本次恢复是否因用户取消而终止。
@@ -653,6 +659,7 @@ private fun RestoreQueueCard(
     showPercent: Boolean,
     reducedMotion: Boolean,
     isCompleted: Boolean,
+    awaitingInstaller: Boolean,
     isFailed: Boolean,
     isBatchFinished: Boolean,
     isCancelledEnd: Boolean
@@ -762,6 +769,7 @@ private fun RestoreQueueCard(
                         isFailed -> "恢复失败"
                         isCurrent && showPercent && progressPercent >= 0 -> "恢复中 $progressPercent%"
                         isCurrent -> "恢复中…"
+                        awaitingInstaller -> "待确认安装"
                         isCompleted -> "已恢复"
                         isBatchFinished && isCancelledEnd -> "已取消"
                         isBatchFinished -> "未完成"

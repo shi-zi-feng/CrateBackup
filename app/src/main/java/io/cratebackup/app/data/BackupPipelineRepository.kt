@@ -1,8 +1,11 @@
 package io.cratebackup.app.data
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Process
+import androidx.core.content.FileProvider
 import io.cratebackup.app.domain.ActiveBackupState
 import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppItem
@@ -26,6 +29,7 @@ import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.note.CrossBrandNoteRestore
 import io.cratebackup.app.note.NoteMigrationException
 import io.cratebackup.app.note.NoteVendor
+import io.cratebackup.app.shizuku.ShizukuShellHelper
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -131,25 +135,28 @@ data class VerifyOutcome(
 /**
  * 单个归档还原后的业务结果。
  *
- * @property success 还原流程是否成功完成（非 Root 模式成功拉起系统安装器即视为成功）。
+ * @property success 归档已恢复或已移交系统安装器。
+ * @property awaitingInstaller APK 是否已交给系统安装器，等待用户确认。
  * @property message 面向用户的可读结果说明。
  */
 data class RestoreOutcome(
     val success: Boolean,
-    val message: String
+    val message: String,
+    val awaitingInstaller: Boolean = false
 )
 
 /**
  * 核心备份、校验与还原流水线仓库。
  *
- * 统筹 Root 文件采集、多用户分身、系统应用、CE/DE 双区私有数据与登录态元信息，
- * 协调应用预热、Rust 原生引擎调用与 SAF 兼容镜像，
+ * 统筹协调 Root（单次批处理 `su` 暂存、多用户分身、系统应用、CE/DE 双区私有数据与登录态保留）与无 Root 两种模式的文件采集、
+ * 下一应用并发预热、Rust 原生引擎调用、64 分片阶段节拍推进、SAF 镜像拷贝以及系统安装器拉起，
  * 并保证所有临时目录与取消标记文件在 `finally` 中回收。
  *
  * @property workCacheDir 应用私有临时缓存目录（用于暂存与解包）。
  * @property nativeEngine Rust 原生引擎适配器。
  * @property rootShellHelper Root 命令执行助手。
  * @property catalogStore 归档索引持久化存储。
+ * @property shizukuShellHelper 已接入 Shizuku 时用于处理受限外部目录与静默安装。
  * @property safMirrorHelper 可选的 SAF 目录镜像同步助手。
  * @property apkInstallerLauncher 非 Root 模式下将解包后的 APK 移交系统安装器的回调。
  * @property pacing 阶段动画节拍配置。
@@ -160,6 +167,7 @@ class BackupPipelineRepository(
     private val rootShellHelper: RootShellHelper,
     private val catalogStore: ArchiveCatalogStore,
     private val safMirrorHelper: SafMirrorHelper? = null,
+    private val shizukuShellHelper: ShizukuShellHelper? = null,
     private val extendedDataBackupService: ExtendedDataBackupService? = null,
     private val apkInstallerLauncher: ((File) -> Boolean)? = null,
     private val pacing: StagePacingConfig = StagePacingConfig(),
@@ -576,6 +584,22 @@ class BackupPipelineRepository(
                     sourcePaths.add(metaDir.absolutePath)
                     archiveEntries.add("meta")
                 }
+            } else if (settings.mode == BackupMode.SHIZUKU && shizukuShellHelper != null) {
+                // Shizuku 免 Root 增强模式：采集受限的 Android/data、Android/obb 与 Android/media 目录
+                val extStage = shizukuShellHelper.stageExternalAndroidDirs(app.packageName, stagingRoot)
+                if (extStage.hasData) {
+                    sourcePaths.add(File(stagingRoot, "external_data").absolutePath)
+                    archiveEntries.add("external_data")
+                }
+                if (extStage.hasObb) {
+                    sourcePaths.add(File(stagingRoot, "external_obb").absolutePath)
+                    archiveEntries.add("external_obb")
+                }
+                if (extStage.hasMedia) {
+                    sourcePaths.add(File(stagingRoot, "external_media").absolutePath)
+                    archiveEntries.add("external_media")
+                }
+                includesExternalData = extStage.hasAny
             } else {
                 val externalDir = File("/sdcard/Android/data/${app.packageName}/files")
                 if (externalDir.exists() && externalDir.isDirectory && externalDir.canRead()) {
@@ -1733,7 +1757,7 @@ class BackupPipelineRepository(
         val directory = if (cdc) resolveCdcVaultDir(archive.archivePath)?.parentFile else source.parentFile
         val asRoot = settings != null && settings.mode == BackupMode.ROOT &&
             directory == File(settings.backupDirPath) &&
-            (if (cdc) canReadCdcAsRoot(source) else isRootDirectOutput(settings) &&
+            (if (cdc) canReadCdcAsRoot(archive.archivePath) else isRootDirectOutput(settings) &&
                 RootStoragePathResolver.isRootManagedPath(archive.archivePath))
         val expected = archive.blake3Hash.takeIf { it.isNotBlank() }
         val temporaryRoot = File(workCacheDir, "verify_root_${System.nanoTime()}")
@@ -1741,7 +1765,9 @@ class BackupPipelineRepository(
             // 普通目录也优先使用独立的非特权 CLI，使校验线程额度与取消信号按归档隔离。
             val cli = resolveRootCliExecutable()
             val direct = cli?.let {
-                verifyWithCli(it, source, expected, passphrase, cdc, asRoot, false, onProgress)
+                if (asRoot || (source.isFile && source.canRead())) {
+                    verifyWithCli(it, source, expected, passphrase, cdc, asRoot, false, onProgress)
+                } else null
             }
             // 快照是 JSON，旧索引还可能仅保存快照 ID，必须交给专用分块校验器。
             val result = if (direct != null || cdc) direct else {
@@ -1872,15 +1898,17 @@ class BackupPipelineRepository(
 
     /**
      * 限制 CDC 特权读取范围。仓库必须位于受管挂载卷或本应用默认的私有备份目录。
-     * @param snapshot 索引记录中的原始快照路径。
+     * @param archivePath 索引保存的原始路径，按 Android POSIX 路径判断受管卷。
      * @return IO 线程核对路径后给出是否可使用 Root，拒绝穿越段和异常目录结构。
      */
-    private fun canReadCdcAsRoot(snapshot: File): Boolean {
+    private fun canReadCdcAsRoot(archivePath: String): Boolean {
+        val snapshot = File(archivePath)
         val vault = resolveCdcVaultDir(snapshot.absolutePath) ?: return false
-        if (!snapshot.isAbsolute || snapshot.parentFile?.name != "snapshots" ||
+        if (snapshot.parentFile?.name != "snapshots" ||
             !snapshot.name.matches(Regex("snap_[a-zA-Z0-9_-]+[.]json"))
         ) return false
-        if (RootStoragePathResolver.isRootManagedPath(snapshot.absolutePath)) return true
+        if (RootStoragePathResolver.isRootManagedPath(archivePath)) return true
+        if (!snapshot.isAbsolute) return false
         val appDir = workCacheDir.parentFile?.parentFile ?: return false
         return vault.parentFile == File(appDir, "files/CrateBackups") &&
             snapshot.canonicalFile == snapshot.absoluteFile
@@ -1900,7 +1928,7 @@ class BackupPipelineRepository(
         cancelFlag: File,
         callback: BackupProgressCallback
     ): String? {
-        if (cancelFlag.exists() || !canReadCdcAsRoot(snapshot)) return null
+        if (cancelFlag.exists() || !canReadCdcAsRoot(snapshot.path)) return null
         val cli = resolveRootCliExecutable() ?: return null
         val uid = Process.myUid()
         val request = File.createTempFile("restore_cdc_", ".json", target.parentFile)
@@ -1978,6 +2006,7 @@ class BackupPipelineRepository(
      * 让不同应用在同一次仓库独占期间并行校验、解包及切换各自的数据目录。
      * @param scheduler 负责取得仓库锁和等待所有子任务结束的批次调度器。
      * @param archives 按归档 ID 去重的队列。
+     * @param activeMode 批次启动时选择的运行模式。
      * @param passphrase 本次解密口令，不落盘。
      * @param cancelFlag 提供给原生引擎和事务层的共享取消文件，调用方负责在全部任务结束后删除。
      * @param stop 内存取消信号，避免文件写入前领取新任务。
@@ -1990,6 +2019,7 @@ class BackupPipelineRepository(
     internal suspend fun restoreBatch(
         scheduler: RestoreBatchScheduler,
         archives: List<ArchiveRecord>,
+        activeMode: BackupMode,
         passphrase: String?,
         cancelFlag: File,
         stop: kotlinx.coroutines.Deferred<Unit>,
@@ -2002,14 +2032,14 @@ class BackupPipelineRepository(
         onProgress(archive, 0f, "正在准备恢复")
         val result = try {
             restoreLocked(
-                archive, BackupMode.ROOT, passphrase, cancelFlag,
+                archive, activeMode, passphrase, cancelFlag,
                 { directory -> onMedia(archive, directory) }, fileRestoreTarget
             ) { fraction, message -> onProgress(archive, fraction, message) }
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
             RestoreOutcome(false, "已取消还原")
         } catch (_: Exception) {
-            RestoreOutcome(false, "还原失败，请检查归档、Root 授权与可用空间")
+            RestoreOutcome(false, "还原失败，请检查归档、所选运行模式的授权与可用空间")
         }
         onResult(archive, result)
     }
@@ -2020,7 +2050,7 @@ class BackupPipelineRepository(
     /**
      * 在调用方已取得的仓库独占权内执行单项恢复，使用独立暂存目录及按用户和包名隔离的事务。
      * @param archive 待恢复归档。
-     * @param activeMode 当前运行模式，批量入口固定为 Root。
+     * @param activeMode 当前运行模式。
      * @param passphrase 可选解密口令。
      * @param externalCancelFlag 共享取消文件，空时在私有暂存区创建。
      * @param onExtendedMediaExtracted 扩展媒体解包后可选的预览采样回调。
@@ -2053,6 +2083,10 @@ class BackupPipelineRepository(
         try {
             val chain = restoreDependencies(archive)
             if (chain.isEmpty()) return@withContext RestoreOutcome(false, "增量依赖缺失、重复或不匹配，已停止恢复")
+            val cdcVault = if (archive.isCdcSnapshot) {
+                resolveCdcVaultDir(archive.archivePath)
+                    ?: return@withContext RestoreOutcome(false, "去重快照路径无效：未找到 $CDC_VAULT_DIR_NAME 目录")
+            } else null
             var useRootCdc = false
             val files = ArrayList<File>(chain.size)
             val cache = File(workspace, "archives")
@@ -2077,7 +2111,7 @@ class BackupPipelineRepository(
                     } else null
                     if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
                     useRootCdc = (direct == null || !direct.ok || !direct.valid) &&
-                        activeMode == BackupMode.ROOT && canReadCdcAsRoot(file) &&
+                        activeMode == BackupMode.ROOT && canReadCdcAsRoot(layer.archivePath) &&
                         verificationOutcome(direct, true).verifyState != VerifyState.CORRUPTED
                     verified = if (useRootCdc) verifyCdcForRestore(file, expected, true, cancelFlag, reportCheck) else direct
                 } else {
@@ -2131,17 +2165,12 @@ class BackupPipelineRepository(
             }
 
             val unpackManifestJson: String?
-            if (archive.isCdcSnapshot) {
-                val sourceVaultDir = resolveCdcVaultDir(archive.archivePath)
-                    ?: return@withContext RestoreOutcome(
-                        success = false,
-                        message = "去重快照路径无效：未找到 $CDC_VAULT_DIR_NAME 目录"
-                    )
+            if (cdcVault != null) {
                 unpackManifestJson = if (useRootCdc) {
                     restoreCdcWithCli(archiveFile, restoreDir, cancelFlag, callback)
                 } else {
                     val restored = nativeEngine.cdcRestoreSnapshot(
-                        vaultDir = sourceVaultDir.absolutePath,
+                        vaultDir = cdcVault.absolutePath,
                         snapshotPath = archiveFile.absolutePath,
                         targetDir = restoreDir.absolutePath,
                         cancelFlagPath = cancelFlag.absolutePath,
@@ -2328,6 +2357,43 @@ class BackupPipelineRepository(
                     success = true,
                     message = "${archive.appName} (${archive.userLabel}) 应用与数据已还原完成"
                 )
+            } else if (activeMode == BackupMode.SHIZUKU) {
+                val helper = shizukuShellHelper
+                    ?: return@withContext RestoreOutcome(false, "未连接 Shizuku")
+                val hasApks = includesApk && apkFiles.isNotEmpty()
+                val hasExternalData = listOf("data", "obb", "media").any {
+                    File(restoreDir, "external_$it").isDirectory
+                }
+                if (!hasApks && !hasExternalData) {
+                    return@withContext RestoreOutcome(false, "归档内没有 Shizuku 可恢复的 APK 或外部应用数据")
+                }
+                if (hasApks) {
+                    onProgress(0.70f, "正在静默安装 ${archive.appName}...")
+                    val installed = installerMutex.withLock {
+                        if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                        helper.installApksSilently(apkFiles)
+                    }
+                    if (!installed) {
+                        return@withContext RestoreOutcome(
+                            success = false,
+                            message = "Shizuku 静默安装失败，请检查 Shizuku 授权状态"
+                        )
+                    }
+                }
+                // 静默安装完成后可能已经取消，开始写入外部数据前重新检查批次标记。
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                if (hasExternalData) {
+                    onProgress(0.88f, "正在恢复外部应用数据...")
+                    val restored = helper.restoreExternalAndroidDirs(archive.packageName, restoreDir)
+                    if (!restored.isSuccess) {
+                        return@withContext RestoreOutcome(false, "Shizuku 外部应用数据恢复失败，请检查授权与可用空间")
+                    }
+                }
+                onProgress(1f, "应用与外部数据已还原完成")
+                RestoreOutcome(
+                    success = true,
+                    message = "${archive.appName} 已通过 Shizuku 静默还原完成"
+                )
             } else {
                 val baseApk = apkFiles.firstOrNull()
                     ?: return@withContext RestoreOutcome(
@@ -2336,7 +2402,10 @@ class BackupPipelineRepository(
                     )
 
                 onProgress(0.85f, "正在拉起系统安装器...")
-                val launched = apkInstallerLauncher?.invoke(baseApk) ?: false
+                val launched = installerMutex.withLock {
+                    if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                    apkInstallerLauncher?.invoke(baseApk) ?: false
+                }
                 if (!launched) {
                     return@withContext RestoreOutcome(
                         success = false,
@@ -2347,7 +2416,8 @@ class BackupPipelineRepository(
                 onProgress(1f, "已拉起系统安装器，请在系统弹窗中确认安装")
                 RestoreOutcome(
                     success = true,
-                    message = "已为 ${archive.appName} 拉起系统安装器"
+                    message = "APK 已交给系统安装器，请确认安装",
+                    awaitingInstaller = true
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -2355,7 +2425,7 @@ class BackupPipelineRepository(
         } catch (error: Exception) {
             RestoreOutcome(
                 success = false,
-                message = if (cancelFlag.exists()) "已取消还原" else "还原失败，请检查归档、Root 授权与可用空间"
+                message = if (cancelFlag.exists()) "已取消还原" else "还原失败，请检查归档、所选运行模式的授权与可用空间"
             )
         } finally {
             if (ownsCancelFlag) {
@@ -2370,9 +2440,13 @@ class BackupPipelineRepository(
     /**
      * 在 IO 协程独占仓库后取得快照锁，逐个核对本卷快照目录、索引和应用进程读取能力。
      * @param backupDirPath 当前配置的仓库父目录，其他卷及 SAF 缓存不参与回收。
+     * @param appOwnedDirectory 免 Root 任务的默认应用专属目录，经调用方核对后使用应用权限交叉检查。
      * @return 原生回收结果，访问受限、索引不完整或清单为空时不调用删除接口。
      */
-    suspend fun pruneCdcVault(backupDirPath: String): CdcPruneResult = ArchiveOperationGate.exclusive withContext@{
+    suspend fun pruneCdcVault(
+        backupDirPath: String,
+        appOwnedDirectory: Boolean = false
+    ): CdcPruneResult = ArchiveOperationGate.exclusive withContext@{
         cdcMutex.withLock {
             val skipped = CdcPruneResult(ok = false, error = "无法确认全部去重快照，已跳过清理")
             try {
@@ -2396,7 +2470,7 @@ class BackupPipelineRepository(
                 ) return@withLock skipped
 
                 // ColorOS 可能只向应用进程显示部分文件。Root 枚举和应用枚举必须完全一致。
-                if (RootStoragePathResolver.isRootManagedPath(backupDirPath)) {
+                if (!appOwnedDirectory && RootStoragePathResolver.isRootManagedPath(backupDirPath)) {
                     val dir = RootShellHelper.quoteShellArg(snapshots.absolutePath)
                     val listing = rootShellHelper.execSu("cd $dir && find . -mindepth 1 -maxdepth 1 -print")
                     if (!listing.isSuccess || listing.stderr.isNotBlank() ||
@@ -2416,9 +2490,10 @@ class BackupPipelineRepository(
      * 等待在途备份和恢复结束，独占仓库后复核最新锁定状态、路径与增量依赖。删除失败或仍有子归档时保留索引。
      *
      * @param archive 待删除的归档记录。
+     * @param allowRoot 是否允许在应用权限删除失败后使用 Root 删除受管路径。
      * @return 更新后的归档列表。
      */
-    suspend fun deleteArchive(archive: ArchiveRecord): List<ArchiveRecord> =
+    suspend fun deleteArchive(archive: ArchiveRecord, allowRoot: Boolean = false): List<ArchiveRecord> =
         ArchiveOperationGate.exclusive withContext@{
             val records = catalogStore.loadRecords(pruneMissing = false)
             val current = records.singleOrNull { it.id == archive.id } ?: return@withContext records
@@ -2426,11 +2501,10 @@ class BackupPipelineRepository(
                 records.any { it.parentArchiveId == current.id }
             ) return@withContext records
             val file = File(current.archivePath)
-            val deleted = if (RootStoragePathResolver.isRootManagedPath(current.archivePath)) {
-                rootShellHelper.deleteRootPath(current.archivePath)
-            } else {
-                runCatching { file.delete() }.getOrDefault(false)
-            }
+            val deletedByApp = runCatching { file.delete() }.getOrDefault(false)
+            val deleted = deletedByApp ||
+                (allowRoot && RootStoragePathResolver.isRootManagedPath(current.archivePath) &&
+                    rootShellHelper.deleteRootPath(current.archivePath))
             if (deleted) catalogStore.removeRecord(current.id) else records
         }
 
@@ -2722,6 +2796,28 @@ class BackupPipelineRepository(
          * Rust Root 零暂存直读 CLI 在 `nativeLibraryDir` 中的固定文件名。
          */
         const val ROOT_CLI_BIN_NAME: String = "libcratebackup_cli.so"
+
+        /**
+         * 构造非 Root 模式下通过 [FileProvider] 拉起系统 APK 安装器的标准启动器。
+         *
+         * @param context 应用上下文。
+         * @return 接收解包 APK 文件并返回是否成功启动安装器的函数。
+         */
+        fun createSystemApkInstaller(context: Context): (File) -> Boolean = { apkFile ->
+            try {
+                val authority = "${context.packageName}.fileprovider"
+                val contentUri = FileProvider.getUriForFile(context, authority, apkFile)
+                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(installIntent)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
     }
 }
 

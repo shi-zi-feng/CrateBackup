@@ -965,7 +965,7 @@ open class RootShellHelper {
      * @param onStdoutLine 可选标准输出逐行回调（在 `Dispatchers.IO` 线程触发）。
      * @return 执行结果，包括退出码、UTF-8 输出与超时状态。
      */
-    suspend fun execSu(
+    open suspend fun execSu(
         command: String,
         timeoutMs: Long = 30_000L,
         cancelCheck: (() -> Boolean)? = null,

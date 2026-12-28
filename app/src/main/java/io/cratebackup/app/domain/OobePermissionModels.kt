@@ -33,20 +33,7 @@ data class OobeModePermissionCheck(
 )
 
 /**
- * 新引导只依据最近一次超级用户检测决定是否放行，无 I/O 或状态写入。
- * @param rootAvailable 是否已确认 su 返回超级用户身份。
- * @return 授权结果与可展示的重试提示。
- */
-fun checkRootPermission(rootAvailable: Boolean): OobeModePermissionCheck =
-    if (rootAvailable) OobeModePermissionCheck(isAllowed = true)
-    else OobeModePermissionCheck(
-        isAllowed = false,
-        reason = "请在 Magisk、KernelSU 或 APatch 中授予 CrateBackup Root 权限后重新检测。",
-        actionType = OobePermissionAction.REFRESH_ROOT
-    )
-
-/**
- * 兼容旧版模式判定接口。当前引导只调用 [checkRootPermission]。
+ * 依据当前真实权限快照评估用户所选 [BackupMode] 是否允许通过 OOBE 校验。
  *
  * 判定规则：
  * - [BackupMode.ROOT]：必须已检测到可用的 `su`（`uid=0`）权限；
@@ -65,7 +52,15 @@ fun evaluateOobeModePermission(
     shizukuAvailable: Boolean,
     shizukuGranted: Boolean
 ): OobeModePermissionCheck = when (mode) {
-    BackupMode.ROOT -> checkRootPermission(rootAvailable)
+    BackupMode.ROOT -> if (rootAvailable) {
+        OobeModePermissionCheck(isAllowed = true)
+    } else {
+        OobeModePermissionCheck(
+            isAllowed = false,
+            reason = "尚未检测到可用的 Root（su）权限。请在 Magisk / KernelSU / APatch 中授予本应用权限后重新检测，或改用无 Root 轻享模式。",
+            actionType = OobePermissionAction.REFRESH_ROOT
+        )
+    }
 
     BackupMode.SHIZUKU -> when {
         !shizukuAvailable -> OobeModePermissionCheck(

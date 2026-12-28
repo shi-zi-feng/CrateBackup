@@ -160,7 +160,7 @@ private enum class SubFlowRoute(val depth: Int) {
  * - 主框架与子流程之间采用 [MotionTokens.directionalHorizontalSlideSpec] 方向性水平滑动；
  * - 顶层三标签切换采用 [MotionTokens.directionalTabSwitchSpec] 轻量方向性微移。
  *
- * @param viewModel 应用主状态管理 ViewModel。
+ * @param viewModel 应用主状态管理 ViewModel，负责异步复核所选运行模式、保存引导设置及管理任务生命周期。
  */
 @Composable
 fun CrateBackupApp(
@@ -251,10 +251,13 @@ fun CrateBackupApp(
                         uiState = uiState,
                         onUpdateThemeStyle = viewModel::updateThemeStyle,
                         onCheckRoot = viewModel::checkRootStatus,
+                        onCheckShizuku = viewModel::checkShizukuStatus,
+                        onRequestShizukuPermission = viewModel::requestShizukuPermission,
                         onVerifyModePermission = viewModel::verifyOobeModePermission,
                         onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
-                        onCompleteOobe = { customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onFailure ->
+                        onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onFailure ->
                             viewModel.completeOobe(
+                                mode = mode,
                                 customDirPath = customDirPath,
                                 treeUri = treeUri,
                                 themeStyle = themeStyle,
@@ -356,10 +359,15 @@ fun CrateBackupApp(
                                             SettingsScreen(
                                                 settings = uiState.settings,
                                                 rootAvailable = uiState.rootAvailable,
+                                                shizukuAvailable = uiState.shizukuAvailable,
+                                                shizukuGranted = uiState.shizukuGranted,
                                                 batteryOptimizationIgnored = uiState.batteryOptimizationIgnored,
                                                 onUpdateThemeStyle = viewModel::updateThemeStyle,
                                                 onUpdateShowMediaThumbnailsInAnimation = viewModel::updateShowMediaThumbnailsInAnimation,
                                                 onCheckRoot = viewModel::checkRootStatus,
+                                                onCheckShizuku = viewModel::checkShizukuStatus,
+                                                onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                                                onUpdateBackupMode = viewModel::updateBackupMode,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
                                                 onUpdatePerformance = viewModel::updatePerformance,
                                                 onUpdateWorkshop = viewModel::updateWorkshop,

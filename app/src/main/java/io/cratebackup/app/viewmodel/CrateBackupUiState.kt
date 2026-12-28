@@ -7,6 +7,7 @@ import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.ArchiveBrowserUiState
 import io.cratebackup.app.domain.ArchiveRecord
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupSettings
@@ -41,6 +42,8 @@ data class VerificationUiState(
  *
  * @property settings 当前持久化的全局备份设置。
  * @property rootAvailable 当前设备是否检测到可用 Root（`su`）权限。
+ * @property shizukuAvailable 当前设备是否检测到运行中的 Shizuku 服务。
+ * @property shizukuGranted 当前应用是否已获得 Shizuku 授权。
  * @property batteryOptimizationIgnored 当前应用是否已加入系统电池优化白名单。
  * @property apps 设备上扫描到的可备份应用列表（含主空间用户应用、多用户分身应用及系统应用）。
  * @property isLoadingApps 是否正在扫描已安装应用列表。
@@ -75,6 +78,8 @@ data class VerificationUiState(
 data class CrateBackupUiState(
     val settings: BackupSettings = BackupSettings(),
     val rootAvailable: Boolean = false,
+    val shizukuAvailable: Boolean = false,
+    val shizukuGranted: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
     val apps: List<AppItem> = emptyList(),
     val isLoadingApps: Boolean = false,
@@ -110,7 +115,7 @@ data class CrateBackupUiState(
 ) {
 
     /**
-     * 获取应用备份范围，未设置时默认包含安装包及应用数据。
+     * 获取指定应用实例当前生效的备份内容范围（若未单独设置，则默认开启本体，并在 Root/Shizuku 模式下默认开启数据）。
      *
      * @param appKey 应用多用户唯一键（`"$userId:$packageName"`）。
      * @return 该应用的 [AppBackupScope]。
@@ -118,7 +123,7 @@ data class CrateBackupUiState(
     fun scopeFor(appKey: String): AppBackupScope {
         return appBackupScopes[appKey] ?: AppBackupScope(
             includeApk = true,
-            includeData = true
+            includeData = settings.mode == BackupMode.ROOT || settings.mode == BackupMode.SHIZUKU
         )
     }
 }

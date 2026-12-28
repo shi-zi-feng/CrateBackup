@@ -100,13 +100,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.BuildConfig
 import io.cratebackup.app.domain.AppThemeStyle
-import io.cratebackup.app.domain.WorkshopConfig
-import io.cratebackup.app.domain.WorkshopMode
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.PerformanceConfig
 import io.cratebackup.app.domain.PerformanceMode
 import io.cratebackup.app.domain.ScheduleBackupConfig
+import io.cratebackup.app.domain.WorkshopConfig
+import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.service.BatteryOptimizationHelper
 import io.cratebackup.app.worker.ScheduledBackupWorker
 import io.cratebackup.app.ui.components.CartoonButton
@@ -151,8 +152,8 @@ private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit
  *
  * 分组结构：
  * 1. **外观与体验**：界面主题风格实时切换（卡通纸箱工坊 / Material Design 3）与双色预览胶囊。
- * 2. **Root 权限**：查看授权状态并按需重新检测。
- * 3. **存储与压缩引擎**：性能与并发、Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像。
+ * 2. **权限与备份模式**：Root / Shizuku / 无 Root 模式切换、权限状态检测与 Shizuku 授权入口。
+ * 3. **存储与压缩引擎**：性能与并发、压缩等级、增量备份、CDC 去重、系统应用显示、备份目录与 SAF 镜像。
  * 4. **安全与自动化**：归档密码保护与默认口令、定时自动增量备份策略、后台保活守护与电池优化白名单。
  * 5. **传输与高级工具**：局域网互传 / FTP / 性能压测实验室统一入口卡片。
  *
@@ -163,13 +164,18 @@ private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit
  *
  * @param settings 当前持久化的全局备份设置。
  * @param rootAvailable 当前设备是否检测到可用 Root 权限。
+ * @param shizukuAvailable 当前设备是否检测到运行中的 Shizuku 服务。
+ * @param shizukuGranted 当前应用是否已获得 Shizuku 授权。
  * @param batteryOptimizationIgnored 当前应用是否已加入系统电池优化白名单。
  * @param onUpdateThemeStyle 切换界面主题风格回调。
  * @param onUpdateShowMediaThumbnailsInAnimation 切换动画是否显示隐私模糊照片/视频缩略图回调。
  * @param onCheckRoot 重新检测 Root 权限回调。
+ * @param onCheckShizuku 重新检测 Shizuku 服务状态回调。
+ * @param onRequestShizukuPermission 请求 Shizuku 授权回调。
+ * @param onUpdateBackupMode 切换备份模式回调。
  * @param onUpdateCompressionLevel 切换压缩等级回调。
  * @param onUpdatePerformance 在主线程提交用户修改的性能配置字段。
- * @param onUpdateWorkshop 提交独立于任务并发设置的工坊展示偏好。
+ * @param onUpdateWorkshop 提交恢复和校验舞台的展示偏好，与后台任务并发额度独立。
  * @param onUpdateEncryption 更新加密开关与默认口令回调。
  * @param onUpdateIncrementalEnabled 切换 Rust BLAKE3 增量备份开关回调。
  * @param onUpdateCdcDedupeEnabled 切换省空间块级去重仓开关回调。
@@ -186,9 +192,14 @@ private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit
 fun SettingsScreen(
     settings: BackupSettings,
     rootAvailable: Boolean,
+    shizukuAvailable: Boolean,
+    shizukuGranted: Boolean,
     batteryOptimizationIgnored: Boolean,
     onUpdateThemeStyle: (AppThemeStyle) -> Unit,
     onCheckRoot: () -> Unit,
+    onCheckShizuku: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onUpdateBackupMode: (BackupMode) -> Unit,
     onUpdateCompressionLevel: (CompressionLevel) -> Unit,
     onUpdatePerformance: ((PerformanceConfig) -> PerformanceConfig) -> Unit,
     onUpdateWorkshop: ((WorkshopConfig) -> WorkshopConfig) -> Unit,
@@ -251,7 +262,7 @@ fun SettingsScreen(
     ) { uri: Uri? ->
         if (uri != null) onUpdateBackupDirectory(settings.backupDirPath, uri.toString())
     }
-    if (showRootPicker) {
+    if (showRootPicker && settings.mode == BackupMode.ROOT && rootAvailable) {
         RootBackupDirectoryDialog(onDismiss = { showRootPicker = false }) { path ->
             showRootPicker = false
             onUpdateBackupDirectory(path, null)
@@ -355,7 +366,7 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(14.dp)
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("工坊动画", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                    Text("恢复与校验动画", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
                     WorkshopMode.entries.chunked(2).forEach { modes ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             modes.forEach { mode ->
@@ -374,7 +385,7 @@ fun SettingsScreen(
                             WorkshopMode.SMART -> "任务较多时自动简化纸箱。工位只影响显示，不改变实际并发。"
                             WorkshopMode.FULL -> "保留体素、纸箱表情和扫描光效，耗电较高。"
                             WorkshopMode.SIMPLE -> "减少体素和光效，保留纸箱与进度。"
-                            WorkshopMode.OFF -> "备份、恢复和校验仅显示进度列表，不绘制工坊动画。"
+                            WorkshopMode.OFF -> "恢复和校验仅显示进度列表。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant
@@ -408,7 +419,7 @@ fun SettingsScreen(
                     }
                     SettingsSwitchRow(
                         title = "显示单项进度百分比",
-                        subtitle = "备份、恢复和校验均始终跟随真实进度",
+                        subtitle = "在恢复和校验队列中显示每项任务的实际进度",
                         checked = config.showPercent,
                         onCheckedChange = { enabled -> onUpdateWorkshop { it.copy(showPercent = enabled) } }
                     )
@@ -417,12 +428,13 @@ fun SettingsScreen(
         }
 
         // 在设置中保留授权诊断入口，允许从系统权限管理器返回后手动复核。
+        // ==================== 分组 2：权限与备份模式 ====================
         item(key = "group_permissions", contentType = "settings_group") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SettingsGroupHeader(
                     icon = Icons.Rounded.AdminPanelSettings,
-                    title = "Root 权限",
-                    subtitle = "备份与恢复需要超级用户授权"
+                    title = "权限与备份模式",
+                    subtitle = "切换打包提权方式并检测 Root / Shizuku 环境"
                 )
                 CartoonCard(
                     modifier = Modifier.fillMaxWidth(),
@@ -436,22 +448,128 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (rootAvailable) "Root 已就绪" else "未获得 Root 权限",
+                                text = "运行模式",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
-                                color = if (rootAvailable) scheme.onSurface else scheme.error
+                                color = scheme.onSurface
                             )
                             CartoonChip(
                                 text = "重新检测",
                                 icon = Icons.Rounded.Refresh,
                                 containerColor = CrateColors.KraftPaperSurface,
-                                onClick = onCheckRoot
+                                onClick = {
+                                    onCheckRoot()
+                                    onCheckShizuku()
+                                }
                             )
                         }
-                        if (!rootAvailable) {
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CartoonButton(
+                                text = "Root",
+                                containerColor = if (settings.mode == BackupMode.ROOT) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.ROOT) }
+                            )
+                            CartoonButton(
+                                text = "Shizuku",
+                                containerColor = if (settings.mode == BackupMode.SHIZUKU) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.SHIZUKU) }
+                            )
+                            CartoonButton(
+                                text = "无 Root",
+                                containerColor = if (settings.mode == BackupMode.NON_ROOT) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                modifier = Modifier.weight(1f),
+                                shadowOffset = 2.dp,
+                                onClick = { onUpdateBackupMode(BackupMode.NON_ROOT) }
+                            )
+                        }
+
+                        AnimatedContent(
+                            targetState = settings.mode,
+                            transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion) },
+                            label = "settingsModeDesc"
+                        ) { activeMode ->
                             Text(
-                                text = "请在 Magisk、KernelSU 或 APatch 中允许 CrateBackup 使用超级用户权限。",
+                                text = when (activeMode) {
+                                    BackupMode.ROOT -> "Root 完整模式：备份应用本体、私有数据与登录状态及多用户分身。"
+                                    BackupMode.SHIZUKU -> "Shizuku 增强模式：免 Root 静默装包并支持外部应用数据目录。"
+                                    BackupMode.NON_ROOT -> "无 Root 轻享模式：备份应用安装包与可读外部文件。"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = scheme.onSurfaceVariant
+                            )
+                        }
+
+                        SettingsGroupDivider()
+
+                        // 权限实时状态胶囊行。
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CartoonChip(
+                                text = if (rootAvailable) "Root 已就绪" else "Root 未检测",
+                                containerColor = if (rootAvailable) {
+                                    CrateColors.StampGreenLight
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                onClick = onCheckRoot
+                            )
+                            CartoonChip(
+                                text = when {
+                                    shizukuGranted -> "Shizuku 已授权"
+                                    shizukuAvailable -> "Shizuku 待授权"
+                                    else -> "Shizuku 未运行"
+                                },
+                                containerColor = if (shizukuGranted) {
+                                    CrateColors.StampGreenLight
+                                } else if (shizukuAvailable) {
+                                    CrateColors.TapeAmber
+                                } else {
+                                    CrateColors.KraftPaperSurface
+                                },
+                                onClick = {
+                                    if (shizukuAvailable && !shizukuGranted) {
+                                        onRequestShizukuPermission()
+                                    } else {
+                                        onCheckShizuku()
+                                    }
+                                }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = shizukuAvailable && !shizukuGranted,
+                            enter = MotionTokens.expandCollapseEnter(reducedMotion),
+                            exit = MotionTokens.expandCollapseExit(reducedMotion)
+                        ) {
+                            CartoonButton(
+                                text = "立即请求 Shizuku 授权",
+                                leadingIcon = Icons.Rounded.Bolt,
+                                containerColor = CrateColors.StampGreenLight,
+                                modifier = Modifier.fillMaxWidth(),
+                                shadowOffset = 2.dp,
+                                onClick = onRequestShizukuPermission
                             )
                         }
                     }
@@ -659,13 +777,15 @@ fun SettingsScreen(
                                     onClick = onResetBackupDirectoryToDefault
                                 )
                             }
-                            CartoonButton(
-                                text = "使用 Root 浏览内部存储",
-                                modifier = Modifier.fillMaxWidth(),
-                                containerColor = CrateColors.KraftPaperSurface,
-                                enabled = rootAvailable,
-                                onClick = { showRootPicker = true }
-                            )
+                            if (settings.mode == BackupMode.ROOT) {
+                                CartoonButton(
+                                    text = "使用 Root 浏览内部存储",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    containerColor = CrateColors.KraftPaperSurface,
+                                    enabled = rootAvailable,
+                                    onClick = { showRootPicker = true }
+                                )
+                            }
                             Text(
                                 text = "保存前会检查目录读写能力。选择原备份目录可重新扫描 .cbak 文件。恢复默认目录会释放系统目录授权并清理缓存副本。",
                                 style = MaterialTheme.typography.bodySmall,

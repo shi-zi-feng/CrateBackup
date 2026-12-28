@@ -27,6 +27,7 @@ import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import io.cratebackup.app.service.KeepAliveForegroundService
+import io.cratebackup.app.shizuku.ShizukuShellHelper
 import io.cratebackup.app.widget.CrateBackupWidgetProvider
 import java.io.File
 import java.text.SimpleDateFormat
@@ -43,7 +44,7 @@ import kotlinx.coroutines.flow.first
  * 1. 校验触发条件：若非强制执行（[ScheduleBackupManager.INPUT_FORCE_RUN]），则检查定时开关与夜间时段（`00:00..05:59`）；
  * 2. 尝试通过 [setForeground] 提升为 `dataSync` 前台任务以绕过 WorkManager 10 分钟限制（Android 12+ 后台受限时安全降级）；
  * 3. 确定目标应用集合：优先对历史已备份应用执行增量更新，若仓库为空则备份全部第三方用户应用；
- * 4. 校验 Root 与加密凭据，按前台共用的设备并发额度执行增量打包。
+ * 4. 复核所选模式的权限状态和加密凭据，按前台共用的设备并发额度执行增量打包。
  * 5. 全部目标完成才允许清理，保护锁定记录及所有保留版本依赖的增量链；
  *    在仓库索引与磁盘快照一致时允许回收孤立数据块；
  * 6. 在 `finally` 中释放临时取消标记、刷新桌面小组件统计并恢复后台守护通知文案。
@@ -59,7 +60,7 @@ class ScheduledBackupWorker(
     /**
      * 执行定时或一键触发的后台增量备份与过期快照清理。
      *
-     * @return 缺少 Root 或加密凭据、备份未全部完成（含镜像失败）或出现异常时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
+     * @return Root 模式缺少授权、缺少加密凭据、备份未全部完成（含镜像失败）或出现异常时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
      */
     override suspend fun doWork(): Result {
         val forceRun = inputData.getBoolean(ScheduleBackupManager.INPUT_FORCE_RUN, false)
@@ -80,6 +81,7 @@ class ScheduledBackupWorker(
         }
 
         val rootShellHelper = RootShellHelper()
+        val shizukuShellHelper = ShizukuShellHelper()
         val nativeEngine = DefaultRustNativeEngine()
         val catalogStore = ArchiveCatalogStore(
             File(applicationContext.filesDir, CATALOG_FILE_NAME)
@@ -96,6 +98,7 @@ class ScheduledBackupWorker(
             rootShellHelper = rootShellHelper,
             catalogStore = catalogStore,
             safMirrorHelper = safMirrorHelper,
+            shizukuShellHelper = shizukuShellHelper,
             nativeLibraryDir = applicationContext.applicationInfo.nativeLibraryDir?.let(::File)
         )
 
@@ -114,9 +117,13 @@ class ScheduledBackupWorker(
         try {
             val rootAvailable = settings.mode == BackupMode.ROOT && rootShellHelper.isRootAvailable()
             // ColorOS 可能在任务排队期间回收授权；此时不能继续生成缺失私有数据的备份。
-            if (!rootAvailable) {
+            if (settings.mode == BackupMode.ROOT && !rootAvailable) {
                 Log.w(TAG, "后台备份已停止，请检查 Root 授权")
                 return Result.failure()
+            }
+            if (settings.mode == BackupMode.SHIZUKU && !shizukuShellHelper.hasShizukuPermission()) {
+                // Shizuku 不可用时沿用本地定时备份的降级行为，只尝试当前权限可访问的内容。
+                Log.w(TAG, "当前为 Shizuku 模式但服务未就绪或未授权，本次定时备份仅尝试可用部分")
             }
             if (settings.encryptionEnabled && settings.defaultPassphrase.isEmpty()) {
                 Log.w(TAG, "后台备份已停止，请重新设置加密口令")
@@ -218,7 +225,10 @@ class ScheduledBackupWorker(
                     rootAvailable = rootAvailable
                 )
                 if (!isStopped && File(settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME).isDirectory) {
-                    pipelineRepository.pruneCdcVault(settings.backupDirPath)
+                    pipelineRepository.pruneCdcVault(
+                        settings.backupDirPath,
+                        appOwnedDirectory = !rootAvailable && settings.backupDirPath == settingsRepository.defaultBackupDirPath()
+                    )
                 }
             }
 
@@ -354,6 +364,8 @@ class ScheduledBackupWorker(
         rootShellHelper: RootShellHelper,
         rootAvailable: Boolean
     ): Boolean {
+        val file = File(path)
+        if (runCatching { file.delete() }.getOrDefault(false)) return true
         if (RootStoragePathResolver.isRootManagedPath(path)) {
             if (!rootAvailable) {
                 Log.w(TAG, "缺乏 Root 权限，跳过删除受管路径")
@@ -366,8 +378,7 @@ class ScheduledBackupWorker(
                 .getOrDefault(false)
         }
         return runCatching {
-            val file = File(path)
-            !file.exists() || file.delete()
+            !file.exists()
         }.onFailure { err ->
             Log.w(TAG, "删除本地文件异常: ${err.javaClass.simpleName}")
         }.getOrDefault(false)

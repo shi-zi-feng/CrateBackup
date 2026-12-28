@@ -52,6 +52,7 @@ import io.cratebackup.app.domain.PerformanceConfig
 import io.cratebackup.app.domain.WorkshopConfig
 import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.domain.VerifyIssue
+import io.cratebackup.app.domain.ExtendedBackupUiState
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.ExtendedVisualFrame
 import io.cratebackup.app.domain.FtpConfig
@@ -70,7 +71,7 @@ import io.cratebackup.app.domain.SortDirection
 import io.cratebackup.app.domain.VerifyStage
 import io.cratebackup.app.domain.VerifyState
 import io.cratebackup.app.domain.VerifyUiState
-import io.cratebackup.app.domain.checkRootPermission
+import io.cratebackup.app.domain.evaluateOobeModePermission
 import io.cratebackup.app.domain.filterByRestoreScope
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.extended.ExtendedDataBackupService
@@ -78,6 +79,7 @@ import io.cratebackup.app.nativebridge.BackupProgressCallback
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import io.cratebackup.app.service.BatteryOptimizationHelper
 import io.cratebackup.app.service.KeepAliveForegroundService
+import io.cratebackup.app.shizuku.ShizukuShellHelper
 import io.cratebackup.app.transfer.QrCodeHelper
 import io.cratebackup.app.widget.CrateBackupWidgetProvider
 import io.cratebackup.app.worker.ScheduleBackupManager
@@ -111,7 +113,7 @@ import kotlinx.coroutines.withContext
  * CrateBackup 主界面视图模型。
  *
  * 统一管理引导页（OOBE）、多用户/系统应用扫描、分类筛选、基于 `appKey`（`"$userId:$packageName"`）的独立选择与批量备份流水线、
- * 协作式取消、BLAKE3 校验、Root 还原以及 DataStore 配置持久化。
+ * 协作式取消、BLAKE3 校验、Root/非 Root 还原以及 DataStore 配置持久化。
  *
  * @property application Android 应用实例，用于访问上下文、包管理器与存储目录。
  */
@@ -121,6 +123,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private val backupSelectionStore = BackupSelectionStore(application)
     private val initialBackupSelection = backupSelectionStore.load()
     private val rootShellHelper = RootShellHelper()
+    private val shizukuShellHelper = ShizukuShellHelper()
     private val scheduleBackupManager = ScheduleBackupManager(application)
     private val extendedDataBackupService = ExtendedDataBackupService(application, rootShellHelper)
     private val appScanner = InstalledAppScanner(application, rootShellHelper)
@@ -145,7 +148,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         rootShellHelper = rootShellHelper,
         catalogStore = catalogStore,
         safMirrorHelper = safMirrorHelper,
+        shizukuShellHelper = shizukuShellHelper,
         extendedDataBackupService = extendedDataBackupService,
+        apkInstallerLauncher = BackupPipelineRepository.createSystemApkInstaller(application),
         nativeLibraryDir = application.applicationInfo.nativeLibraryDir?.let(::File)
     )
 
@@ -232,8 +237,31 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     init {
         observeSettings()
+        registerShizukuListeners()
         checkRootStatus()
+        checkShizukuStatus()
         // 归档列表的首次刷新由 observeSettings() 的初始快照统一触发，避免冷启动重复扫描。
+    }
+
+    /**
+     * 监听 Shizuku 授权弹窗结果与 Binder 上下线事件，确保用户授予/撤销权限或启停服务后
+     * 界面状态与 OOBE 放行条件立即同步刷新，避免必须手动点击刷新才能继续。
+     */
+    private fun registerShizukuListeners() {
+        shizukuShellHelper.registerStateListeners(
+            onPermissionResult = { requestCode, granted ->
+                checkShizukuStatus()
+                // 仅对本应用发起的授权请求弹出结果提示，避免干扰其他回调。
+                if (requestCode == ShizukuShellHelper.DEFAULT_PERMISSION_REQUEST_CODE && !granted) {
+                    _uiState.update {
+                        it.copy(toastMessage = "Shizuku 授权已拒绝，请重新授权或改用其他模式")
+                    }
+                }
+            },
+            onBinderStateChanged = {
+                checkShizukuStatus()
+            }
+        )
     }
 
     /**
@@ -270,8 +298,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 完成首次启动引导，异步复核 Root 后保存目录、主题与可选定时策略。
-     * 复核失败时保留旧配置，通知引导页返回授权或目录选择步骤。
+     * 完成首次启动引导，在 IO 复核所选模式和目录后保存配置。失败时由引导页显示中文提示。
+     * @param mode 本次选择的运行模式。
      * @param customDirPath 可选自定义本地路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
      * @param themeStyle 用户选定的界面主题风格（默认取当前配置值）。
@@ -280,6 +308,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @param onFailure 主线程失败回调，传递安全提示，第二个参数表示是否应返回目录选择。
      */
     fun completeOobe(
+        mode: BackupMode,
         customDirPath: String?,
         treeUri: String?,
         themeStyle: AppThemeStyle = uiState.value.settings.themeStyle,
@@ -288,21 +317,22 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         onFailure: ((String, Boolean) -> Unit)? = null
     ) {
         viewModelScope.launch {
-            val permissionCheck = verifyOobeModePermission()
+            // 落盘完成标记前再次执行真实权限复核，防止在引导后续步骤停留期间权限被回收或 Shizuku 停止。
+            val permissionCheck = verifyOobeModePermission(mode)
             if (!permissionCheck.isAllowed) {
-                val reason = permissionCheck.reason ?: "请先授予 Root 权限"
+                val reason = permissionCheck.reason ?: "请检查所选运行模式的授权"
                 onFailure?.invoke(reason, false)
                 return@launch
             }
             val resolvedDirPath = BackupDirectoryAccess.prepare(
-                getApplication<Application>(), rootShellHelper, customDirPath, treeUri
+                getApplication<Application>(), rootShellHelper, customDirPath, treeUri, mode
             )
             if (resolvedDirPath == null) {
                 onFailure?.invoke(BackupDirectoryAccess.UNAVAILABLE, true)
                 return@launch
             }
             try {
-                settingsRepository.completeOobe(resolvedDirPath, treeUri, themeStyle)
+                settingsRepository.completeOobe(mode, resolvedDirPath, treeUri, themeStyle)
             } catch (_: java.io.IOException) {
                 onFailure?.invoke("保存设置失败，请检查可用空间后重试", true)
                 return@launch
@@ -313,20 +343,98 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             if (enableAutoSchedule) {
                 updateScheduleConfig(_uiState.value.settings.scheduleConfig.copy(enabled = true))
             }
-            _uiState.update { it.copy(toastMessage = "Root 已就绪，欢迎使用 CrateBackup") }
+            val modeLabel = when (mode) {
+                BackupMode.ROOT -> "Root 全量模式"
+                BackupMode.SHIZUKU -> "Shizuku 增强模式"
+                BackupMode.NON_ROOT -> "无 Root 轻享模式"
+            }
+            _uiState.update { it.copy(toastMessage = "已进入 CrateBackup · $modeLabel") }
         }
     }
 
     /**
-     * 引导继续或启动备份前在 IO 调度器执行 su 复核，授权改变时刷新应用列表。
-     * @return 本次实际权限检查结果，授权失效时禁止继续。
+     * 在用户点击「下一步」或完成引导前，实时复核指定 [BackupMode] 所需的真实权限并同步刷新界面状态。
+     *
+     * 所有 `su` 与 Shizuku Binder 检测均在 `Dispatchers.IO` 执行，绝不阻塞主线程；
+     * 若 Root 权限状态发生变化，会同步触发应用列表重扫以保持多用户分身视图一致。
+     *
+     * @param mode 待校验的目标运行模式。
+     * @return 最新实时权限快照对应的 [OobeModePermissionCheck]。
      */
-    suspend fun verifyOobeModePermission(): OobeModePermissionCheck {
-        val previous = _uiState.value.rootAvailable
-        val available = withContext(Dispatchers.IO) { rootShellHelper.isRootAvailable() }
-        _uiState.update { it.copy(rootAvailable = available) }
-        if (available != previous) refreshApps()
-        return checkRootPermission(available)
+    suspend fun verifyOobeModePermission(mode: BackupMode): OobeModePermissionCheck =
+        when (mode) {
+            BackupMode.ROOT -> {
+                val previous = _uiState.value.rootAvailable
+                val available = withContext(Dispatchers.IO) {
+                    rootShellHelper.isRootAvailable()
+                }
+                _uiState.update { it.copy(rootAvailable = available) }
+                if (available != previous) {
+                    refreshApps()
+                }
+                val state = _uiState.value
+                evaluateOobeModePermission(
+                    mode = mode,
+                    rootAvailable = available,
+                    shizukuAvailable = state.shizukuAvailable,
+                    shizukuGranted = state.shizukuGranted
+                )
+            }
+
+            BackupMode.SHIZUKU -> {
+                val (available, granted) = withContext(Dispatchers.IO) {
+                    val isAlive = shizukuShellHelper.isShizukuAvailable()
+                    val isGranted = if (isAlive) shizukuShellHelper.hasShizukuPermission() else false
+                    isAlive to isGranted
+                }
+                _uiState.update {
+                    it.copy(
+                        shizukuAvailable = available,
+                        shizukuGranted = granted
+                    )
+                }
+                evaluateOobeModePermission(
+                    mode = mode,
+                    rootAvailable = _uiState.value.rootAvailable,
+                    shizukuAvailable = available,
+                    shizukuGranted = granted
+                )
+            }
+
+            BackupMode.NON_ROOT -> evaluateOobeModePermission(
+                mode = mode,
+                rootAvailable = _uiState.value.rootAvailable,
+                shizukuAvailable = _uiState.value.shizukuAvailable,
+                shizukuGranted = _uiState.value.shizukuGranted
+            )
+        }
+
+    /**
+     * 检测 Shizuku 服务可用性与当前授权状态并刷新界面徽章。
+     */
+    fun checkShizukuStatus() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val available = shizukuShellHelper.isShizukuAvailable()
+            val granted = if (available) shizukuShellHelper.hasShizukuPermission() else false
+            _uiState.update { state ->
+                state.copy(
+                    shizukuAvailable = available,
+                    shizukuGranted = granted
+                )
+            }
+        }
+    }
+
+    /**
+     * 触发 Shizuku 运行时权限申请弹窗；若 Shizuku 未运行则给出友好提示。
+     */
+    fun requestShizukuPermission() {
+        val requested = shizukuShellHelper.requestShizukuPermission()
+        if (!requested) {
+            _uiState.update { it.copy(toastMessage = "未检测到运行中的 Shizuku 服务，请先启动 Shizuku") }
+        } else {
+            checkShizukuStatus()
+        }
     }
 
     /**
@@ -371,7 +479,14 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * 异步检测当前设备是否具备可用的 Root（`su`）权限；若权限状态发生变化则自动刷新多用户分身列表。
      */
     fun checkRootStatus() {
-        viewModelScope.launch { verifyOobeModePermission() }
+        viewModelScope.launch {
+            val previous = _uiState.value.rootAvailable
+            val available = rootShellHelper.isRootAvailable()
+            _uiState.update { it.copy(rootAvailable = available) }
+            if (available != previous) {
+                refreshApps()
+            }
+        }
     }
 
     /**
@@ -796,8 +911,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(toastMessage = "已开启加密备份，请先输入加密口令") }
             return
         }
-        if (!snapshot.rootAvailable) {
-            _uiState.update { it.copy(toastMessage = "请授予 Root 权限后在设置中重新检测") }
+        if (settings.mode == BackupMode.ROOT && !snapshot.rootAvailable) {
+            _uiState.update { it.copy(toastMessage = "当前未检测到 Root 权限，请在设置中切换模式或授予 su 权限") }
             return
         }
 
@@ -906,7 +1021,10 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
             try {
                 // 授权可能在用户选择应用后被系统收回，先复核再开始预热和数据导出。
-                check(verifyOobeModePermission().isAllowed) { "Root 授权已失效，请重新授权" }
+                val permission = verifyOobeModePermission(settings.mode)
+                check(permission.isAllowed || settings.mode == BackupMode.SHIZUKU) {
+                    permission.reason ?: "运行模式授权已失效，请重新授权"
+                }
                 check(BackupDirectoryAccess.ready(getApplication<Application>(), rootShellHelper, settings)) {
                     BackupDirectoryAccess.UNAVAILABLE
                 }
@@ -943,7 +1061,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
 
                 // 若开启缩略图开关且选中了相册照片/视频，在后台 Dispatchers.IO 实时零落盘采样模糊缩略图帧（严格遵守用户排除文件夹配置）。
-                val mediaThumbTypes = if (settings.showMediaThumbnailsInAnimation && settings.workshop.mode != WorkshopMode.OFF) {
+                val mediaThumbTypes = if (settings.showMediaThumbnailsInAnimation) {
                     selectedExtended.filter { it == ExtendedDataType.PHOTOS || it == ExtendedDataType.VIDEOS }
                 } else {
                     emptyList()
@@ -2083,7 +2201,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         val problem = when {
             archives.isEmpty() -> "请先选择至少一个待还原的归档"
             archives.any { it.encrypted } && passphrase.isNullOrEmpty() -> "所选归档包含加密纸箱，请输入解密口令后再恢复"
-            !snapshot.rootAvailable -> "当前未检测到 Root 权限，无法执行还原"
+            settings.mode == BackupMode.ROOT && !snapshot.rootAvailable -> "当前未检测到 Root 权限，无法执行还原"
             else -> null
         }
         if (problem != null) {
@@ -2104,12 +2222,14 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         batchRestoreJob = viewModelScope.launch {
             var error: String? = null
             try {
-                if (!verifyOobeModePermission().isAllowed) {
-                    error = "Root 授权已失效，已停止恢复"
+                val permission = verifyOobeModePermission(settings.mode)
+                if (!permission.isAllowed) {
+                    error = permission.reason ?: "运行模式授权已失效，已停止恢复"
                 } else if (!stop.isCompleted) {
                     pipelineRepository.restoreBatch(
                         scheduler = RestoreBatchScheduler(application, settings),
                         archives = archives,
+                        activeMode = settings.mode,
                         passphrase = passphrase,
                         cancelFlag = cancelFlag,
                         stop = stop,
@@ -2135,7 +2255,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 if (!isActive) throw cancelled
                 error = "恢复被中断，请检查已完成的项目"
             } catch (_: Exception) {
-                error = "恢复未能完成，请检查 Root 授权、归档和可用空间"
+                error = "恢复未能完成，请检查所选运行模式的授权、归档和可用空间"
             } finally {
                 // 先解除取消入口再等写入者退出，杜绝清理后迟到的取消文件影响下一批。
                 restoreStop = null
@@ -2197,7 +2317,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch {
             var latest = _uiState.value.archives
             for (archive in unlocked) {
-                latest = pipelineRepository.deleteArchive(archive)
+                latest = pipelineRepository.deleteArchive(archive, _uiState.value.settings.mode == BackupMode.ROOT)
             }
             updateArchivesState(latest, failureStore.removeSession(sessionId))
             val retained = unlocked.count { entry -> latest.any { it.id == entry.id } }
@@ -2241,7 +2361,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 通过 Root 还原指定历史归档，保留旧归档的来源标记。
+     * 还原指定的历史归档（依据当前备份模式执行 Root 全量含登录态还原或非 Root 系统安装器还原）。
      *
      * @param archive 待还原的归档记录。
      * @param passphrase 可选解密口令（严禁输出到日志）。
@@ -2261,7 +2381,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             return
         }
         viewModelScope.launch {
-            val updated = pipelineRepository.deleteArchive(archive)
+            val updated = pipelineRepository.deleteArchive(archive, _uiState.value.settings.mode == BackupMode.ROOT)
             updateArchivesState(updated)
             _uiState.update {
                 it.copy(toastMessage = if (updated.any { record -> record.id == archive.id }) {
@@ -2298,6 +2418,47 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             } catch (error: java.io.IOException) {
                 _uiState.update { it.copy(toastMessage = "并发设置保存失败，请重试") }
             }
+        }
+    }
+
+    /**
+     * 在 IO 复核目标模式可用的归档目录，并在同一次设置写入中保存模式与路径。
+     * @param mode 用户选择的运行模式；共享目录无法直写时，从应用目录生成归档。
+     */
+    fun updateBackupMode(mode: BackupMode) {
+        directoryCheckJob?.cancel()
+        val current = _uiState.value.settings
+        if (mode == current.mode) return
+        directoryCheckJob = viewModelScope.launch {
+            val defaultPath = withContext(Dispatchers.IO) { settingsRepository.defaultBackupDirPath() }
+            val previousRootPath = current.backupDirPath.takeIf {
+                current.mode == BackupMode.ROOT && it != defaultPath && RootStoragePathResolver.isRootManagedPath(it)
+            }
+            val treeUri = current.backupDirTreeUri
+            val directory: String?
+            try {
+                val rootPath = if (mode == BackupMode.ROOT && treeUri == null) {
+                    settingsRepository.lastRootBackupDirectory()
+                } else null
+                directory = BackupDirectoryAccess.prepare(
+                    getApplication<Application>(), rootShellHelper, rootPath, treeUri, mode
+                )
+                settingsRepository.updateBackupMode(
+                    mode, directory ?: defaultPath, treeUri.takeIf { directory != null }, previousRootPath
+                )
+            } catch (_: java.io.IOException) {
+                _uiState.update { it.copy(toastMessage = "切换运行模式失败，请检查可用空间") }
+                return@launch
+            }
+            val label = when (mode) {
+                BackupMode.ROOT -> "Root 全量模式"
+                BackupMode.SHIZUKU -> "Shizuku 增强模式"
+                BackupMode.NON_ROOT -> "无 Root 轻享模式"
+            }
+            val message = if (directory == null) {
+                "已切换为 $label，原目录无法访问，已使用默认目录"
+            } else "已切换为 $label"
+            _uiState.update { it.copy(toastMessage = message) }
         }
     }
 
@@ -2347,7 +2508,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         directoryCheckJob?.cancel()
         directoryCheckJob = viewModelScope.launch {
             val resolved = BackupDirectoryAccess.prepare(
-                getApplication<Application>(), rootShellHelper, dirPath, treeUri
+                getApplication<Application>(), rootShellHelper, dirPath, treeUri, _uiState.value.settings.mode
             )
             if (resolved == null) {
                 _uiState.update { it.copy(toastMessage = BackupDirectoryAccess.UNAVAILABLE) }
@@ -2423,6 +2584,80 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         scheduleBackupManager.applySchedule(config)
         viewModelScope.launch {
             settingsRepository.updateScheduleConfig(config)
+        }
+    }
+
+    /**
+     * 批量备份用户选中的扩展个人与系统数据（联系人、短信、通话记录、Wi-Fi、桌面布局）。
+     *
+     * @param types 选中的扩展数据类型集合。
+     */
+    fun backupExtendedData(types: Set<ExtendedDataType>) {
+        if (types.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请先选择至少一项扩展数据") }
+            return
+        }
+        if (_uiState.value.extendedBackupState.isRunning) return
+        val backupDir = _uiState.value.settings.backupDirPath
+
+        _uiState.update { state ->
+            state.copy(
+                extendedBackupState = state.extendedBackupState.copy(
+                    isRunning = true,
+                    statusMessage = "正在备份选中的 ${types.size} 项扩展数据..."
+                )
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val results = extendedDataBackupService.backupSelected(types, backupDir)
+            val resultMap = _uiState.value.extendedBackupState.results.toMutableMap()
+            results.forEach { resultMap[it.type] = it }
+            val okCount = results.count { it.success }
+            val summary = "扩展数据备份完成：成功 $okCount / ${results.size} 项"
+            _uiState.update { state ->
+                state.copy(
+                    extendedBackupState = ExtendedBackupUiState(
+                        isRunning = false,
+                        results = resultMap,
+                        statusMessage = summary
+                    ),
+                    toastMessage = summary
+                )
+            }
+        }
+    }
+
+    /**
+     * 在 IO 协程中按当前设置恢复单个扩展数据类型，并把结果反馈给页面。
+     *
+     * @param type 目标扩展数据类型。
+     */
+    fun restoreExtendedData(type: ExtendedDataType) {
+        if (_uiState.value.extendedBackupState.isRunning) return
+        val settings = _uiState.value.settings
+
+        _uiState.update { state ->
+            state.copy(
+                extendedBackupState = state.extendedBackupState.copy(
+                    isRunning = true,
+                    statusMessage = "正在恢复 ${type.label}..."
+                )
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = extendedDataBackupService.restoreSingle(type, settings.backupDirPath, mode = settings.mode)
+            val resultMap = _uiState.value.extendedBackupState.results.toMutableMap()
+            resultMap[type] = result
+            _uiState.update { state ->
+                state.copy(
+                    extendedBackupState = ExtendedBackupUiState(
+                        isRunning = false,
+                        results = resultMap,
+                        statusMessage = result.message
+                    ),
+                    toastMessage = result.message
+                )
+            }
         }
     }
 
@@ -2508,7 +2743,11 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun pruneCdcVault() {
         viewModelScope.launch(Dispatchers.IO) {
-            val result = pipelineRepository.pruneCdcVault(_uiState.value.settings.backupDirPath)
+            val settings = _uiState.value.settings
+            val appOwned = settings.mode != BackupMode.ROOT && withContext(Dispatchers.IO) {
+                settings.backupDirPath == settingsRepository.defaultBackupDirPath()
+            }
+            val result = pipelineRepository.pruneCdcVault(settings.backupDirPath, appOwnedDirectory = appOwned)
             val msg = if (result.ok) {
                 "清理完成：移除 ${result.deletedChunks} 个冗余块，释放 ${formatByteSize(result.reclaimedBytes)}"
             } else {
@@ -4447,6 +4686,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 start()
             }
         }
+        shizukuShellHelper.unregisterStateListeners()
         lanDiscoveryManager.release()
         wifiDirectManager.stopAndRelease()
         backupJob?.cancel()

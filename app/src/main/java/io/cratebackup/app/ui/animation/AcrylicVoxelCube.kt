@@ -161,7 +161,7 @@ object AcrylicVoxelCubeRenderer {
      * 按画家算法严格深度顺序绘制 4×4×4 实心卡通亚克力立方体。
      *
      * 性能优化：
-     * - 当整体不透明且非 X 光透视时，自动剔除被 `(+1, +1, +1)` 等轴测正前方已落位体素完全遮挡的内部体素，
+     * - 启用遮挡剔除且整体不透明、非 X 光透视时，跳过被 `(+1, +1, +1)` 等轴测正前方已落位体素完全遮挡的内部体素，
      *   在不改变任何可见像素的前提下减少约 42% 的体素绘制量。
      * - 在 3 个及以上并发工位的紧凑视图下可启用 [compactDetail]，保留三面立体着色与成型外墨线，
      *   省略亚像素级内棱线、反光带与逐块描边，大幅降低高并发时的 Canvas 绘制指令数。
@@ -177,6 +177,7 @@ object AcrylicVoxelCubeRenderer {
      * @param xrayLayerHighlight X 光质检扫描高度（`<0f` 关闭，`0f..4f` 表示从底层到顶层逐层扫过）。
      * @param xrayCorrupted X 光质检是否检测到损坏（为 `true` 时高层触发珊瑚红警示脉冲）。
      * @param compactDetail 是否启用多工位紧凑绘制模式（默认 `false`，保持单/双工位完整细节）。
+     * @param cullOccludedVoxels 是否跳过完全遮挡的体素；本地备份舞台关闭剔除以保留原绘制顺序。
      */
     fun drawCube(
         drawScope: DrawScope,
@@ -189,11 +190,12 @@ object AcrylicVoxelCubeRenderer {
         alphaScale: Float = 1f,
         xrayLayerHighlight: Float = -1f,
         xrayCorrupted: Boolean = false,
-        compactDetail: Boolean = false
+        compactDetail: Boolean = false,
+        cullOccludedVoxels: Boolean = true
     ) {
         if (alphaScale <= 0.01f) return
         val dim = AcrylicVoxelCubeState.GRID_DIM
-        val canCullOccluded = alphaScale >= 0.95f && xrayLayerHighlight < 0f
+        val canCullOccluded = cullOccludedVoxels && alphaScale >= 0.95f && xrayLayerHighlight < 0f
 
         if (drawFloorShadow) {
             drawFloorBaseAndShadow(
