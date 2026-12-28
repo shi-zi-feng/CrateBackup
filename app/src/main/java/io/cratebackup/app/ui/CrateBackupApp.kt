@@ -362,6 +362,7 @@ fun CrateBackupApp(
                                                 onCheckRoot = viewModel::checkRootStatus,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
                                                 onUpdatePerformance = viewModel::updatePerformance,
+                                                onUpdateWorkshop = viewModel::updateWorkshop,
                                                 onUpdateEncryption = viewModel::updateEncryption,
                                                 onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
                                                 onUpdateCdcDedupeEnabled = viewModel::updateCdcDedupeEnabled,

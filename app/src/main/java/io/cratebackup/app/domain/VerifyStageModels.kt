@@ -20,6 +20,20 @@ enum class VerifyStage {
 }
 
 /**
+ * 本轮校验未通过的原因。只用于即时展示，不改变历史校验状态枚举的序列化。
+ *
+ * @property label 工位与卡片的短提示。
+ */
+enum class VerifyIssue(val label: String) {
+    /** 摘要不符或格式明确异常。 */
+    DAMAGED("内容损坏"),
+    /** 无法完成认证，不能据此推断归档损坏。 */
+    AUTHENTICATION("认证失败"),
+    /** 暂时无法访问文件、去重块或索引。 */
+    UNREADABLE("读取失败")
+}
+
+/**
  * 纸箱仓库批量完整性校验任务的界面状态快照。
  *
  * 独立存放于 `VerifyStageModels.kt`，与 [RestoreUiState] 保持结构对称，
@@ -41,6 +55,7 @@ enum class VerifyStage {
  * @property isEngineFinished 后台校验引擎是否已全部结束（用于控制「跳过动画」按钮显示）。
  * @property activeFractions 以归档标识为键的各路校验进度，仅保留运行中的项目。
  * @property speedBytesPerSec 各校验器每秒处理的字节总数，去重快照按逻辑字节统计。
+ * @property issues 按归档标识区分内容损坏、认证失败和读取失败。
  */
 data class VerifyUiState(
     val stage: VerifyStage = VerifyStage.IDLE,
@@ -57,10 +72,11 @@ data class VerifyUiState(
     val totalBytes: Long = 0L,
     val isEngineFinished: Boolean = false,
     val activeFractions: Map<String, Float> = emptyMap(),
-    val speedBytesPerSec: Long = 0L
+    val speedBytesPerSec: Long = 0L,
+    val issues: Map<String, VerifyIssue> = emptyMap()
 ) {
     /**
-     * 后台已完成终态判定（通过 + 损坏）的归档总数。
+     * 后台已完成判定的总数，包含通过、损坏及暂时无法确认的归档。
      */
     val finishedCount: Int
         get() = passedIds.size + corruptedIds.size

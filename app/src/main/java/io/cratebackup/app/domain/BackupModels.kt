@@ -642,6 +642,7 @@ data class AppItem(
  * @property cloudConfig 云端 / NAS（WebDAV / SFTP / SMB）远程备份配置。
  * @property showMediaThumbnailsInAnimation 打包/解包动画中是否显示隐私模糊处理后的真实照片/视频缩略图（默认开启，零落盘）。
  * @property performance 应用备份和批量校验的调度偏好。
+ * @property workshop 备份及校验动画的独立偏好，不影响恢复流程。
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
@@ -660,7 +661,8 @@ data class BackupSettings(
     val keepAliveConfig: KeepAliveConfig = KeepAliveConfig(),
     val cloudConfig: CloudRemoteConfig = CloudRemoteConfig(),
     val showMediaThumbnailsInAnimation: Boolean = true,
-    val performance: PerformanceConfig = PerformanceConfig()
+    val performance: PerformanceConfig = PerformanceConfig(),
+    val workshop: WorkshopConfig = WorkshopConfig()
 )
 
 /**

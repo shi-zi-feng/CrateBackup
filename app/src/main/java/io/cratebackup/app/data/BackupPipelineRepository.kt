@@ -14,6 +14,7 @@ import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.MediaKind
 import io.cratebackup.app.domain.VerifyState
+import io.cratebackup.app.domain.VerifyIssue
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
 import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.extended.ExtendedExportProgressCallback
@@ -110,12 +111,18 @@ data class PreparedAppStaging(
 /**
  * 单个归档校验后的业务结果。
  *
- * @property verifyState 校验状态（`VALID` 或 `CORRUPTED`）。
+ * @property verifyState 可持久化的通过、损坏或未确认状态。
  * @property message 面向用户的可读结果说明。
+ * @property issue 本次校验的具体失败类别，避免将认证和读取异常显示为内容损坏。
  */
 data class VerifyOutcome(
     val verifyState: VerifyState,
-    val message: String
+    val message: String,
+    val issue: VerifyIssue? = when (verifyState) {
+        VerifyState.VALID -> null
+        VerifyState.CORRUPTED -> VerifyIssue.DAMAGED
+        else -> VerifyIssue.UNREADABLE
+    }
 )
 
 /**
@@ -2334,7 +2341,7 @@ class BackupPipelineRepository(
                 error.startsWith("Invalid archive:") ->
                     VerifyOutcome(VerifyState.CORRUPTED, "归档格式异常或数据不完整")
                 error.startsWith("Authentication failed:") ->
-                    VerifyOutcome(VerifyState.UNKNOWN, "认证未通过，请核对备份口令")
+                    VerifyOutcome(VerifyState.UNKNOWN, "认证未通过，请核对备份口令", VerifyIssue.AUTHENTICATION)
                 cdc -> VerifyOutcome(VerifyState.UNKNOWN, "无法读取去重快照或分块，请检查备份目录和权限")
                 else -> VerifyOutcome(VerifyState.UNKNOWN, "无法读取归档，请检查文件、目录授权和可用空间")
             }

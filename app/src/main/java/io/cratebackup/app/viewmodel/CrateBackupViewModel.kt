@@ -44,6 +44,9 @@ import io.cratebackup.app.domain.BenchmarkUiState
 import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.PerformanceConfig
+import io.cratebackup.app.domain.WorkshopConfig
+import io.cratebackup.app.domain.WorkshopMode
+import io.cratebackup.app.domain.VerifyIssue
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.ExtendedVisualFrame
 import io.cratebackup.app.domain.FtpConfig
@@ -947,7 +950,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 }
 
                 // 若开启缩略图开关且选中了相册照片/视频，在后台 Dispatchers.IO 实时零落盘采样模糊缩略图帧（严格遵守用户排除文件夹配置）。
-                val mediaThumbTypes = if (settings.showMediaThumbnailsInAnimation) {
+                val mediaThumbTypes = if (settings.showMediaThumbnailsInAnimation && settings.workshop.mode != WorkshopMode.OFF) {
                     selectedExtended.filter { it == ExtendedDataType.PHOTOS || it == ExtendedDataType.VIDEOS }
                 } else {
                     emptyList()
@@ -1326,6 +1329,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 _uiState.update {
                                     it.copy(
                                         activeBackup = activeState.copy(
+                                            activeFractions = mapOf(key to (inProgressFractions[key] ?: reportedFraction)),
                                             batchProgressFraction = maxOf(
                                                 it.activeBackup.batchProgressFraction,
                                                 currentBatchProgressFraction()
@@ -1587,6 +1591,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             var completedCount = 0
             val passedIds = LinkedHashSet<String>()
             val corruptedIds = LinkedHashMap<String, String>()
+            val issues = LinkedHashMap<String, VerifyIssue>()
             val lock = Any()
             val active = linkedMapOf<String, ArchiveRecord>()
             val fractions = linkedMapOf<String, Float>()
@@ -1642,6 +1647,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             progressFraction = progress,
                             passedIds = if (finished) passedIds.toSet() else state.verifyState.passedIds,
                             corruptedIds = if (finished) corruptedIds.toMap() else state.verifyState.corruptedIds,
+                            issues = if (finished) issues.toMap() else state.verifyState.issues,
                             bytesVerified = verified,
                             message = message
                         )
@@ -1696,6 +1702,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             invalidCount++
                             if (outcome.verifyState == VerifyState.CORRUPTED) damagedCount++
                             corruptedIds[archive.id] = outcome.message
+                            issues[archive.id] = outcome.issue ?: VerifyIssue.UNREADABLE
                         }
                         completedWeight += archive.archiveSizeBytes.coerceAtLeast(1L)
                         completedCount++
@@ -1731,6 +1738,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             progressFraction = 1f,
                             passedIds = passedIds.toSet(),
                             corruptedIds = corruptedIds.toMap(),
+                            issues = issues.toMap(),
                             bytesVerified = totalBytes,
                             message = summary,
                             isEngineFinished = true
@@ -1754,6 +1762,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                 speedBytesPerSec = 0L,
                                 passedIds = passedIds.toSet(),
                                 corruptedIds = corruptedIds.toMap(),
+                                issues = issues.toMap(),
                                 message = "完整性校验已取消",
                                 isEngineFinished = true
                             )
@@ -1785,6 +1794,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                             speedBytesPerSec = 0L,
                             passedIds = passedIds.toSet(),
                             corruptedIds = corruptedIds.toMap(),
+                            issues = issues.toMap(),
                             message = summary,
                             isEngineFinished = true
                         ),
@@ -2412,6 +2422,21 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 it.copy(toastMessage = if (updated.any { record -> record.id == archive.id }) {
                     "归档已锁定、仍被依赖或无法删除，已保留记录"
                 } else "已删除归档")
+            }
+        }
+    }
+
+    /**
+     * 在 ViewModel 生命周期内保存舞台偏好，写入失败时保留上次已保存的设置。
+     *
+     * @param change 只修改展示参数，不重启任何备份或校验作业。
+     */
+    fun updateWorkshop(change: (WorkshopConfig) -> WorkshopConfig) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.updateWorkshop(change)
+            } catch (_: java.io.IOException) {
+                _uiState.update { it.copy(toastMessage = "动画设置保存失败，请重试") }
             }
         }
     }

@@ -100,6 +100,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.BuildConfig
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.WorkshopConfig
+import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.PerformanceConfig
@@ -163,6 +165,7 @@ private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit
  * @param onCheckRoot 重新检测 Root 权限回调。
  * @param onUpdateCompressionLevel 切换压缩等级回调。
  * @param onUpdatePerformance 在主线程提交用户修改的性能配置字段。
+ * @param onUpdateWorkshop 提交独立于任务并发设置的工坊展示偏好。
  * @param onUpdateEncryption 更新加密开关与默认口令回调。
  * @param onUpdateIncrementalEnabled 切换 Rust BLAKE3 增量备份开关回调。
  * @param onUpdateCdcDedupeEnabled 切换省空间块级去重仓开关回调。
@@ -184,6 +187,7 @@ fun SettingsScreen(
     onCheckRoot: () -> Unit,
     onUpdateCompressionLevel: (CompressionLevel) -> Unit,
     onUpdatePerformance: ((PerformanceConfig) -> PerformanceConfig) -> Unit,
+    onUpdateWorkshop: ((WorkshopConfig) -> WorkshopConfig) -> Unit,
     onUpdateEncryption: (enabled: Boolean, passphrase: String) -> Unit,
     onUpdateIncrementalEnabled: (Boolean) -> Unit,
     onUpdateCdcDedupeEnabled: (Boolean) -> Unit,
@@ -335,6 +339,72 @@ fun SettingsScreen(
                             onCheckedChange = onUpdateShowMediaThumbnailsInAnimation
                         )
                     }
+                }
+            }
+        }
+
+        item(key = "group_workshop", contentType = "settings_group") {
+            val config = settings.workshop
+            CartoonCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = CrateColors.CreamCard,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("工坊动画", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                    WorkshopMode.entries.chunked(2).forEach { modes ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            modes.forEach { mode ->
+                                CartoonButton(
+                                    text = if (mode == WorkshopMode.SMART) "智能（默认）" else mode.label,
+                                    containerColor = if (config.mode == mode) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                                    modifier = Modifier.weight(1f),
+                                    shadowOffset = 2.dp,
+                                    onClick = { onUpdateWorkshop { it.copy(mode = mode) } }
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        when (config.mode) {
+                            WorkshopMode.SMART -> "任务较多时自动简化纸箱。工位只影响显示，不改变实际并发。"
+                            WorkshopMode.FULL -> "保留体素、纸箱表情和扫描光效，耗电较高。"
+                            WorkshopMode.SIMPLE -> "减少体素和光效，保留纸箱与进度。"
+                            WorkshopMode.OFF -> "备份和校验仅显示进度列表，恢复动画保持不变。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                    if (config.mode != WorkshopMode.OFF) {
+                        var draft by remember(config.stations) { mutableFloatStateOf(config.stations.toFloat()) }
+                        val count = draft.roundToInt()
+                        Text(if (count == 0) "最大动画工位数 · 自动" else "最大动画工位数 · $count")
+                        Slider(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            valueRange = 0f..8f,
+                            steps = 7,
+                            onValueChangeFinished = { onUpdateWorkshop { it.copy(stations = draft.roundToInt()) } }
+                        )
+                        SettingsSwitchRow(
+                            title = "自动加速出库",
+                            subtitle = "有新任务等待工位时，缩短已完成纸箱的退场时间",
+                            checked = config.quickDispatch,
+                            onCheckedChange = { enabled -> onUpdateWorkshop { it.copy(quickDispatch = enabled) } }
+                        )
+                        SettingsSwitchRow(
+                            title = "发热时简化动画",
+                            subtitle = "根据系统温控状态降低绘制频率和细节",
+                            checked = config.simplifyWhenHot,
+                            onCheckedChange = { enabled -> onUpdateWorkshop { it.copy(simplifyWhenHot = enabled) } }
+                        )
+                    }
+                    SettingsSwitchRow(
+                        title = "显示单项进度百分比",
+                        subtitle = "备份和校验始终跟随真实进度",
+                        checked = config.showPercent,
+                        onCheckedChange = { enabled -> onUpdateWorkshop { it.copy(showPercent = enabled) } }
+                    )
                 }
             }
         }
