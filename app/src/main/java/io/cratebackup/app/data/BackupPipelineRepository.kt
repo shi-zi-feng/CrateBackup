@@ -19,6 +19,7 @@ import io.cratebackup.app.extended.ExtendedDataBackupService
 import io.cratebackup.app.extended.ExtendedExportProgressCallback
 import io.cratebackup.app.nativebridge.BackupNativeEngine
 import io.cratebackup.app.nativebridge.BackupProgressCallback
+import io.cratebackup.app.nativebridge.CdcPruneResult
 import io.cratebackup.app.nativebridge.NativeVerifyArchiveResult
 import io.cratebackup.app.nativebridge.RustJsonResultParser
 import io.cratebackup.app.note.CrossBrandNoteRestore
@@ -660,6 +661,7 @@ class BackupPipelineRepository(
         var pendingIndexFile: File? = null
         var usedRootDirectCli = false
         var committed = false
+        var cdcLocked = false
 
         fun emit(
             stage: BackupStage,
@@ -823,6 +825,9 @@ class BackupPipelineRepository(
             val callerUid = if (rootCliExec != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
 
             if (settings.cdcDedupeEnabled && !encrypted) {
+                // JNI 与 Root CLI 分属不同进程，在启动前取得同一把锁，直至快照登记完成。
+                cdcMutex.lock()
+                cdcLocked = true
                 val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcResult = if (rootCliExec != null) {
                     usedRootDirectCli = true
@@ -1101,6 +1106,7 @@ class BackupPipelineRepository(
         } catch (error: Exception) {
             SingleBackupOutcome(error = error.message ?: "备份过程中出现未知错误")
         } finally {
+            if (cdcLocked) cdcMutex.unlock()
             // 未成功提交到仓库索引时（包含用户取消或 Root CLI 失败/未完成 chown），兜底清理半成品。
             if (!committed) {
                 reservedOutputFile?.let { out ->
@@ -1169,6 +1175,7 @@ class BackupPipelineRepository(
         var pendingIndexFile: File? = null
         var usedRootDirectCli = false
         var committed = false
+        var cdcLocked = false
 
         val resolvedPixelGrid = iconPixelGrid.takeIf { it.size == 16 }
             ?: ExtendedAnimationVisualProvider.defaultPixelGrid(type)
@@ -1394,6 +1401,8 @@ class BackupPipelineRepository(
             val callerUid = if (activeRootCli != null) runCatching { Process.myUid() }.getOrDefault(0) else 0
 
             if (settings.cdcDedupeEnabled && !encrypted) {
+                cdcMutex.lock()
+                cdcLocked = true
                 val vaultDir = ensureDirExists(File(outputDir, CDC_VAULT_DIR_NAME))
                 val cdcRes = if (activeRootCli != null) {
                     usedRootDirectCli = true
@@ -1652,6 +1661,7 @@ class BackupPipelineRepository(
         } catch (error: Exception) {
             SingleBackupOutcome(error = error.message ?: "${type.label}打包失败")
         } finally {
+            if (cdcLocked) cdcMutex.unlock()
             // 未提交前取消或失败时，兜底清理残余 .tmp、未完成归档与索引文件（含 root 属主文件）。
             if (!committed) {
                 reservedOutputFile?.let { out ->
@@ -2110,21 +2120,70 @@ class BackupPipelineRepository(
     }
 
     /**
-     * 删除本地或 Root 外置卷归档文件并同步移除仓库索引记录；若归档已锁定防误删则拒绝删除。
+     * 在 IO 协程持有与快照写入共用的锁，逐个核对本卷快照目录、索引和应用进程读取能力。
+     * @param backupDirPath 当前配置的仓库父目录，其他卷及 SAF 缓存不参与回收。
+     * @return 原生回收结果，访问受限、索引不完整或清单为空时不调用删除接口。
+     */
+    suspend fun pruneCdcVault(backupDirPath: String): CdcPruneResult = withContext(Dispatchers.IO) {
+        cdcMutex.withLock {
+            val skipped = CdcPruneResult(ok = false, error = "无法确认全部去重快照，已跳过清理")
+            try {
+                val vault = File(backupDirPath, CDC_VAULT_DIR_NAME)
+                val snapshots = File(vault, "snapshots")
+                if (backupDirPath.isBlank() || !vault.isDirectory || !snapshots.isDirectory ||
+                    listOf(vault, snapshots, File(vault, "chunks")).any { java.nio.file.Files.isSymbolicLink(it.toPath()) }
+                ) return@withLock skipped
+
+                val indexed = catalogStore.loadRecords(pruneMissing = false)
+                    .filter { it.isCdcSnapshot }
+                    .map { File(it.archivePath) }
+                    .filter { it.parentFile == snapshots }
+                    .toSet()
+                if (indexed.isEmpty()) return@withLock skipped
+                val visible = snapshots.listFiles()?.toSet() ?: return@withLock skipped
+                if (visible != indexed || visible.any {
+                        !it.isFile || !it.canRead() || !it.name.matches(Regex("snap_[a-zA-Z0-9_-]+[.]json")) ||
+                            java.nio.file.Files.isSymbolicLink(it.toPath())
+                    }
+                ) return@withLock skipped
+
+                // ColorOS 可能只向应用进程显示部分文件。Root 枚举和应用枚举必须完全一致。
+                if (RootStoragePathResolver.isRootManagedPath(backupDirPath)) {
+                    val dir = RootShellHelper.quoteShellArg(snapshots.absolutePath)
+                    val listing = rootShellHelper.execSu("cd $dir && find . -mindepth 1 -maxdepth 1 -print")
+                    if (!listing.isSuccess || listing.stderr.isNotBlank() ||
+                        listing.stdout.lines().toSet() != visible.map { "./${it.name}" }.toSet()
+                    ) return@withLock skipped
+                }
+                nativeEngine.cdcPruneVault(vault.absolutePath, visible.map { it.absolutePath })
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                skipped
+            }
+        }
+    }
+
+    /**
+     * 删除前复核最新的锁定状态、路径与增量依赖。删除失败或仍有子归档时保留索引。
      *
      * @param archive 待删除的归档记录。
      * @return 更新后的归档列表。
      */
     suspend fun deleteArchive(archive: ArchiveRecord): List<ArchiveRecord> =
         withContext(Dispatchers.IO) {
-            if (archive.isLocked) {
-                return@withContext catalogStore.loadRecords(pruneMissing = true)
+            val records = catalogStore.loadRecords(pruneMissing = false)
+            val current = records.singleOrNull { it.id == archive.id } ?: return@withContext records
+            if (archive.isLocked || current.isLocked || current.archivePath != archive.archivePath ||
+                records.any { it.parentArchiveId == current.id }
+            ) return@withContext records
+            val file = File(current.archivePath)
+            val deleted = if (RootStoragePathResolver.isRootManagedPath(current.archivePath)) {
+                rootShellHelper.deleteRootPath(current.archivePath)
+            } else {
+                runCatching { file.delete() }.getOrDefault(false)
             }
-            val localDeleted = runCatching { File(archive.archivePath).delete() }.getOrDefault(false)
-            if (!localDeleted && RootStoragePathResolver.isRootManagedPath(archive.archivePath)) {
-                rootShellHelper.deleteRootPath(archive.archivePath)
-            }
-            catalogStore.removeRecord(archive.id)
+            if (deleted) catalogStore.removeRecord(current.id) else records
         }
 
     /**
@@ -2248,6 +2307,9 @@ class BackupPipelineRepository(
          * 省空间块级去重仓（FastCDC）子目录名称。
          */
         const val CDC_VAULT_DIR_NAME = "cdc_vault"
+
+        /** 同一应用进程的前台与 Worker 实例共用，避免回收尚未提交快照引用的新块。 */
+        private val cdcMutex = Mutex()
 
         /**
          * 将原生校验结果转为可持久化的状态及脱敏文案，不回显摘要、原始错误或路径。

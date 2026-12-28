@@ -2172,8 +2172,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 latest = pipelineRepository.deleteArchive(archive)
             }
             updateArchivesState(latest, failureStore.removeSession(sessionId))
-            val msg = if (lockedCount > 0) {
-                "已删除 ${unlocked.size} 个归档，保留 $lockedCount 个已锁定快照"
+            val retained = unlocked.count { entry -> latest.any { it.id == entry.id } }
+            val msg = if (retained > 0 || lockedCount > 0) {
+                "已删除 ${unlocked.size - retained} 个，锁定 $lockedCount 个，仍被引用或无法删除 $retained 个"
             } else {
                 "已删除备份批次：${session.label}"
             }
@@ -2364,7 +2365,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             val updated = pipelineRepository.deleteArchive(archive)
             updateArchivesState(updated)
             _uiState.update {
-                it.copy(toastMessage = "已删除归档：${archive.appName}")
+                it.copy(toastMessage = if (updated.any { record -> record.id == archive.id }) {
+                    "归档已锁定、仍被依赖或无法删除，已保留记录"
+                } else "已删除归档")
             }
         }
     }
@@ -2572,19 +2575,11 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 清理去重仓中不再被任何快照引用的冗余数据块并释放磁盘空间。
+     * 在 IO 协程中核对全部快照后回收孤立块，无法确认访问能力时保留仓库并提示原因。
      */
     fun pruneCdcVault() {
         viewModelScope.launch(Dispatchers.IO) {
-            val vaultDir = File(_uiState.value.settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME)
-            if (!vaultDir.exists()) {
-                _uiState.update { it.copy(toastMessage = "当前暂无去重仓数据可清理") }
-                return@launch
-            }
-            val keepSnapshots = _uiState.value.archives
-                .filter { it.isCdcSnapshot && File(it.archivePath).exists() }
-                .map { it.archivePath }
-            val result = nativeEngine.cdcPruneVault(vaultDir.absolutePath, keepSnapshots)
+            val result = pipelineRepository.pruneCdcVault(_uiState.value.settings.backupDirPath)
             val msg = if (result.ok) {
                 "清理完成：移除 ${result.deletedChunks} 个冗余块，释放 ${formatByteSize(result.reclaimedBytes)}"
             } else {

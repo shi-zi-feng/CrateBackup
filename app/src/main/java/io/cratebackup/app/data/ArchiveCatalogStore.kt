@@ -29,8 +29,6 @@ import org.json.JSONObject
  */
 class ArchiveCatalogStore(private val indexFile: File) {
 
-    private val mutex = Mutex()
-
     /**
      * 读取当前已记录的所有归档条目，并按创建时间倒序返回。
      *
@@ -297,6 +295,9 @@ class ArchiveCatalogStore(private val indexFile: File) {
     }
 
     companion object {
+        /** 同一进程的前台、后台和小组件共享索引及临时文件，必须串行执行完整读改写。 */
+        private val mutex = Mutex()
+
 
         /**
          * 将归档记录列表序列化为 UTF-8 JSON 字符串（含多用户空间、系统应用与登录态元信息字段）。

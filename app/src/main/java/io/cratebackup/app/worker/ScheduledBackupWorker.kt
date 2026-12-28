@@ -23,7 +23,6 @@ import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
-import io.cratebackup.app.nativebridge.RustBackupBridge
 import io.cratebackup.app.service.KeepAliveForegroundService
 import io.cratebackup.app.widget.CrateBackupWidgetProvider
 import java.io.File
@@ -43,7 +42,7 @@ import kotlinx.coroutines.flow.first
  * 3. 确定目标应用集合：优先对历史已备份应用执行增量更新，若仓库为空则备份全部第三方用户应用；
  * 4. 确认 Root 与加密凭据可用后，由 [BackupPipelineRepository] 逐个执行增量打包；
  * 5. 全部目标完成才允许清理，保护锁定记录及所有保留版本依赖的增量链；
- *    若存在 CDC 去重仓则同步调用 `nativeCdcPruneVault` 回收孤立数据块；
+ *    在仓库索引与磁盘快照一致时允许回收孤立数据块；
  * 6. 在 `finally` 中释放临时取消标记、刷新桌面小组件统计并恢复后台守护通知文案。
  *
  * @property appContext 应用上下文。
@@ -219,6 +218,9 @@ class ScheduledBackupWorker(
                     rootShellHelper = rootShellHelper,
                     rootAvailable = rootAvailable
                 )
+                if (!isStopped && File(settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME).isDirectory) {
+                    pipelineRepository.pruneCdcVault(settings.backupDirPath)
+                }
             }
 
             val failedSummary = BackupFailureDetails.buildFailureSummaryText(failedNames)
@@ -281,7 +283,7 @@ class ScheduledBackupWorker(
     }
 
     /**
-     * 按版本保留上限清理超期的**未锁定**历史会话归档，并在存在 CDC 去重仓时执行孤立数据块 GC。
+     * 仅清理当前卷内的过期会话，不对其他仓库、SAF 缓存和仍被引用的基线执行删除。
      *
      * 仅在归档文件确认删除成功（或原本已不存在）后才移除目录索引记录，防止留下孤儿文件；
      * Root 托管路径统一委托 [RootShellHelper.deleteRootPath] 执行删除。
@@ -299,11 +301,20 @@ class ScheduledBackupWorker(
         rootShellHelper: RootShellHelper,
         rootAvailable: Boolean
     ) {
-        val allRecords = catalogStore.loadRecords(pruneMissing = true)
-        val toDelete = selectRecordsToPrune(allRecords, maxRetainedSnapshots)
+        val allRecords = catalogStore.loadRecords(pruneMissing = false)
+        val directory = File(backupDirPath)
+        val snapshots = File(directory, "${BackupPipelineRepository.CDC_VAULT_DIR_NAME}/snapshots")
+        val local = allRecords.filter { record ->
+            File(record.archivePath).parentFile == (if (record.isCdcSnapshot) snapshots else directory)
+        }
+        val toDelete = selectRecordsToPrune(local, maxRetainedSnapshots)
         for (record in toDelete) {
             if (isStopped) break
-            if (record.isLocked) continue
+            // 子归档删除失败、跨卷引用或清理期间用户锁定时，必须保留当前基线。
+            val latest = catalogStore.loadRecords(pruneMissing = false)
+            if (latest.none { it.id == record.id && it.archivePath == record.archivePath && !it.isLocked } ||
+                latest.any { it.parentArchiveId == record.id }
+            ) continue
 
             val archiveDeleted = deleteManagedPath(
                 path = record.archivePath,
@@ -315,7 +326,7 @@ class ScheduledBackupWorker(
                 continue
             }
 
-            record.indexPath?.takeIf { it.isNotBlank() }?.let { idxPath ->
+            record.indexPath?.takeIf { it.isNotBlank() && File(it).parentFile == directory && it.endsWith(".index.json") }?.let { idxPath ->
                 val idxDeleted = deleteManagedPath(
                     path = idxPath,
                     rootShellHelper = rootShellHelper,
@@ -326,23 +337,6 @@ class ScheduledBackupWorker(
                 }
             }
             catalogStore.removeRecord(record.id)
-        }
-
-        // 若本地存在 FastCDC 块级去重仓，则通知 Rust 引擎回收不再被任何剩余快照引用的孤立块。
-        val cdcVaultDir = File(backupDirPath, CDC_VAULT_DIR_NAME)
-        if (!isStopped && cdcVaultDir.exists() && cdcVaultDir.isDirectory && RustBackupBridge.isNativeLoaded) {
-            val remainingRecords = catalogStore.loadRecords(pruneMissing = true)
-            val keepSnapshotPaths = remainingRecords
-                .filter { it.isCdcSnapshot && File(it.archivePath).exists() }
-                .map { it.archivePath }
-                .distinct()
-                .toTypedArray()
-
-            runCatching {
-                RustBackupBridge.nativeCdcPruneVault(cdcVaultDir.absolutePath, keepSnapshotPaths)
-            }.onFailure { err ->
-                Log.w(TAG, "清理 CDC 去重仓孤立块失败: ${err.javaClass.simpleName}")
-            }
         }
     }
 
@@ -383,7 +377,6 @@ class ScheduledBackupWorker(
         private const val CATALOG_FILE_NAME = "cratebackup_catalog.json"
         /** 与前台备份共享的失败明细索引文件名。 */
         private const val FAILURES_FILE_NAME = "cratebackup_failures.json"
-        private const val CDC_VAULT_DIR_NAME = "cdc_vault"
         /** WorkManager 前台通知独立 ID，避免与 [KeepAliveForegroundService.NOTIFICATION_ID] 冲突。 */
         private const val WORKER_NOTIFICATION_ID = 4104
 
