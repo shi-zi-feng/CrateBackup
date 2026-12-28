@@ -42,6 +42,7 @@ import io.cratebackup.app.domain.BackupStage
 import io.cratebackup.app.domain.BenchmarkUiState
 import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.PerformanceConfig
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.ExtendedVisualFrame
 import io.cratebackup.app.domain.FtpConfig
@@ -2368,6 +2369,21 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                 it.copy(toastMessage = if (updated.any { record -> record.id == archive.id }) {
                     "归档已锁定、仍被依赖或无法删除，已保留记录"
                 } else "已删除归档")
+            }
+        }
+    }
+
+    /**
+     * 在页面生命周期内保存性能设置，下一批任务读取新值，当前任务保持原有上限。
+     *
+     * @param change 仅修改用户操作的字段，保存失败时提示重试。
+     */
+    fun updatePerformance(change: (PerformanceConfig) -> PerformanceConfig) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.updatePerformance(change)
+            } catch (error: java.io.IOException) {
+                _uiState.update { it.copy(toastMessage = "并发设置保存失败，请重试") }
             }
         }
     }

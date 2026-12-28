@@ -641,6 +641,7 @@ data class AppItem(
  * @property keepAliveConfig 后台保活前台服务开关配置。
  * @property cloudConfig 云端 / NAS（WebDAV / SFTP / SMB）远程备份配置。
  * @property showMediaThumbnailsInAnimation 打包/解包动画中是否显示隐私模糊处理后的真实照片/视频缩略图（默认开启，零落盘）。
+ * @property performance 应用备份和批量校验的调度偏好。
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
@@ -658,7 +659,8 @@ data class BackupSettings(
     val scheduleConfig: ScheduleBackupConfig = ScheduleBackupConfig(),
     val keepAliveConfig: KeepAliveConfig = KeepAliveConfig(),
     val cloudConfig: CloudRemoteConfig = CloudRemoteConfig(),
-    val showMediaThumbnailsInAnimation: Boolean = true
+    val showMediaThumbnailsInAnimation: Boolean = true,
+    val performance: PerformanceConfig = PerformanceConfig()
 )
 
 /**

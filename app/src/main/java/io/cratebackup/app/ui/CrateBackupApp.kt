@@ -361,6 +361,7 @@ fun CrateBackupApp(
                                                 onUpdateShowMediaThumbnailsInAnimation = viewModel::updateShowMediaThumbnailsInAnimation,
                                                 onCheckRoot = viewModel::checkRootStatus,
                                                 onUpdateCompressionLevel = viewModel::updateCompressionLevel,
+                                                onUpdatePerformance = viewModel::updatePerformance,
                                                 onUpdateEncryption = viewModel::updateEncryption,
                                                 onUpdateIncrementalEnabled = viewModel::updateIncrementalEnabled,
                                                 onUpdateCdcDedupeEnabled = viewModel::updateCdcDedupeEnabled,

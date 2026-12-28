@@ -74,6 +74,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TimePickerDefaults
 import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.material3.Slider
+import androidx.compose.runtime.mutableFloatStateOf
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -99,6 +102,8 @@ import io.cratebackup.app.BuildConfig
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.PerformanceConfig
+import io.cratebackup.app.domain.PerformanceMode
 import io.cratebackup.app.domain.ScheduleBackupConfig
 import io.cratebackup.app.service.BatteryOptimizationHelper
 import io.cratebackup.app.worker.ScheduledBackupWorker
@@ -114,12 +119,34 @@ import io.cratebackup.app.ui.util.AppLogReader
 import kotlinx.coroutines.launch
 
 /**
- * 工坊设置界面（5 大分组卡片重构版，完整适配卡通纸箱工坊与 Material Design 3 浅/深色四态主题）。
+ * 只订阅性能配置，拖动期间局部更新，松手才持久化，避免频繁写入偏好。
+ *
+ * @param title 滑杆的操作名称。
+ * @param value 最近持久化的并发上限。
+ * @param onCommit 用户确认后在主线程回传一至八的整数。
+ */
+@Composable
+private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit) {
+    var draft by remember(value) { mutableFloatStateOf(value.toFloat()) }
+    Column {
+        Text("$title · 最多 ${draft.roundToInt()} 个", style = MaterialTheme.typography.titleSmall)
+        Slider(
+            value = draft,
+            onValueChange = { draft = it },
+            onValueChangeFinished = { onCommit(draft.roundToInt().coerceIn(1, 8)) },
+            valueRange = 1f..8f,
+            steps = 6
+        )
+    }
+}
+
+/**
+ * 工坊设置界面，适配卡通纸箱工坊与 Material Design 3 浅深色主题。
  *
  * 分组结构：
  * 1. **外观与体验**：界面主题风格实时切换（卡通纸箱工坊 / Material Design 3）与双色预览胶囊。
  * 2. **Root 权限**：查看授权状态并按需重新检测。
- * 3. **存储与压缩引擎**：Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像。
+ * 3. **存储与压缩引擎**：性能与并发、Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像。
  * 4. **安全与自动化**：归档密码保护与默认口令、定时自动增量备份策略、后台保活守护与电池优化白名单。
  * 5. **传输与高级工具**：局域网互传 / FTP / 性能压测实验室统一入口卡片。
  *
@@ -135,6 +162,7 @@ import kotlinx.coroutines.launch
  * @param onUpdateShowMediaThumbnailsInAnimation 切换动画是否显示隐私模糊照片/视频缩略图回调。
  * @param onCheckRoot 重新检测 Root 权限回调。
  * @param onUpdateCompressionLevel 切换压缩等级回调。
+ * @param onUpdatePerformance 在主线程提交用户修改的性能配置字段。
  * @param onUpdateEncryption 更新加密开关与默认口令回调。
  * @param onUpdateIncrementalEnabled 切换 Rust BLAKE3 增量备份开关回调。
  * @param onUpdateCdcDedupeEnabled 切换省空间块级去重仓开关回调。
@@ -155,6 +183,7 @@ fun SettingsScreen(
     onUpdateThemeStyle: (AppThemeStyle) -> Unit,
     onCheckRoot: () -> Unit,
     onUpdateCompressionLevel: (CompressionLevel) -> Unit,
+    onUpdatePerformance: ((PerformanceConfig) -> PerformanceConfig) -> Unit,
     onUpdateEncryption: (enabled: Boolean, passphrase: String) -> Unit,
     onUpdateIncrementalEnabled: (Boolean) -> Unit,
     onUpdateCdcDedupeEnabled: (Boolean) -> Unit,
@@ -349,6 +378,47 @@ fun SettingsScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        item(key = "group_performance", contentType = "settings_group") {
+            val config = settings.performance
+            CartoonCard(
+                modifier = Modifier.fillMaxWidth(),
+                containerColor = CrateColors.CreamCard,
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("性能与并发", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
+                    PerformanceMode.entries.chunked(2).forEach { modes ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            modes.forEach { mode ->
+                                CartoonButton(
+                                    text = if (mode == PerformanceMode.SMART) "智能（默认）" else mode.label,
+                                    containerColor = if (config.mode == mode) CrateColors.TapeAmber else CrateColors.KraftPaperSurface,
+                                    modifier = Modifier.weight(1f),
+                                    shadowOffset = 2.dp,
+                                    onClick = { onUpdatePerformance { it.copy(mode = mode) } }
+                                )
+                            }
+                        }
+                    }
+                    if (config.mode == PerformanceMode.CUSTOM) {
+                        ConcurrencySlider("同时备份应用", config.customBackup) { limit ->
+                            onUpdatePerformance { it.copy(customBackup = limit) }
+                        }
+                        ConcurrencySlider("同时校验归档", config.customVerify) { limit ->
+                            onUpdatePerformance { it.copy(customVerify = limit) }
+                        }
+                    } else {
+                        Text("同时备份最多 ${config.backupLimit} 个应用，校验最多 ${config.verifyLimit} 个归档。")
+                    }
+                    Text(
+                        "下批任务生效，含定时备份。大文件、设备发热或内存紧张时会降低并发。去重仓写入逐项进行。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
                 }
             }
         }

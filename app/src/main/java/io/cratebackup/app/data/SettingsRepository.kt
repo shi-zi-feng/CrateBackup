@@ -15,6 +15,8 @@ import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CloudProtocol
 import io.cratebackup.app.domain.CloudRemoteConfig
 import io.cratebackup.app.domain.CompressionLevel
+import io.cratebackup.app.domain.PerformanceConfig
+import io.cratebackup.app.domain.PerformanceMode
 import io.cratebackup.app.domain.FtpConfig
 import io.cratebackup.app.domain.KeepAliveConfig
 import io.cratebackup.app.domain.ScheduleBackupConfig
@@ -140,6 +142,32 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_FTP_AUTO_UPLOAD] = config.autoUploadAfterBackup
         }
     }
+
+    /**
+     * 在 DataStore 事务内按最新值更新单项，连续调整两条滑杆时避免旧快照覆盖新值。
+     *
+     * @param change 不含 I/O 的偏好变换，写入失败交由调用者提示。
+     */
+    suspend fun updatePerformance(change: (PerformanceConfig) -> PerformanceConfig) {
+        context.crateBackupDataStore.edit { prefs ->
+            val next = change(readPerformance(prefs))
+            prefs[KEY_PERFORMANCE] = next.mode.name
+            prefs[KEY_BACKUP_LIMIT] = next.customBackup.coerceIn(1, 8)
+            prefs[KEY_VERIFY_LIMIT] = next.customVerify.coerceIn(1, 8)
+        }
+    }
+
+    /**
+     * 从同一偏好快照恢复配置，不触发解密或文件访问。
+     *
+     * @param prefs 当前偏好。
+     * @return 缺失或无效的配置按智能模式及默认上限处理。
+     */
+    private fun readPerformance(prefs: Preferences): PerformanceConfig = PerformanceConfig(
+        mode = PerformanceMode.entries.firstOrNull { it.name == prefs[KEY_PERFORMANCE] } ?: PerformanceMode.SMART,
+        customBackup = prefs[KEY_BACKUP_LIMIT]?.takeIf { it in 1..8 } ?: 4,
+        customVerify = prefs[KEY_VERIFY_LIMIT]?.takeIf { it in 1..8 } ?: 4
+    )
 
     /**
      * 更新 Zstandard 压缩档位。
@@ -372,6 +400,7 @@ class SettingsRepository(private val context: Context) {
             backupDirPath = backupDirPath,
             backupDirTreeUri = prefs[KEY_BACKUP_DIR_TREE_URI],
             compressionLevel = compressionLevel,
+            performance = readPerformance(prefs),
             encryptionEnabled = prefs[KEY_ENCRYPTION_ENABLED] ?: false,
             defaultPassphrase = decodedPassphrase,
             includeSystemApps = prefs[KEY_INCLUDE_SYSTEM_APPS] ?: false,
@@ -392,6 +421,12 @@ class SettingsRepository(private val context: Context) {
         private val KEY_BACKUP_DIR_PATH = stringPreferencesKey("backup_dir_path")
         private val KEY_BACKUP_DIR_TREE_URI = stringPreferencesKey("backup_dir_tree_uri")
         private val KEY_COMPRESSION_LEVEL = stringPreferencesKey("compression_level")
+        /** 持久化性能预设及两项互相独立的自定义上限。 */
+        private val KEY_PERFORMANCE = stringPreferencesKey("performance_mode")
+        /** 自定义应用备份上限。 */
+        private val KEY_BACKUP_LIMIT = intPreferencesKey("performance_backup_limit")
+        /** 自定义完整性校验上限。 */
+        private val KEY_VERIFY_LIMIT = intPreferencesKey("performance_verify_limit")
         private val KEY_ENCRYPTION_ENABLED = booleanPreferencesKey("encryption_enabled")
         private val KEY_DEFAULT_PASSPHRASE_B64 = stringPreferencesKey("default_passphrase_b64")
         private val KEY_INCLUDE_SYSTEM_APPS = booleanPreferencesKey("include_system_apps")
