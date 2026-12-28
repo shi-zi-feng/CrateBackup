@@ -927,6 +927,21 @@ private fun drawParallelFastLaneBoxes(
     }
 }
 
+/** X 光扫描门架立柱复用描边对象，避免多工位逐帧堆分配。 */
+private val PORTAL_PILLAR_STROKE = Stroke(width = 2.2f)
+
+/** X 光扫描门架顶梁复用描边对象。 */
+private val PORTAL_BEAM_STROKE = Stroke(width = 2.4f)
+
+/** 预览框内部 4×4 缩略图网格线复用描边对象，避免每帧 16 次分配。 */
+private val ICON_GRID_SLICE_STROKE = Stroke(width = 1.1f)
+
+/** 预览框角标复用描边对象。 */
+private val ICON_GRID_BADGE_STROKE = Stroke(width = 1.6f)
+
+/** 预览框外边框复用描边对象。 */
+private val ICON_GRID_BORDER_STROKE = Stroke(width = 2.2f)
+
 /**
  * 绘制 BLAKE3 X 光质检扫描门架的后层立柱与半透明蓝青色扫描光幕。
  *
@@ -975,7 +990,7 @@ internal fun drawXrayPortalBack(
         topLeft = Offset(portalCenterX - halfSpan, archTop),
         size = Size(14f, archH),
         cornerRadius = CornerRadius(5f, 5f),
-        style = Stroke(width = 2.2f)
+        style = PORTAL_PILLAR_STROKE
     )
 }
 
@@ -1018,7 +1033,7 @@ internal fun drawXrayPortalFront(
         topLeft = Offset(portalCenterX + halfSpan - 14f, archTop),
         size = Size(14f, archH),
         cornerRadius = CornerRadius(5f, 5f),
-        style = Stroke(width = 2.2f)
+        style = PORTAL_PILLAR_STROKE
     )
 
     // 顶部扫描门横梁。
@@ -1034,7 +1049,7 @@ internal fun drawXrayPortalFront(
         topLeft = Offset(portalCenterX - halfSpan - 6f, archTop - 4f),
         size = Size(halfSpan * 2f + 12f, beamH),
         cornerRadius = CornerRadius(8f, 8f),
-        style = Stroke(width = 2.4f)
+        style = PORTAL_BEAM_STROKE
     )
 
     // 顶部三枚工业状态指示灯（扫描中亮蓝青光，损坏亮警示红光）。
@@ -1188,7 +1203,7 @@ internal fun drawLiveIconPixelGrid(
                         color = Color.White.copy(alpha = 0.28f * alpha),
                         topLeft = Offset(cx, cy),
                         size = Size(sliceStep, sliceStep),
-                        style = Stroke(width = 1.1f)
+                        style = ICON_GRID_SLICE_STROKE
                     )
                 }
             }
@@ -1228,7 +1243,7 @@ internal fun drawLiveIconPixelGrid(
         topLeft = Offset(left - 4f, top - 4f),
         size = Size(gridSize + 8f, gridSize + 8f),
         cornerRadius = CornerRadius(12f, 12f),
-        style = Stroke(width = 2.2f)
+        style = ICON_GRID_BORDER_STROKE
     )
 
     // 视频类型在预览框右下角叠加精致播放三角角标；非视频扩展数据（无图时）叠加专属色徽标点。
@@ -1245,7 +1260,7 @@ internal fun drawLiveIconPixelGrid(
             color = Color.White.copy(alpha = 0.92f),
             radius = badgeRadius,
             center = Offset(badgeCenterX, badgeCenterY),
-            style = Stroke(width = 1.6f)
+            style = ICON_GRID_BADGE_STROKE
         )
         val triR = badgeRadius * 0.48f
         playBadgePath.reset()
@@ -1270,7 +1285,7 @@ internal fun drawLiveIconPixelGrid(
             color = cardBorder,
             radius = dotRadius,
             center = dotCenter,
-            style = Stroke(width = 1.6f)
+            style = ICON_GRID_BADGE_STROKE
         )
     }
 

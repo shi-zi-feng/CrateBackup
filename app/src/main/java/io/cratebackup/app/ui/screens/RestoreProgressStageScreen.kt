@@ -1,6 +1,7 @@
 package io.cratebackup.app.ui.screens
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
@@ -59,8 +60,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,6 +88,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import java.util.IdentityHashMap
 
 /**
  * 反向「拆箱与重建」多工位并发恢复进度舞台界面。
@@ -172,10 +175,24 @@ fun RestoreProgressStageScreen(
         }
     }
 
-    // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与多工位拆箱舞台同步刷新。
+    // 复用已转换的 ImageBitmap 缓存并按当前存活位图裁剪，避免多并发媒体解包期间重复包装位图。
+    val imageBitmapCache = remember { IdentityHashMap<Bitmap, ImageBitmap>() }
     val visualFrameCache = remember(restore.extendedVisualFrames, showMediaThumbnails) {
+        if (!showMediaThumbnails) {
+            imageBitmapCache.clear()
+        } else {
+            val aliveBitmaps = HashSet<Bitmap>()
+            restore.extendedVisualFrames.values.forEach { list ->
+                list.forEach { frame -> frame.blurredBitmap?.let { aliveBitmaps.add(it) } }
+            }
+            imageBitmapCache.keys.retainAll(aliveBitmaps)
+        }
         restore.extendedVisualFrames.mapValues { (_, frames) ->
-            convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
+            convertExtendedVisualFrames(
+                frames = frames,
+                showThumbnails = showMediaThumbnails,
+                bitmapCache = imageBitmapCache
+            )
         }
     }
 
@@ -349,13 +366,19 @@ fun RestoreProgressStageScreen(
                     val isFailed = archive.id in restore.failedIds
                     val itemProgress = activeFractions[archive.id]
                     val isCurrent = !isEngineFinished && !isDone && !isFailed && itemProgress != null
+                    // 将单项进度量化为整数百分比后再传入卡片，降低多并发高频进度更新导致的顶部队列重组次数。
+                    val progressPercent = if (isCurrent && itemProgress != null) {
+                        (itemProgress.coerceIn(0f, 1f) * 100f).toInt()
+                    } else {
+                        -1
+                    }
 
                     RestoreQueueCard(
                         archive = archive,
                         visualFrames = visualFrameCache[archive.id].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
-                        progress = itemProgress?.takeIf { isCurrent },
+                        progressPercent = progressPercent,
                         showPercent = config.showPercent,
                         reducedMotion = reducedMotion,
                         isCompleted = isDone,
@@ -611,7 +634,7 @@ private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType
  * @param visualFrames 该归档解压出媒体后实时采样的视觉帧列表。
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
  * @param isCurrent 是否为当前并发恢复中的活跃项。
- * @param progress 该归档当前真实恢复进度（`0f..1f`），非活跃时为 `null`。
+ * @param progressPercent 该归档当前整数百分比（`0..100`），非活跃时为 `-1`。
  * @param showPercent 是否在卡片副标题中展示单项恢复百分比。
  * @param reducedMotion 系统或用户工坊配置是否关闭动效。
  * @param isCompleted 后端是否已恢复完成。
@@ -625,7 +648,7 @@ private fun RestoreQueueCard(
     visualFrames: List<ChoreographyVisualFrame>,
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
-    progress: Float?,
+    progressPercent: Int,
     showPercent: Boolean,
     reducedMotion: Boolean,
     isCompleted: Boolean,
@@ -634,7 +657,7 @@ private fun RestoreQueueCard(
     isCancelledEnd: Boolean
 ) {
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
-    val beamProgress = (progress ?: 0f).coerceIn(0f, 1f)
+    val beamProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
 
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
@@ -676,18 +699,22 @@ private fun RestoreQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent && progress != null && !reducedMotion) {
+                    if (isCurrent && progressPercent >= 0 && !reducedMotion) {
                         val beamY = size.height * (1f - beamProgress)
+                        val outerTop = (beamY - 16f).coerceAtLeast(0f)
+                        val outerBottom = (beamY + 16f).coerceAtMost(size.height)
+                        val innerTop = (beamY - 7f).coerceAtLeast(0f)
+                        val innerBottom = (beamY + 7f).coerceAtMost(size.height)
+                        // 双层纯色光带替代逐帧 Brush.verticalGradient 分配，降低多并发扫描卡片渲染开销。
                         drawRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    CrateColors.AcrylicMint.copy(alpha = 0.45f),
-                                    Color.Transparent
-                                ),
-                                startY = (beamY - 16f).coerceAtLeast(0f),
-                                endY = (beamY + 16f).coerceAtMost(size.height)
-                            )
+                            color = CrateColors.AcrylicMint.copy(alpha = 0.16f),
+                            topLeft = Offset(0f, outerTop),
+                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
+                        )
+                        drawRect(
+                            color = CrateColors.AcrylicMint.copy(alpha = 0.28f),
+                            topLeft = Offset(0f, innerTop),
+                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
                         )
                         drawLine(
                             color = CrateColors.StampGreen,
@@ -732,7 +759,7 @@ private fun RestoreQueueCard(
                 Text(
                     text = when {
                         isFailed -> "恢复失败"
-                        isCurrent && showPercent && progress != null -> "恢复中 ${(beamProgress * 100).toInt()}%"
+                        isCurrent && showPercent && progressPercent >= 0 -> "恢复中 $progressPercent%"
                         isCurrent -> "恢复中…"
                         isCompleted -> "已恢复"
                         isBatchFinished && isCancelledEnd -> "已取消"

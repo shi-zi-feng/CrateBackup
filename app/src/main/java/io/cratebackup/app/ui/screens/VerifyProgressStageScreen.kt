@@ -48,7 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.font.FontWeight
@@ -227,11 +227,18 @@ fun VerifyProgressStageScreen(
                     items = batchArchives,
                     key = { it.id }
                 ) { archive ->
-                    val progress = verifyState.activeFractions[archive.id]
+                    val rawProgress = verifyState.activeFractions[archive.id]
+                    val isCurrent = verifyState.isRunning && rawProgress != null
+                    // 量化为整数百分比后再传入卡片，降低高并发校验下顶部队列的重组频率。
+                    val progressPercent = if (isCurrent && rawProgress != null) {
+                        (rawProgress.coerceIn(0f, 1f) * 100f).toInt()
+                    } else {
+                        -1
+                    }
                     VerifyQueueCard(
                         archive = archive,
-                        isCurrent = verifyState.isRunning && progress != null,
-                        progress = progress,
+                        isCurrent = isCurrent,
+                        progressPercent = progressPercent,
                         isPassed = archive.id in verifyState.passedIds,
                         issue = verifyState.issues[archive.id],
                         isBatchFinished = isEngineFinished,
@@ -457,7 +464,7 @@ fun VerifyProgressStageScreen(
  *
  * @param archive 归档记录元数据。
  * @param isCurrent 是否为当前正在 X 光扫描的归档。
- * @param progress 当前归档的实际进度，非运行项为空。
+ * @param progressPercent 当前归档的整数百分比（`0..100`），非运行项为 `-1`。
  * @param isPassed 后端是否已判定单文件校验通过。
  * @param issue 仅明确损坏使用红章，认证与读取失败显示对应提示。
  * @param isBatchFinished 整批校验引擎是否已结束，用于将未执行项标注为待校验。
@@ -468,7 +475,7 @@ fun VerifyProgressStageScreen(
 private fun VerifyQueueCard(
     archive: ArchiveRecord,
     isCurrent: Boolean,
-    progress: Float?,
+    progressPercent: Int,
     isPassed: Boolean,
     issue: VerifyIssue?,
     isBatchFinished: Boolean,
@@ -476,7 +483,7 @@ private fun VerifyQueueCard(
     reducedMotion: Boolean
 ) {
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
-    val scanProgress = progress ?: 0f
+    val scanProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
     val issueColor = when (issue) {
         VerifyIssue.DAMAGED -> CrateColors.DangerRed
         VerifyIssue.AUTHENTICATION -> CrateColors.TapeAmberDark
@@ -529,18 +536,22 @@ private fun VerifyQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent && !reducedMotion) {
+                    if (isCurrent && progressPercent >= 0 && !reducedMotion) {
                         val beamY = size.height * scanProgress
+                        val outerTop = (beamY - 16f).coerceAtLeast(0f)
+                        val outerBottom = (beamY + 16f).coerceAtMost(size.height)
+                        val innerTop = (beamY - 7f).coerceAtLeast(0f)
+                        val innerBottom = (beamY + 7f).coerceAtMost(size.height)
+                        // 双层纯色光带替代每帧 Brush.verticalGradient 分配，保持 X 光扫描质感同时降低开销。
                         drawRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    CrateColors.LaserCyan.copy(alpha = 0.50f),
-                                    Color.Transparent
-                                ),
-                                startY = (beamY - 16f).coerceAtLeast(0f),
-                                endY = (beamY + 16f).coerceAtMost(size.height)
-                            )
+                            color = CrateColors.LaserCyan.copy(alpha = 0.16f),
+                            topLeft = Offset(0f, outerTop),
+                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
+                        )
+                        drawRect(
+                            color = CrateColors.LaserCyan.copy(alpha = 0.26f),
+                            topLeft = Offset(0f, innerTop),
+                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
                         )
                         drawLine(
                             color = CrateColors.LaserCyan,
@@ -573,7 +584,7 @@ private fun VerifyQueueCard(
                 Text(
                     text = when {
                         issue != null -> issue.label
-                        progress != null && showPercent -> "校验中 ${(progress * 100).toInt()}%"
+                        progressPercent >= 0 && showPercent -> "校验中 $progressPercent%"
                         isPassed -> if (archive.isIncremental) "单文件完好" else "文件完好"
                         isBatchFinished -> "待校验"
                         archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"

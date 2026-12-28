@@ -1,5 +1,6 @@
 package io.cratebackup.app.ui.screens
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -71,8 +72,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -106,6 +109,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
+import java.util.IdentityHashMap
 import kotlinx.coroutines.delay
 
 /**
@@ -248,10 +252,24 @@ fun BackupProgressStageScreen(
     }
     val batchEntries = if (selectedBatchEntries.isNotEmpty()) selectedBatchEntries else fallbackEntry
 
-    // 提前在 Compose 层将后台采样的模糊 Bitmap 安全转换为 ImageBitmap，供顶部轮播卡片与 2.5D 舞台共享。
+    // 复用已转换的 ImageBitmap 缓存并按当前存活位图及时裁剪，避免高频刷新时反复包装位图或泄漏内存。
+    val imageBitmapCache = remember { IdentityHashMap<Bitmap, ImageBitmap>() }
     val visualFrameCache = remember(active.extendedVisualFrames, showMediaThumbnails) {
+        if (!showMediaThumbnails) {
+            imageBitmapCache.clear()
+        } else {
+            val aliveBitmaps = HashSet<Bitmap>()
+            active.extendedVisualFrames.values.forEach { list ->
+                list.forEach { frame -> frame.blurredBitmap?.let { aliveBitmaps.add(it) } }
+            }
+            imageBitmapCache.keys.retainAll(aliveBitmaps)
+        }
         active.extendedVisualFrames.mapValues { (_, frames) ->
-            convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
+            convertExtendedVisualFrames(
+                frames = frames,
+                showThumbnails = showMediaThumbnails,
+                bitmapCache = imageBitmapCache
+            )
         }
     }
 
@@ -441,13 +459,20 @@ fun BackupProgressStageScreen(
                 ) { entry ->
                     val isDone = entry.key in active.completedPackages
                     val isFailed = entry.key in active.failedPackages
-                    val isCurrent = active.isRunning && !isDone && !isFailed && entry.key in active.activeFractions
+                    val rawProgress = active.activeFractions[entry.key]
+                    val isCurrent = active.isRunning && !isDone && !isFailed && rawProgress != null
+                    // 将单项进度量化为整数百分比再传入卡片，避免高并发细粒度浮点变化触发顶部队列频繁重组。
+                    val progressPercent = if (isCurrent && rawProgress != null) {
+                        (rawProgress.coerceIn(0f, 1f) * 100f).toInt()
+                    } else {
+                        -1
+                    }
                     StageQueueAppCard(
                         entry = entry,
                         visualFrames = visualFrameCache[entry.key].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
-                        progress = active.activeFractions[entry.key]?.takeIf { isCurrent },
+                        progressPercent = progressPercent,
                         showPercent = config.showPercent,
                         reducedMotion = reducedMotion,
                         isLaserScanning = isCurrent && !reducedMotion,
@@ -647,7 +672,7 @@ fun BackupProgressStageScreen(
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
  * @param isCurrent 是否为当前视觉活跃项。
  * @param isLaserScanning 是否开启青色激光扫描光束。
- * @param progress 正在打包的单项进度，非活跃项为空。
+ * @param progressPercent 正在打包的单项整数百分比（`0..100`），非活跃项为 `-1`。
  * @param showPercent 是否在卡片上显示单项百分比。
  * @param reducedMotion 系统或用户是否关闭动效。
  * @param isCompleted 后端是否已打包完成。
@@ -660,7 +685,7 @@ private fun StageQueueAppCard(
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isLaserScanning: Boolean,
-    progress: Float?,
+    progressPercent: Int,
     showPercent: Boolean,
     reducedMotion: Boolean,
     isCompleted: Boolean,
@@ -668,8 +693,8 @@ private fun StageQueueAppCard(
 ) {
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
 
-    // 共享实际进度，无需为每个队列卡片单独运行无限帧循环。
-    val laserProgress = progress ?: 0f
+    // 共享量化后的实际进度，无需为每个队列卡片单独运行无限帧循环或逐帧创建渐变着色器。
+    val laserProgress = if (progressPercent >= 0) progressPercent / 100f else 0f
 
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
@@ -719,19 +744,23 @@ private fun StageQueueAppCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isLaserScanning && progress != null && !reducedMotion) {
+                    if (isLaserScanning && progressPercent >= 0 && !reducedMotion) {
                         val beamY = size.height * laserProgress
                         val band = 18f
+                        val outerTop = (beamY - band).coerceAtLeast(0f)
+                        val outerBottom = (beamY + band).coerceAtMost(size.height)
+                        val innerTop = (beamY - band * 0.45f).coerceAtLeast(0f)
+                        val innerBottom = (beamY + band * 0.45f).coerceAtMost(size.height)
+                        // 使用双层纯色光晕替代逐帧 Brush.verticalGradient 分配，减少多卡片并发扫描时的 GC 压力。
                         drawRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color.Transparent,
-                                    CrateColors.LaserCyan.copy(alpha = 0.5f),
-                                    Color.Transparent
-                                ),
-                                startY = (beamY - band).coerceAtLeast(0f),
-                                endY = (beamY + band).coerceAtMost(size.height)
-                            )
+                            color = CrateColors.LaserCyan.copy(alpha = 0.16f),
+                            topLeft = Offset(0f, outerTop),
+                            size = Size(size.width, (outerBottom - outerTop).coerceAtLeast(0f))
+                        )
+                        drawRect(
+                            color = CrateColors.LaserCyan.copy(alpha = 0.26f),
+                            topLeft = Offset(0f, innerTop),
+                            size = Size(size.width, (innerBottom - innerTop).coerceAtLeast(0f))
                         )
                         drawLine(
                             color = CrateColors.LaserCyan,
@@ -775,7 +804,7 @@ private fun StageQueueAppCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (showPercent && progress != null) "备份中 ${(progress * 100).toInt()}%" else entry.subLabel,
+                    text = if (showPercent && progressPercent >= 0) "备份中 $progressPercent%" else entry.subLabel,
                     style = MaterialTheme.typography.labelSmall.copy(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     ),
@@ -841,18 +870,22 @@ private fun StageQueueAppCard(
  *
  * @param frames 后端注入的扩展数据视觉帧列表。
  * @param showThumbnails 用户是否开启了「动画显示模糊照片缩略图」开关。
+ * @param bitmapCache 可选的 `Bitmap -> ImageBitmap` 复用缓存，避免重复包装未变更的模糊缩略图。
  * @return 可安全复用的舞台视觉帧列表。
  */
 internal fun convertExtendedVisualFrames(
     frames: List<ExtendedVisualFrame>?,
-    showThumbnails: Boolean
+    showThumbnails: Boolean,
+    bitmapCache: MutableMap<Bitmap, ImageBitmap>? = null
 ): List<ChoreographyVisualFrame> {
     if (frames.isNullOrEmpty()) return emptyList()
     return frames.map { frame ->
         val safeImageBitmap = if (showThumbnails) {
             val raw = frame.blurredBitmap
             if (raw != null && !raw.isRecycled) {
-                runCatching { raw.asImageBitmap() }.getOrNull()
+                bitmapCache?.get(raw) ?: runCatching { raw.asImageBitmap() }.getOrNull()?.also { converted ->
+                    bitmapCache?.put(raw, converted)
+                }
             } else {
                 null
             }

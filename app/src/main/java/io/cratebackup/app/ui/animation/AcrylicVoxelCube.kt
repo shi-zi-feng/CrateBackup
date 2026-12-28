@@ -148,11 +148,23 @@ class AcrylicVoxelCubeState {
  */
 object AcrylicVoxelCubeRenderer {
 
+    /** 底座参考框复用描边对象，避免高频重绘时每帧堆分配。 */
+    private val BASE_STROKE = Stroke(width = 1.8f, join = StrokeJoin.Round)
+
+    /** 单体素卡通墨线复用描边对象，避免 64 体素逐块分配。 */
+    private val VOXEL_INK_STROKE = Stroke(width = 1.25f, join = StrokeJoin.Round)
+
+    /** 成型立方体外轮廓复用描边对象。 */
+    private val OUTER_INK_STROKE = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
     /**
      * 按画家算法严格深度顺序绘制 4×4×4 实心卡通亚克力立方体。
      *
-     * 支持可选的 BLAKE3 X 光逐层质检高亮：当 [xrayLayerHighlight] 在 `0f..4f` 区间内时，
-     * 低于或正处于扫描平面的体素层将叠加坡度青色校验光晕（或损坏态红色警示光晕）。
+     * 性能优化：
+     * - 当整体不透明且非 X 光透视时，自动剔除被 `(+1, +1, +1)` 等轴测正前方已落位体素完全遮挡的内部体素，
+     *   在不改变任何可见像素的前提下减少约 42% 的体素绘制量。
+     * - 在 3 个及以上并发工位的紧凑视图下可启用 [compactDetail]，保留三面立体着色与成型外墨线，
+     *   省略亚像素级内棱线、反光带与逐块描边，大幅降低高并发时的 Canvas 绘制指令数。
      *
      * @param drawScope Canvas 绘制作用域。
      * @param state 立方体体素状态。
@@ -164,6 +176,7 @@ object AcrylicVoxelCubeRenderer {
      * @param alphaScale 全局透明度缩放（`0f..1f`）。
      * @param xrayLayerHighlight X 光质检扫描高度（`<0f` 关闭，`0f..4f` 表示从底层到顶层逐层扫过）。
      * @param xrayCorrupted X 光质检是否检测到损坏（为 `true` 时高层触发珊瑚红警示脉冲）。
+     * @param compactDetail 是否启用多工位紧凑绘制模式（默认 `false`，保持单/双工位完整细节）。
      */
     fun drawCube(
         drawScope: DrawScope,
@@ -175,10 +188,12 @@ object AcrylicVoxelCubeRenderer {
         drawFloorShadow: Boolean = true,
         alphaScale: Float = 1f,
         xrayLayerHighlight: Float = -1f,
-        xrayCorrupted: Boolean = false
+        xrayCorrupted: Boolean = false,
+        compactDetail: Boolean = false
     ) {
         if (alphaScale <= 0.01f) return
         val dim = AcrylicVoxelCubeState.GRID_DIM
+        val canCullOccluded = alphaScale >= 0.95f && xrayLayerHighlight < 0f
 
         if (drawFloorShadow) {
             drawFloorBaseAndShadow(
@@ -211,6 +226,13 @@ object AcrylicVoxelCubeRenderer {
                 for (y in 0 until dim) {
                     val idx = z * 16 + y * 4 + x
                     if (!state.landed[idx]) continue
+                    // 等轴测视角下 (x+1, y+1, z+1) 与 (x, y, z) 投影中心重合；完全成形且不透明时内部体素完全不可见。
+                    if (canCullOccluded && state.popProgress[idx] >= 0.99f &&
+                        x < dim - 1 && y < dim - 1 && z < dim - 1
+                    ) {
+                        val frontIdx = (z + 1) * 16 + (y + 1) * 4 + (x + 1)
+                        if (state.landed[frontIdx] && state.popProgress[frontIdx] >= 0.99f) continue
+                    }
 
                     val pop = IsometricMath.easeOutBack(state.popProgress[idx], overshoot = 1.85f)
                         .coerceIn(0.18f, 1.15f)
@@ -230,7 +252,8 @@ object AcrylicVoxelCubeRenderer {
                         originY = originY,
                         voxelUnit = voxelUnit,
                         scratch = scratch,
-                        alphaScale = alphaScale
+                        alphaScale = alphaScale,
+                        compactDetail = compactDetail
                     )
                 }
             }
@@ -320,12 +343,14 @@ object AcrylicVoxelCubeRenderer {
         drawScope.drawPath(
             path = basePath,
             color = CrateColors.InkOutline.copy(alpha = 0.45f * alphaScale),
-            style = Stroke(width = 1.8f, join = StrokeJoin.Round)
+            style = BASE_STROKE
         )
     }
 
     /**
      * 绘制单个厚实卡通亚克力体素块（饱满不透明核心 + 顶面玻璃高光 + 亮白棱边 + 墨线描边）。
+     *
+     * 当 [compactDetail] 为 `true` 时，仅绘制左、右、顶三个着色面，省去小尺寸工位中不可分辨的微反光与逐块描边。
      */
     private fun drawSolidCartoonAcrylicVoxel(
         drawScope: DrawScope,
@@ -338,7 +363,8 @@ object AcrylicVoxelCubeRenderer {
         originY: Float,
         voxelUnit: Float,
         scratch: IsoDrawScratch,
-        alphaScale: Float
+        alphaScale: Float,
+        compactDetail: Boolean = false
     ) {
         val half = 0.485f * scale
         val cx = gx + 0.5f
@@ -372,18 +398,20 @@ object AcrylicVoxelCubeRenderer {
         path.close()
         drawScope.drawPath(path = path, color = leftFaceColor)
 
-        // 左侧面玻璃光泽斜带（严格在左侧面四角内线性插值）。
-        val leftSheen = scratch.pathB
-        leftSheen.reset()
-        leftSheen.moveTo(c[2], c[3])
-        leftSheen.lineTo(c[2] + (c[4] - c[2]) * 0.5f, c[3] + (c[5] - c[3]) * 0.5f)
-        leftSheen.lineTo(c[8] + (c[10] - c[8]) * 0.5f, c[9] + (c[11] - c[9]) * 0.5f)
-        leftSheen.lineTo(c[8], c[9])
-        leftSheen.close()
-        drawScope.drawPath(
-            path = leftSheen,
-            color = Color.White.copy(alpha = 0.16f * alphaScale)
-        )
+        if (!compactDetail) {
+            // 左侧面玻璃光泽斜带（严格在左侧面四角内线性插值）。
+            val leftSheen = scratch.pathB
+            leftSheen.reset()
+            leftSheen.moveTo(c[2], c[3])
+            leftSheen.lineTo(c[2] + (c[4] - c[2]) * 0.5f, c[3] + (c[5] - c[3]) * 0.5f)
+            leftSheen.lineTo(c[8] + (c[10] - c[8]) * 0.5f, c[9] + (c[11] - c[9]) * 0.5f)
+            leftSheen.lineTo(c[8], c[9])
+            leftSheen.close()
+            drawScope.drawPath(
+                path = leftSheen,
+                color = Color.White.copy(alpha = 0.16f * alphaScale)
+            )
+        }
 
         // 2. 右侧面（朝向右前）：厚实深调阴影面。
         val rightFaceColor = IsometricMath.darken(baseColor, 0.24f, alpha = 0.98f * alphaScale)
@@ -404,6 +432,8 @@ object AcrylicVoxelCubeRenderer {
         path.lineTo(c[6], c[7])
         path.close()
         drawScope.drawPath(path = path, color = topFaceColor)
+
+        if (compactDetail) return
 
         // 4. 顶面锐利对角镜面反光三角（严格沿顶面两条邻边线性插值，绝不越出体素边界）。
         val sheenPath = scratch.pathB
@@ -454,7 +484,7 @@ object AcrylicVoxelCubeRenderer {
         drawScope.drawPath(
             path = path,
             color = inkEdge,
-            style = Stroke(width = 1.25f, join = StrokeJoin.Round)
+            style = VOXEL_INK_STROKE
         )
     }
 
@@ -491,7 +521,7 @@ object AcrylicVoxelCubeRenderer {
         drawScope.drawPath(
             path = outline,
             color = CrateColors.InkOutline.copy(alpha = 0.88f * alphaScale),
-            style = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+            style = OUTER_INK_STROKE
         )
     }
 
