@@ -7,12 +7,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -23,11 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,9 +39,13 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,18 +61,19 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.RestoreStage
+import io.cratebackup.app.domain.WorkshopMode
 import io.cratebackup.app.extended.ExtendedAnimationVisualProvider
-import io.cratebackup.app.ui.animation.BackupStageCanvas
-import io.cratebackup.app.ui.animation.ChoreographyDirection
 import io.cratebackup.app.ui.animation.ChoreographyItem
 import io.cratebackup.app.ui.animation.ChoreographyVisualFrame
+import io.cratebackup.app.ui.animation.LiveWorkshop
 import io.cratebackup.app.ui.components.AppIconImage
 import io.cratebackup.app.ui.components.CartoonButton
 import io.cratebackup.app.ui.components.CartoonCard
@@ -79,25 +81,25 @@ import io.cratebackup.app.ui.components.CartoonChip
 import io.cratebackup.app.ui.components.RollingCapacityPair
 import io.cratebackup.app.ui.components.formatBytes
 import io.cratebackup.app.ui.theme.CrateColors
+import io.cratebackup.app.ui.theme.LocalAppThemeStyle
 import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupUiState
 
 /**
- * 反向「拆箱与重建」批量恢复 2.5D 连续动画舞台界面。
+ * 反向「拆箱与重建」多工位并发恢复进度舞台界面。
  *
- * 与打包舞台形成镜像对称：
- * 1. 顶部横向 `LazyRow` 仅展示本次选中的待恢复应用队列，自动滚动至当前视觉恢复应用并闪耀重构光束。
- * 2. 中央全尺寸 2.5D 舞台运行 [ChoreographyDirection.RESTORE] 反向连续编排：
- *    封箱滑入 -> 撕开琥珀胶带并弹开四折耳 -> 厚实 4×4×4 卡通亚克力立方体弹跃至左下角底座 ->
- *    体素切片逐块向上沿抛物线飞入顶部 4×4 图标框重建真实应用图标！
- * 3. 当后端已全部恢复完毕（`restoreState.isEngineFinished`）而视觉编排仍在收尾时，
- *    显示「后台已全部恢复 · 跳过动画」胶囊按钮。
- * 4. 短信恢复成功后提供系统默认短信应用设置入口，方便用户立即切回原短信应用。
+ * 与实时打包舞台保持一致的工坊偏好与多工位架构：
+ * 1. 顶部横向 `LazyRow` 固定展示本次启动快照队列（`restore.batchArchives`，含单项恢复），
+ *    按归档 ID 实时高亮全部并发恢复中的卡片、显示单项百分比与反方向重构扫频，并支持扩展媒体模糊缩略图轮换。
+ * 2. 中央全尺寸舞台接入 [LiveWorkshop]（`restore = true`），遵循用户工坊动画偏好与温控简化策略，
+ *    按归档 ID 乱序进出工位；取消或部分失败时严格避免虚假成功与终态卡住。
+ * 3. 底部卡片呈现当前并发数、完成/失败计数、整体进度条、已恢复/总计字节数、失败明细弹窗、
+ *    取消态防重复点击反馈，以及短信恢复完成后的系统默认短信应用快捷切换入口。
  *
- * @param uiState 全局 UI 状态快照。
- * @param onCancelRestore 取消正在进行的批量恢复任务回调。
+ * @param uiState 全局 UI 状态快照（复用现有入参契约）。
+ * @param onCancelRestore 取消正在进行的恢复任务回调。
  * @param onFinishGoHome 恢复结束返回首页回调。
  * @param onFinishBackToVault 恢复结束返回纸箱仓库回调。
  */
@@ -110,23 +112,67 @@ fun RestoreProgressStageScreen(
 ) {
     val context = LocalContext.current
     val restore = uiState.restoreState
-    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation
-    val reducedMotion = rememberReducedMotionEnabled()
+    val config = uiState.settings.workshop
+    val semantics = LocalCrateSemanticColors.current
+    val scheme = MaterialTheme.colorScheme
+    val showMediaThumbnails = uiState.settings.showMediaThumbnailsInAnimation && config.mode != WorkshopMode.OFF
+    val reducedMotion = rememberReducedMotionEnabled() || config.mode == WorkshopMode.OFF
+
+    // 优先使用启动时固化的队列快照（含单项恢复），避免恢复期间勾选状态变动引起队列抖动。
     val selectedArchives = remember(uiState.archives, uiState.selectedRestoreIds) {
         uiState.archives.filter { it.id in uiState.selectedRestoreIds }
     }
-    val batchArchives = if (selectedArchives.isNotEmpty()) {
-        selectedArchives
-    } else {
-        remember(restore.currentArchive?.id) { listOfNotNull(restore.currentArchive) }
+    val batchArchives = when {
+        restore.batchArchives.isNotEmpty() -> restore.batchArchives
+        selectedArchives.isNotEmpty() -> selectedArchives
+        else -> remember(restore.currentArchive?.id) { listOfNotNull(restore.currentArchive) }
     }
+
+    val isEngineFinished = restore.isEngineFinished || (
+        !restore.isRunning && (restore.stage == RestoreStage.SUCCESS || restore.stage == RestoreStage.FAILED)
+        )
+    val totalCount = batchArchives.size.coerceAtLeast(restore.totalCount)
+    val succeededCount = restore.completedIds.size
+    val failedCount = restore.failedIds.size
+
+    // 严格区分取消结束、全部成功、部分失败、全失败与未完成，杜绝取消或失败场景被误判为成功。
+    val isCancelledEnd = isEngineFinished && (
+        restore.isCancelling ||
+            restore.message.contains("已取消") ||
+            (restore.stage == RestoreStage.FAILED && failedCount == 0 && succeededCount < totalCount)
+        )
+    val allSucceeded = isEngineFinished &&
+        !isCancelledEnd &&
+        restore.stage == RestoreStage.SUCCESS &&
+        failedCount == 0 &&
+        totalCount > 0 &&
+        succeededCount >= totalCount
+    val hasUnfinished = isEngineFinished && (succeededCount + failedCount) < totalCount
+
+    // 仅保留仍在运行且尚未进入终态集合的归档进度，确保乱序完成与取消后立即退出活跃态。
+    val activeFractions = remember(
+        isEngineFinished,
+        restore.activeFractions,
+        restore.completedIds,
+        restore.failedIds
+    ) {
+        if (isEngineFinished) {
+            emptyMap()
+        } else {
+            restore.activeFractions.filterKeys { id ->
+                id !in restore.completedIds && id !in restore.failedIds
+            }
+        }
+    }
+    val runningCount = activeFractions.size
+
     val smsRestoreCompleted = remember(batchArchives, restore.completedIds) {
         batchArchives.any { archive ->
             archive.id in restore.completedIds && resolveArchiveExtendedType(archive) == ExtendedDataType.SMS
         }
     }
 
-    // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与反向拆箱舞台同步刷新。
+    // 解包出真实媒体后实时将后端采样帧安全转换为 ImageBitmap，供轮播卡片与多工位拆箱舞台同步刷新。
     val visualFrameCache = remember(restore.extendedVisualFrames, showMediaThumbnails) {
         restore.extendedVisualFrames.mapValues { (_, frames) ->
             convertExtendedVisualFrames(frames = frames, showThumbnails = showMediaThumbnails)
@@ -160,38 +206,49 @@ fun RestoreProgressStageScreen(
         }
     }
 
-    val isEngineFinished = restore.isEngineFinished || (
-        !restore.isRunning && (restore.stage == RestoreStage.SUCCESS || restore.stage == RestoreStage.FAILED)
-        )
-
-    var skipAnimation by remember { mutableStateOf(false) }
-    var visualActiveId by remember { mutableStateOf<String?>(null) }
-    var visualCompletedCount by remember { mutableIntStateOf(0) }
+    var skipAnimation by remember(restore.isRunning) { mutableStateOf(false) }
     var isVisuallyFinished by remember { mutableStateOf(false) }
+    var showFailureDetailsDialog by remember { mutableStateOf(false) }
+    var lastNonZeroFailedCount by remember { mutableIntStateOf(0) }
     var lastNonBlankMessage by remember { mutableStateOf(restore.message) }
 
     val carouselState = rememberLazyListState()
-    val highlightId = visualActiveId ?: restore.currentArchive?.id
+    val highlightId = restore.currentArchive?.id?.takeIf { it in activeFractions }
+        ?: activeFractions.keys.firstOrNull()
 
-    // 保留退场前最后一次有效状态文案，避免收起动画期间文本先被清空。
+    // 保留退场前最后一次有效失败计数与状态文案，避免收起动画期间闪现 0 或空白。
+    LaunchedEffect(failedCount) {
+        if (failedCount > 0) {
+            lastNonZeroFailedCount = failedCount
+        }
+    }
     LaunchedEffect(restore.message) {
         if (restore.message.isNotBlank()) {
             lastNonBlankMessage = restore.message
         }
     }
 
+    // 自动滚动至当前活跃恢复卡片；减弱动效或关闭工坊模式直接跳转，减少动画开销。
     LaunchedEffect(highlightId, batchArchives.size) {
         val targetId = highlightId ?: return@LaunchedEffect
         val idx = batchArchives.indexOfFirst { it.id == targetId }
         if (idx >= 0) {
-            carouselState.animateScrollToItem(index = idx)
+            if (reducedMotion) carouselState.scrollToItem(idx) else carouselState.animateScrollToItem(idx)
         }
+    }
+
+    if (showFailureDetailsDialog) {
+        RestoreFailureDetailDialog(
+            batchArchives = batchArchives,
+            failedIds = restore.failedIds,
+            onDismiss = { showFailureDetailsDialog = false }
+        )
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(scheme.background)
             .statusBarsPadding()
             .navigationBarsPadding()
             .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -211,13 +268,17 @@ fun RestoreProgressStageScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "返回仓库",
-                        tint = MaterialTheme.colorScheme.onBackground
+                        tint = scheme.onBackground
                     )
                 }
                 val titleText = when {
-                    !isEngineFinished -> "正在拆箱恢复中"
-                    restore.stage == RestoreStage.SUCCESS -> "批量恢复已完成"
-                    restore.stage == RestoreStage.FAILED -> "恢复部分或全部失败"
+                    !isEngineFinished && restore.isCancelling -> "正在取消恢复"
+                    !isEngineFinished -> "正在拆箱恢复"
+                    isCancelledEnd -> "恢复已取消"
+                    allSucceeded -> "恢复全部完成"
+                    failedCount > 0 && succeededCount > 0 -> "部分归档恢复失败"
+                    failedCount > 0 || restore.stage == RestoreStage.FAILED -> "恢复失败"
+                    hasUnfinished -> "恢复未全部完成"
                     else -> "拆箱恢复舞台"
                 }
                 AnimatedContent(
@@ -235,27 +296,42 @@ fun RestoreProgressStageScreen(
                     Text(
                         text = text,
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Black),
+                        color = scheme.onBackground,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            val unboxedText = "已拆箱 ${visualCompletedCount.coerceAtMost(batchArchives.size)}/${batchArchives.size}"
+            val headerChipText = when {
+                failedCount > 0 -> "已恢复 $succeededCount/$totalCount · 失败 $failedCount"
+                !isEngineFinished && runningCount > 0 -> "并发 $runningCount · $succeededCount/$totalCount"
+                else -> "已恢复 $succeededCount/$totalCount"
+            }
             AnimatedContent(
-                targetState = unboxedText,
+                targetState = headerChipText,
                 transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
                 contentAlignment = Alignment.CenterEnd,
                 label = "restoreUnboxedChip"
             ) { text ->
                 CartoonChip(
                     text = text,
-                    containerColor = CrateColors.StampGreenLight,
-                    contentColor = CrateColors.StampGreen
+                    icon = if (failedCount > 0) Icons.Rounded.ErrorOutline else null,
+                    containerColor = if (failedCount > 0) {
+                        scheme.errorContainer
+                    } else {
+                        semantics.successContainer
+                    },
+                    contentColor = if (failedCount > 0) {
+                        scheme.onErrorContainer
+                    } else {
+                        semantics.onSuccessContainer
+                    },
+                    onClick = if (failedCount > 0) ({ showFailureDetailsDialog = true }) else null
                 )
             }
         }
 
-        // 1. 顶部本次批量恢复的应用队列轮播。
+        // 1. 顶部本次恢复的固定归档队列轮播（同时高亮全部并发活跃归档并展示单项百分比）。
         if (batchArchives.isNotEmpty()) {
             LazyRow(
                 state = carouselState,
@@ -269,48 +345,51 @@ fun RestoreProgressStageScreen(
                     items = batchArchives,
                     key = { it.id }
                 ) { archive ->
-                    val isCurrent = !isVisuallyFinished && highlightId == archive.id
                     val isDone = archive.id in restore.completedIds
                     val isFailed = archive.id in restore.failedIds
+                    val itemProgress = activeFractions[archive.id]
+                    val isCurrent = !isEngineFinished && !isDone && !isFailed && itemProgress != null
 
                     RestoreQueueCard(
                         archive = archive,
                         visualFrames = visualFrameCache[archive.id].orEmpty(),
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
+                        progress = itemProgress?.takeIf { isCurrent },
+                        showPercent = config.showPercent,
+                        reducedMotion = reducedMotion,
                         isCompleted = isDone,
-                        isFailed = isFailed
+                        isFailed = isFailed,
+                        isBatchFinished = isEngineFinished,
+                        isCancelledEnd = isCancelledEnd
                     )
                 }
             }
         }
 
-        // 2. 中央全尺寸反向「拆箱与重建」2.5D 舞台 + 跳过动画胶囊。
+        // 2. 中央全尺寸多工位反向拆箱舞台 + 跳过收尾动画胶囊。
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
         ) {
-            BackupStageCanvas(
-                direction = ChoreographyDirection.RESTORE,
+            LiveWorkshop(
                 items = choreographyItems,
-                completedKeys = restore.completedIds,
-                failedKeys = restore.failedIds.keys,
-                liveChunkIndex = (restore.progressFraction * 64f).toInt().coerceIn(0, 64),
-                liveActiveKey = restore.currentArchive?.id,
-                isEngineFinished = isEngineFinished,
-                skipAnimation = skipAnimation,
-                statusMessage = restore.message,
-                onVisualStateChanged = { key, doneCount, done ->
-                    visualActiveId = key
-                    visualCompletedCount = doneCount
-                    isVisuallyFinished = done
-                },
-                modifier = Modifier.fillMaxSize()
+                progress = activeFractions,
+                passed = restore.completedIds,
+                failed = restore.failedIds.keys,
+                verify = false,
+                ended = isEngineFinished,
+                cancelled = isCancelledEnd,
+                config = config,
+                skip = skipAnimation,
+                onSettled = { isVisuallyFinished = it },
+                modifier = Modifier.fillMaxSize(),
+                restore = true
             )
 
-            androidx.compose.animation.AnimatedVisibility(
-                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation,
+            AnimatedVisibility(
+                visible = isEngineFinished && !isVisuallyFinished && !skipAnimation && !reducedMotion && !isCancelledEnd,
                 enter = stageSkipChipEnter(reducedMotion = reducedMotion),
                 exit = stageSkipChipExit(reducedMotion = reducedMotion),
                 modifier = Modifier
@@ -318,7 +397,7 @@ fun RestoreProgressStageScreen(
                     .padding(12.dp)
             ) {
                 CartoonChip(
-                    text = "后台已全部恢复 · 跳过动画",
+                    text = "跳过收尾动画",
                     icon = Icons.Rounded.FastForward,
                     containerColor = CrateColors.AcrylicMint,
                     contentColor = CrateColors.InkOutline,
@@ -327,15 +406,19 @@ fun RestoreProgressStageScreen(
             }
         }
 
-        // 3. 底部实时恢复进度与操作区。
+        // 3. 底部实时并发、完成/失败、总进度与操作区。
         val fallbackTotal = remember(batchArchives) {
             batchArchives.sumOf { it.archiveSizeBytes }
         }
         val displayTotal = if (restore.totalBytes > 0L) restore.totalBytes else fallbackTotal
         val displayRestored = when {
             restore.bytesRestored > 0L -> restore.bytesRestored
-            isEngineFinished && restore.stage == RestoreStage.SUCCESS -> displayTotal
+            allSucceeded -> displayTotal
             else -> 0L
+        }
+        val overallProgress = when {
+            allSucceeded -> 1f
+            else -> restore.progressFraction.coerceIn(0f, 1f)
         }
 
         CartoonCard(
@@ -350,12 +433,16 @@ fun RestoreProgressStageScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     RestoreStatColumn(
-                        label = "后台完成",
-                        value = "${restore.completedIds.size}/${batchArchives.size.coerceAtLeast(restore.totalCount)}"
+                        label = if (isEngineFinished) "失败数" else "并发恢复",
+                        value = if (isEngineFinished) "$failedCount" else "$runningCount 项"
                     )
                     RestoreStatColumn(
-                        label = "失败数",
-                        value = "${restore.failedIds.size}"
+                        label = "恢复进度",
+                        value = if (failedCount > 0) {
+                            "$succeededCount/$totalCount (失败$failedCount)"
+                        } else {
+                            "$succeededCount/$totalCount"
+                        }
                     )
                     RestoreCapacityStatColumn(
                         label = "已恢复 / 总计",
@@ -364,19 +451,35 @@ fun RestoreProgressStageScreen(
                     )
                 }
 
+                // 仅在运行中或存在真实进度时展示细进度条，失败或取消绝不强行拉满。
+                if (!isEngineFinished || overallProgress > 0f) {
+                    LinearProgressIndicator(
+                        progress = { overallProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = when {
+                            isCancelledEnd -> scheme.outline
+                            failedCount > 0 && isEngineFinished -> scheme.error
+                            allSucceeded -> CrateColors.StampGreen
+                            else -> CrateColors.AcrylicMint
+                        },
+                        trackColor = scheme.surfaceContainerHigh
+                    )
+                }
+
                 AnimatedVisibility(
                     visible = restore.message.isNotBlank(),
                     enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
                     exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
                 ) {
-                    val semantics = LocalCrateSemanticColors.current
                     val displayMessage = restore.message.ifBlank { lastNonBlankMessage }
-                    val targetColor = if (restore.stage == RestoreStage.SUCCESS) {
-                        semantics.onSuccessContainer
-                    } else if (restore.stage == RestoreStage.FAILED) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    val targetColor = when {
+                        allSucceeded -> semantics.onSuccessContainer
+                        isCancelledEnd -> scheme.onSurfaceVariant
+                        failedCount > 0 || restore.stage == RestoreStage.FAILED -> scheme.error
+                        else -> scheme.onSurfaceVariant
                     }
                     val messageColor by animateColorAsState(
                         targetValue = targetColor,
@@ -394,6 +497,22 @@ fun RestoreProgressStageScreen(
                     )
                 }
 
+                AnimatedVisibility(
+                    visible = failedCount > 0,
+                    enter = MotionTokens.expandCollapseEnter(reducedMotion = reducedMotion),
+                    exit = MotionTokens.expandCollapseExit(reducedMotion = reducedMotion)
+                ) {
+                    val displayFailedCount = if (failedCount > 0) failedCount else lastNonZeroFailedCount
+                    CartoonButton(
+                        text = "查看恢复失败明细 ($displayFailedCount)",
+                        leadingIcon = Icons.Rounded.ErrorOutline,
+                        containerColor = scheme.errorContainer,
+                        contentColor = scheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = { showFailureDetailsDialog = true }
+                    )
+                }
+
                 AnimatedContent(
                     targetState = isEngineFinished,
                     transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
@@ -401,51 +520,65 @@ fun RestoreProgressStageScreen(
                 ) { finished ->
                     if (!finished) {
                         CartoonButton(
-                            text = "取消剩余恢复",
+                            text = if (restore.isCancelling) "正在取消剩余恢复…" else "取消剩余恢复",
                             leadingIcon = Icons.Rounded.Close,
-                            containerColor = CrateColors.DangerRed,
-                            contentColor = Color.White,
+                            enabled = !restore.isCancelling,
+                            containerColor = if (restore.isCancelling) {
+                                scheme.surfaceVariant
+                            } else {
+                                CrateColors.DangerRed
+                            },
+                            contentColor = if (restore.isCancelling) {
+                                scheme.onSurfaceVariant
+                            } else {
+                                Color.White
+                            },
                             modifier = Modifier.fillMaxWidth(),
                             onClick = onCancelRestore
                         )
                     } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CartoonButton(
-                                text = "返回首页",
-                                leadingIcon = Icons.Rounded.Home,
-                                containerColor = CrateColors.KraftPaperSurface,
-                                modifier = Modifier.weight(1f),
-                                onClick = onFinishGoHome
-                            )
-                            CartoonButton(
-                                text = "返回仓库",
-                                leadingIcon = Icons.Rounded.Archive,
-                                containerColor = CrateColors.AcrylicMint,
-                                modifier = Modifier.weight(1f),
-                                onClick = onFinishBackToVault
-                            )
-                        }
-                        if (smsRestoreCompleted) {
-                            CartoonButton(
-                                text = "切回原短信应用",
-                                leadingIcon = Icons.Rounded.Sms,
-                                containerColor = CrateColors.AcrylicMint,
+                        // 使用 Column 垂直排布操作栏与短信默认应用切换按钮，避免重叠遮挡。
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                onClick = {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
-                                    }.onFailure {
-                                        Toast.makeText(
-                                            context,
-                                            "无法打开默认应用设置，请在系统设置中切回原短信应用",
-                                            Toast.LENGTH_LONG
-                                        ).show()
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CartoonButton(
+                                    text = "返回首页",
+                                    leadingIcon = Icons.Rounded.Home,
+                                    containerColor = CrateColors.KraftPaperSurface,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = onFinishGoHome
+                                )
+                                CartoonButton(
+                                    text = "返回仓库",
+                                    leadingIcon = Icons.Rounded.Archive,
+                                    containerColor = CrateColors.AcrylicMint,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = onFinishBackToVault
+                                )
+                            }
+                            if (smsRestoreCompleted) {
+                                CartoonButton(
+                                    text = "切回原短信应用",
+                                    leadingIcon = Icons.Rounded.Sms,
+                                    containerColor = CrateColors.TapeAmber,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                                            )
+                                        }.onFailure {
+                                            Toast.makeText(
+                                                context,
+                                                "无法打开默认应用设置，请在系统设置中切回原短信应用",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
                 }
@@ -470,14 +603,21 @@ private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType
 }
 
 /**
- * 恢复舞台顶部队列中的单个归档卡片（支持普通应用图标、扩展数据专属卡通图标与解压后模糊缩略图轮换）。
+ * 恢复舞台顶部队列中的单个归档卡片（支持普通应用图标、扩展数据专属图标与模糊缩略图轮换、实时单项百分比）。
+ *
+ * 活跃态的底部到顶部重建扫描光束直接绑定该归档的真实进度比例，避免多并发时为每张卡片运行独立无限帧循环。
  *
  * @param archive 待恢复归档记录。
  * @param visualFrames 该归档解压出媒体后实时采样的视觉帧列表。
  * @param showMediaThumbnails 是否开启「动画显示模糊照片缩略图」开关。
- * @param isCurrent 是否为当前视觉活跃项。
+ * @param isCurrent 是否为当前并发恢复中的活跃项。
+ * @param progress 该归档当前真实恢复进度（`0f..1f`），非活跃时为 `null`。
+ * @param showPercent 是否在卡片副标题中展示单项恢复百分比。
+ * @param reducedMotion 系统或用户工坊配置是否关闭动效。
  * @param isCompleted 后端是否已恢复完成。
  * @param isFailed 后端是否恢复失败。
+ * @param isBatchFinished 整批恢复是否已结束（用于标注未执行项状态）。
+ * @param isCancelledEnd 本次恢复是否因用户取消而终止。
  */
 @Composable
 private fun RestoreQueueCard(
@@ -485,28 +625,16 @@ private fun RestoreQueueCard(
     visualFrames: List<ChoreographyVisualFrame>,
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
+    progress: Float?,
+    showPercent: Boolean,
+    reducedMotion: Boolean,
     isCompleted: Boolean,
-    isFailed: Boolean
+    isFailed: Boolean,
+    isBatchFinished: Boolean,
+    isCancelledEnd: Boolean
 ) {
-    val reducedMotion = rememberReducedMotionEnabled()
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
-
-    // 仅在当前拆箱高亮卡片且未开启减弱动效时运行重建扫频，避免静止卡片或无障碍模式下空耗帧调度。
-    val beamProgress = if (isCurrent && !reducedMotion) {
-        val scanTransition = rememberInfiniteTransition(label = "restoreLaserScan")
-        val value by scanTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 900, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse
-            ),
-            label = "restoreBeamY"
-        )
-        value
-    } else {
-        0f
-    }
+    val beamProgress = (progress ?: 0f).coerceIn(0f, 1f)
 
     val semantics = LocalCrateSemanticColors.current
     val scheme = MaterialTheme.colorScheme
@@ -548,7 +676,7 @@ private fun RestoreQueueCard(
                 .fillMaxSize()
                 .drawWithContent {
                     drawContent()
-                    if (isCurrent && !reducedMotion) {
+                    if (isCurrent && progress != null && !reducedMotion) {
                         val beamY = size.height * (1f - beamProgress)
                         drawRect(
                             brush = Brush.verticalGradient(
@@ -582,7 +710,7 @@ private fun RestoreQueueCard(
                         contentDescription = archive.appName,
                         visualFrames = visualFrames,
                         showMediaThumbnails = showMediaThumbnails,
-                        animateRotation = isCurrent,
+                        animateRotation = isCurrent && !reducedMotion,
                         size = 42.dp
                     )
                 } else {
@@ -595,7 +723,7 @@ private fun RestoreQueueCard(
                 Text(
                     text = archive.appName,
                     style = MaterialTheme.typography.labelMedium.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = scheme.onSurface,
                         fontWeight = FontWeight.ExtraBold
                     ),
                     maxLines = 1,
@@ -603,19 +731,25 @@ private fun RestoreQueueCard(
                 )
                 Text(
                     text = when {
+                        isFailed -> "恢复失败"
+                        isCurrent && showPercent && progress != null -> "恢复中 ${(beamProgress * 100).toInt()}%"
+                        isCurrent -> "恢复中…"
+                        isCompleted -> "已恢复"
+                        isBatchFinished && isCancelledEnd -> "已取消"
+                        isBatchFinished -> "未完成"
                         archive.isExtendedData -> archive.extendedDataType?.label ?: "扩展数据"
                         archive.userId != 0 -> archive.userLabel
                         else -> formatBytes(archive.archiveSizeBytes)
                     },
                     style = MaterialTheme.typography.labelSmall.copy(
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = scheme.onSurfaceVariant
                     ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // 拆分为互斥可见性动画，并与打包舞台保持一致补齐失败错误角标。
+            // 拆分为互斥可见性动画，避免完成与失败状态切换退场时徽标颜色闪烁。
             AnimatedVisibility(
                 visible = isFailed,
                 enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
@@ -626,14 +760,14 @@ private fun RestoreQueueCard(
                     modifier = Modifier
                         .size(18.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.error)
+                        .background(scheme.error)
                         .border(1.5.dp, semantics.borderColor, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ErrorOutline,
                         contentDescription = "恢复失败",
-                        tint = MaterialTheme.colorScheme.onError,
+                        tint = scheme.onError,
                         modifier = Modifier.size(11.dp)
                     )
                 }
@@ -662,6 +796,103 @@ private fun RestoreQueueCard(
             }
         }
     }
+}
+
+/**
+ * 批量恢复失败明细对话框，按归档 ID 展示每项失败归档的名称与具体错误原因，适配四态主题。
+ *
+ * @param batchArchives 本批次固定归档队列快照，用于解析可读标题与用户空间标签。
+ * @param failedIds 归档 ID 到失败原因的映射。
+ * @param onDismiss 关闭对话框回调。
+ */
+@Composable
+private fun RestoreFailureDetailDialog(
+    batchArchives: List<ArchiveRecord>,
+    failedIds: Map<String, String>,
+    onDismiss: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val semantics = LocalCrateSemanticColors.current
+    val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
+    val archiveById = remember(batchArchives) { batchArchives.associateBy { it.id } }
+    val failureEntries = remember(failedIds, archiveById) {
+        failedIds.entries.map { (id, reason) ->
+            val record = archiveById[id]
+            val title = record?.appName ?: id
+            val subtitle = when {
+                record == null -> ""
+                record.isExtendedData -> record.extendedDataType?.label ?: "扩展数据"
+                record.userId != 0 -> record.userLabel
+                else -> record.packageName
+            }
+            Triple(id, title to subtitle, reason.ifBlank { "恢复未成功，请检查权限或归档完整性" })
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = scheme.surfaceContainerHigh,
+        title = {
+            Text(
+                text = "恢复失败明细 (${failureEntries.size})",
+                style = MaterialTheme.typography.titleLarge,
+                color = scheme.onSurface
+            )
+        },
+        text = {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = scheme.surfaceContainerLow,
+                border = if (isMd3) null else BorderStroke(1.dp, semantics.borderColor.copy(alpha = 0.45f))
+            ) {
+                LazyColumn(
+                    contentPadding = PaddingValues(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(
+                        items = failureEntries,
+                        key = { it.first }
+                    ) { (_, labels, reason) ->
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = labels.first,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                                color = scheme.onSurface
+                            )
+                            if (labels.second.isNotBlank()) {
+                                Text(
+                                    text = labels.second,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.error
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(top = 6.dp),
+                                color = scheme.outlineVariant.copy(alpha = 0.35f)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            CartoonButton(
+                text = "关闭",
+                containerColor = CrateColors.KraftPaperSurface,
+                shadowOffset = 2.dp,
+                onClick = onDismiss
+            )
+        }
+    )
 }
 
 /**

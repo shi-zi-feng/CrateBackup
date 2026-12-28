@@ -145,18 +145,22 @@ private fun rememberHot(enabled: Boolean): Boolean {
 /**
  * 共享工坊舞台，视图仅读取任务快照；工位不足或关闭动效时以列表保留所有正在运行的项目。
  *
+ * 支持正向打包、反向拆箱恢复与 X 光完整性校验三种模式，按任务标识（应用键或归档 ID）乱序进出工位，
+ * 并在取消或未完整结束时立即收敛，避免虚假成功与终态卡住。
+ *
  * @param items 本批图标和显示名称，扩展数据只接收已脱敏的内存帧。
- * @param progress 后台正在运行的各项真实比例。
- * @param passed 已完成打包或校验通过的标识。
+ * @param progress 后台正在运行的各项真实比例（键为应用实例键或归档 ID）。
+ * @param passed 已完成打包、恢复或校验通过的标识。
  * @param failed 失败标识，包含无法读取的归档。
- * @param issues 校验失败的具体分类，备份传空。
- * @param verify 是否绘制透视扫描门架。
+ * @param issues 校验失败的具体分类，备份与恢复传空。
+ * @param verify 是否绘制透视扫描门架（为 `true` 时优先进入校验模式）。
  * @param ended 后台已退出，不再派发新工位。
  * @param cancelled 用户已中止，立即停止所有入场和盖章动画。
  * @param config 独立于调度器的显示偏好。
  * @param skip 跳过当前批次退场，不影响文件操作。
  * @param onSettled 主线程通知父级是否仍有收尾动画，离开页面自动取消。
  * @param modifier 父级提供的可用空间。
+ * @param restore 是否以反向拆箱恢复模式绘制（默认 `false`，完全兼容既有备份与校验调用方）。
  */
 @Composable
 internal fun LiveWorkshop(
@@ -171,8 +175,14 @@ internal fun LiveWorkshop(
     config: WorkshopConfig,
     skip: Boolean,
     onSettled: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    restore: Boolean = false
 ) {
+    val direction = when {
+        verify -> ChoreographyDirection.VERIFY
+        restore -> ChoreographyDirection.RESTORE
+        else -> ChoreographyDirection.BACKUP
+    }
     val byKey = remember(items) { items.associateBy { it.key } }
     val off = config.mode == WorkshopMode.OFF
     val reduced = rememberReducedMotionEnabled()
@@ -201,21 +211,45 @@ internal fun LiveWorkshop(
         when {
             settled || (active.isEmpty() && slots.isEmpty()) -> {
                 val caption = when {
-                    cancelled -> if (verify) "校验已取消" else "备份已取消"
-                    !ended -> if (verify) "正在准备校验…" else "正在准备备份…"
+                    cancelled -> when (direction) {
+                        ChoreographyDirection.VERIFY -> "校验已取消"
+                        ChoreographyDirection.RESTORE -> "恢复已取消"
+                        ChoreographyDirection.BACKUP -> "备份已取消"
+                    }
+                    !ended -> when (direction) {
+                        ChoreographyDirection.VERIFY -> "正在准备校验…"
+                        ChoreographyDirection.RESTORE -> if (passed.isNotEmpty() || failed.isNotEmpty()) {
+                            "正在衔接下一项恢复…"
+                        } else {
+                            "正在准备恢复…"
+                        }
+                        ChoreographyDirection.BACKUP -> "正在准备备份…"
+                    }
                     passed.size + failed.size < items.size -> "任务未全部完成"
-                    verify -> "已通过 ${passed.size} 项"
+                    passed.isEmpty() && failed.isNotEmpty() -> when (direction) {
+                        ChoreographyDirection.VERIFY -> "校验未通过"
+                        ChoreographyDirection.RESTORE -> "恢复失败"
+                        ChoreographyDirection.BACKUP -> "备份失败"
+                    }
+                    direction == ChoreographyDirection.VERIFY -> "已通过 ${passed.size} 项"
+                    direction == ChoreographyDirection.RESTORE -> "已拆箱恢复 ${passed.size} 项"
                     else -> "已封箱 ${passed.size} 项"
                 }
                 val roomForBox = maxHeight > 160.dp && !off && ended
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (roomForBox) {
                         val success = !cancelled && failed.isEmpty() && passed.isNotEmpty() && passed.size == items.size
+                        // 恢复全部成功时呈现已拆箱敞口纸箱与完成章；存在失败或取消时保持合箱且不盖成功章。
+                        val unboxedSuccess = direction == ChoreographyDirection.RESTORE && success
                         val scratch = remember { IsoDrawScratch() }
                         Canvas(Modifier.size(106.dp)) {
                             val pose = CardboardBoxPose(
-                                originX = center.x, originY = center.y, boxUnit = size.minDimension / 4.8f,
-                                backFlapsClose = 1f, frontFlapsClose = 1f, tapeProgress = 1f,
+                                originX = center.x,
+                                originY = center.y,
+                                boxUnit = size.minDimension / 4.8f,
+                                backFlapsClose = if (unboxedSuccess) 0f else 1f,
+                                frontFlapsClose = if (unboxedSuccess) 0f else 1f,
+                                tapeProgress = if (unboxedSuccess) 0f else 1f,
                                 stampProgress = if (success) 1f else 0f,
                                 mood = if (success) BoxMood.SEALED_WINK else BoxMood.IDLE
                             )
@@ -225,10 +259,14 @@ internal fun LiveWorkshop(
                     }
                     Text(caption, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
                     if (ended && failed.isNotEmpty()) {
-                        val detail = if (verify) VerifyIssue.entries.mapNotNull { type ->
-                            val count = issues.values.count { it == type }
-                            if (count > 0) "${type.label} $count" else null
-                        }.joinToString(" · ") else "失败 ${failed.size} 项"
+                        val detail = if (direction == ChoreographyDirection.VERIFY) {
+                            VerifyIssue.entries.mapNotNull { type ->
+                                val count = issues.values.count { it == type }
+                                if (count > 0) "${type.label} $count" else null
+                            }.joinToString(" · ")
+                        } else {
+                            "失败 ${failed.size} 项"
+                        }
                         Text(detail, color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -236,7 +274,7 @@ internal fun LiveWorkshop(
             else -> Column(Modifier.fillMaxSize().padding(6.dp)) {
                 if (!listOnly && slots.isNotEmpty()) {
                     StationGrid(
-                        slots, byKey, progress, passed, failed, issues, verify,
+                        slots, byKey, progress, passed, failed, issues, direction,
                         simple, reduced, config.showPercent, Modifier.fillMaxWidth().weight(1f)
                     )
                 }
@@ -247,11 +285,23 @@ internal fun LiveWorkshop(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(compact, key = { it }) { key ->
-                            val fraction = progress[key] ?: 0f
+                            val fraction = (progress[key] ?: 0f).coerceIn(0f, 1f)
                             Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)) {
                                 Row {
-                                    Text(byKey[key]?.label ?: "处理中", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (config.showPercent) Text("${(fraction * 100).toInt()}%")
+                                    Text(
+                                        text = byKey[key]?.label ?: "处理中",
+                                        modifier = Modifier.weight(1f),
+                                        color = scheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (config.showPercent) {
+                                        Text(
+                                            text = "${(fraction * 100).toInt()}%",
+                                            color = scheme.onSurfaceVariant,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
                             }
@@ -293,7 +343,7 @@ private class StationArt(item: ChoreographyItem?) {
  * @param passed 已通过或已提交的任务标识。
  * @param failed 后台明确失败的任务标识。
  * @param issues 校验失败的类型。
- * @param verify 是否绘制校验工位。
+ * @param direction 工坊流水线方向（打包、拆箱恢复或 X 光校验）。
  * @param simple 轻量绘制仅保留纸箱、光束和状态。
  * @param reduced 系统减弱动效时停止逐帧更新。
  * @param showPercent 是否显示数值。
@@ -302,7 +352,7 @@ private class StationArt(item: ChoreographyItem?) {
 @Composable
 private fun StationGrid(
     slots: List<Station?>, byKey: Map<String, ChoreographyItem>, progress: Map<String, Float>,
-    passed: Set<String>, failed: Set<String>, issues: Map<String, VerifyIssue>, verify: Boolean,
+    passed: Set<String>, failed: Set<String>, issues: Map<String, VerifyIssue>, direction: ChoreographyDirection,
     simple: Boolean, reduced: Boolean, showPercent: Boolean, modifier: Modifier
 ) {
     val columns = when (slots.size) {
@@ -315,7 +365,8 @@ private fun StationGrid(
     val scratch = remember { IsoDrawScratch() }
     val art = slots.mapIndexed { index, slot ->
         val item = byKey[slot?.key]
-        key(index, slot?.key) { remember(item) { StationArt(item) } }
+        // 仅在工位切换任务或色板变化时重建画笔缓存，扩展媒体缩略图帧实时更新直接走 byKey 读取。
+        key(index, slot?.key) { remember(slot?.key, item?.iconPixelGrid, item?.accentColors) { StationArt(item) } }
     }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var clock by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
@@ -361,7 +412,8 @@ private fun StationGrid(
                     issue == VerifyIssue.AUTHENTICATION -> CrateColors.TapeAmberDark
                     issue == VerifyIssue.UNREADABLE -> CrateColors.TapeAmber
                     error -> CrateColors.DangerRed
-                    verify -> CrateColors.LaserCyan
+                    direction == ChoreographyDirection.VERIFY -> CrateColors.LaserCyan
+                    direction == ChoreographyDirection.RESTORE -> CrateColors.AcrylicMint
                     else -> scheme.primary
                 }
                 val lineY = top + height - foot
@@ -372,10 +424,13 @@ private fun StationGrid(
                 val sceneHeight = (height - foot - 3.dp.toPx()).coerceAtLeast(1f)
                 inset(left, top, size.width - left - width, size.height - top - sceneHeight) {
                     clipRect {
-                        val scale = minOf(size.width / (if (verify || simple) 242f else 355f), size.height / 235f)
+                        val scale = minOf(
+                            size.width / (if (direction == ChoreographyDirection.VERIFY || simple) 242f else 355f),
+                            size.height / 235f
+                        )
                         scale(scale, pivot = center) {
                             drawStation(
-                                slot, byKey[slot.key], art[i], scratch, now, fraction, verify, simple,
+                                slot, byKey[slot.key], art[i], scratch, now, fraction, direction, simple,
                                 reduced, done, error, issue, paper, border, tint, slots.size == 1
                             )
                         }
@@ -392,9 +447,13 @@ private fun StationGrid(
                         val id = slot?.key
                         val status = when {
                             id == null -> ""
-                            id in passed -> if (verify) "通过" else "完成"
+                            id in passed -> when (direction) {
+                                ChoreographyDirection.VERIFY -> "通过"
+                                ChoreographyDirection.RESTORE -> "已恢复"
+                                ChoreographyDirection.BACKUP -> "完成"
+                            }
                             id in failed -> issues[id]?.label ?: "失败"
-                            showPercent -> "${((progress[id] ?: 0f) * 100).toInt()}%"
+                            showPercent -> "${((progress[id] ?: 0f).coerceIn(0f, 1f) * 100).toInt()}%"
                             else -> ""
                         }
                         Row(
@@ -421,7 +480,7 @@ private fun StationGrid(
 }
 
 /**
- * 在已裁切的等轴测坐标内绘制一项。时间只驱动入场、粒子和出场，扫描位置与体素数量只由实际进度决定。
+ * 在已裁切的等轴测坐标内绘制一项。时间只驱动入场、拆箱开盖、粒子和出场，扫描位置与体素数量只由实际进度决定。
  *
  * @param slot 本工位的活跃及退场时间。
  * @param item 该项的可选预览数据。
@@ -429,7 +488,7 @@ private fun StationGrid(
  * @param scratch 同帧顺序复用的投影缓冲。
  * @param now 当前单调时钟毫秒值。
  * @param fraction 后台完成比例。
- * @param verify 是否为校验模式。
+ * @param direction 工坊绘制方向（打包、拆箱恢复或 X 光校验）。
  * @param simple 省略体素和粒子以节省电量。
  * @param reduced 仅渲染静态进度。
  * @param done 后台已确认成功。
@@ -442,9 +501,11 @@ private fun StationGrid(
  */
 private fun DrawScope.drawStation(
     slot: Station, item: ChoreographyItem?, art: StationArt, scratch: IsoDrawScratch,
-    now: Long, fraction: Float, verify: Boolean, simple: Boolean, reduced: Boolean,
+    now: Long, fraction: Float, direction: ChoreographyDirection, simple: Boolean, reduced: Boolean,
     done: Boolean, error: Boolean, issue: VerifyIssue?, paper: Color, border: Color, tint: Color, single: Boolean
 ) {
+    val verify = direction == ChoreographyDirection.VERIFY
+    val restore = direction == ChoreographyDirection.RESTORE
     val seconds = if (reduced) 0f else (now - slot.start).coerceAtLeast(0L) / 1000f
     val arrival = if (reduced) 1f else IsometricMath.easeInOutCubic((seconds / 0.20f).coerceIn(0f, 1f))
     val exit = if (slot.exit == 0L || reduced) 0f
@@ -457,13 +518,34 @@ private fun DrawScope.drawStation(
     val y = center.y + 3f
     val floor = y + 1.92f * unit
     val x = baseX + (1f - arrival) * 100f + dispatch * dispatch * (if (error) -300f else 300f)
-    val seal = if (verify) 1f else (exit * 3.2f).coerceIn(0f, 1f)
-    val stamped = if (done || damaged) ((exit - 0.32f) * 4f).coerceIn(0f, 1f) else 0f
+
+    // 拆箱模式以封箱入场并顺滑撕胶开盖；失败项保持合箱且绝不绘制成功印章。
+    val unseal = when {
+        !restore -> 0f
+        error -> 0f
+        reduced || done -> 1f
+        else -> IsometricMath.easeInOutCubic(((seconds - 0.08f) / 0.24f).coerceIn(0f, 1f))
+    }
+    val flapsClose = when {
+        verify -> 1f
+        restore -> (1f - ((unseal - 0.22f) / 0.78f).coerceIn(0f, 1f))
+        else -> (exit * 3.2f).coerceIn(0f, 1f)
+    }
+    val tape = when {
+        verify -> 1f
+        restore -> (1f - unseal * 1.35f).coerceIn(0f, 1f)
+        else -> ((exit - 0.18f) * 4f).coerceIn(0f, 1f)
+    }
+    val stamped = if (done || damaged) {
+        ((exit - if (restore) 0.20f else 0.32f) * 4f).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
     val pose = CardboardBoxPose(
         originX = x, originY = y, boxUnit = unit,
-        backFlapsClose = seal, frontFlapsClose = seal,
-        tapeProgress = if (verify) 1f else ((exit - 0.18f) * 4f).coerceIn(0f, 1f),
-        tapeSparkle = if (done && !simple) sin(exit * 3.14159f) else 0f,
+        backFlapsClose = flapsClose, frontFlapsClose = flapsClose,
+        tapeProgress = tape,
+        tapeSparkle = if (done && !simple && !restore) sin(exit * 3.14159f) else 0f,
         stampProgress = stamped,
         stampIsCorrupted = damaged,
         xrayAlpha = if (scanning) 0.78f else 0f,
@@ -493,7 +575,11 @@ private fun DrawScope.drawStation(
     CartoonCardboardBoxRenderer.drawBoxBackLayer(this, pose, scratch)
 
     if (!simple && !error && dispatch == 0f) {
-        val count = if (verify) 64 else (fraction * 64).toInt().coerceIn(0, 64)
+        val count = when {
+            verify -> 64
+            restore -> ((1f - fraction) * 64f).toInt().coerceIn(0, 64)
+            else -> (fraction * 64f).toInt().coerceIn(0, 64)
+        }
         while (art.cube.landedCount > count) art.cube.unlandVoxel(art.cube.landedCount - 1)
         while (art.cube.landedCount < count) {
             val n = art.cube.landedCount
@@ -505,6 +591,43 @@ private fun DrawScope.drawStation(
                 this, art.cube, x, y + unit * 0.2f, unit * 0.34f, scratch,
                 drawFloorShadow = false, xrayLayerHighlight = fraction * 4.2f
             )
+        } else if (restore) {
+            val slide = center.x - 96f
+            val gridY = center.y - 64f
+            val leap = if (reduced || done) 1f
+                else IsometricMath.easeInOutCubic(((seconds - 0.22f) / 0.24f).coerceIn(0f, 1f))
+            val frame = item?.visualFrames?.let { frames ->
+                if (frames.isEmpty()) null else frames[(seconds / 1.8f).toInt() % frames.size]
+            }
+            // 顶部 4×4 图标或模糊缩略图按真实恢复比例逐格由暗变亮重建。
+            val rebuiltCells = if (done) 16 else (fraction * 16f).toInt().coerceIn(0, 16)
+            for (n in art.alpha.indices) art.alpha[n] = if (n < rebuiltCells) 1f else 0.24f
+            drawLiveIconPixelGrid(
+                this, slide, gridY, art.pixels, art.alpha, seconds, false, paper, border,
+                frame?.imageBitmap, frame?.isVideo ?: (item?.isVideo == true),
+                item?.extendedDataType, art.preview, art.play
+            )
+            // 亚克力体素立方体自纸箱跃出至左侧底座，随真实进度递减直至完全重建。
+            if (count > 0) {
+                val cubeX = x + (slide - x) * leap
+                val cubeY = (y - 10f) + (center.y + 34f - (y - 10f)) * leap - 88f * sin(leap * 3.14159f)
+                AcrylicVoxelCubeRenderer.drawCube(
+                    this, art.cube, cubeX, cubeY,
+                    8.5f + leap * 4f, scratch,
+                    drawFloorShadow = leap >= 0.98f,
+                    alphaScale = leap.coerceIn(0.25f, 1f)
+                )
+            }
+            if (!reduced && !done && leap >= 0.85f && fraction > 0f && fraction < 1f) {
+                // 拆箱切片自箱口沿抛物线反向飞入顶部图标格，仅表达数据流向而不伪造进度。
+                for (n in 0..2) {
+                    val t = (seconds * 1.25f + n / 3f) % 1f
+                    val point = IsometricMath.evalQuadraticBezier(
+                        Offset(x - 10f, y - 14f), Offset(center.x - 4f, gridY - 49f), Offset(slide + 28f, gridY), t
+                    )
+                    drawRoundRect(art.pixels[(n + count) % 16], point, Size(10f, 10f), CornerRadius(2f))
+                }
+            }
         } else if (!verify) {
             val slide = center.x - 96f
             val fall = (exit * 4f).coerceAtMost(1f)
