@@ -102,11 +102,13 @@ class SafMirrorHelper(private val context: Context) {
      *
      * @param localArchiveFile 已生成的本地归档文件。
      * @param treeUriString 用户授权的 SAF 目录树 URI 字符串。
+     * @param cancelCheck IO 线程轮询取消请求，发布前取消时清理临时文档并保留旧镜像。
      * @return 复制且替换成功返回 `true`；URI 无效、权限过期或写入/重命名失败返回 `false`。
      */
     suspend fun mirrorArchiveToTree(
         localArchiveFile: File,
-        treeUriString: String?
+        treeUriString: String?,
+        cancelCheck: () -> Boolean = { false }
     ): Boolean = withContext(Dispatchers.IO) {
         if (treeUriString.isNullOrBlank() || !localArchiveFile.isFile) return@withContext false
         val activeContext = coroutineContext
@@ -122,6 +124,7 @@ class SafMirrorHelper(private val context: Context) {
             if (!treeDir.canWrite()) return@withContext false
 
             val expectedSize = localArchiveFile.length()
+            if (expectedSize <= 0L || cancelCheck()) return@withContext false
             existingDoc = treeDir.findFile(targetName)
             val stamp = System.nanoTime()
             val tempName = "${targetName}.${stamp}.tmp"
@@ -137,6 +140,7 @@ class SafMirrorHelper(private val context: Context) {
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                     while (true) {
                         activeContext.ensureActive()
+                        if (cancelCheck()) return@withContext false
                         val read = input.read(buffer)
                         if (read < 0) break
                         stream.write(buffer, 0, read)
@@ -145,7 +149,8 @@ class SafMirrorHelper(private val context: Context) {
                     stream.flush()
                 }
             }
-            if (expectedSize >= 0L && totalWritten != expectedSize) {
+            activeContext.ensureActive()
+            if (cancelCheck() || totalWritten != expectedSize) {
                 return@withContext false
             }
             val reportedSize = created.length()
@@ -162,7 +167,7 @@ class SafMirrorHelper(private val context: Context) {
                 }
                 existingRenamedToBackup = true
             }
-            if (!created.renameTo(targetName)) {
+            if (!created.renameTo(targetName) || created.name != targetName) {
                 return@withContext false
             }
             succeeded = true
@@ -176,11 +181,11 @@ class SafMirrorHelper(private val context: Context) {
             false
         } finally {
             if (!succeeded) {
-                // 若新临时文档未成功切换为正式目标名，先回滚旧镜像名称再清理临时半成品。
+                // 先腾出目标名称，避免提供方已改名但回报失败导致旧镜像无法回滚。
+                runCatching { tempDoc?.delete() }
                 if (existingRenamedToBackup) {
                     runCatching { existingDoc?.renameTo(targetName) }
                 }
-                runCatching { tempDoc?.delete() }
             }
         }
     }

@@ -1024,11 +1024,6 @@ class BackupPipelineRepository(
                 statusMessage = "已完成归档写入 · $displayTag"
             )
 
-            // Root 直写外置卷时归档已经在目标设备上提交，跳过 SAF 镜像以避免再次完整复制。
-            if (!rootDirectOutput && !settings.backupDirTreeUri.isNullOrBlank() && !cancelFlagFile.exists()) {
-                safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
-            }
-
             // 若开启备份后自动上传 FTP，使用纯 Rust FTP 客户端静默镜像上传（网络异常不影响本地归档成功）
             val ftp = settings.ftpConfig
             if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
@@ -1071,7 +1066,7 @@ class BackupPipelineRepository(
                 encrypted = finalEncrypted,
                 createdAtEpochMs = createdAt,
                 compressionLevel = settings.compressionLevel,
-                verifiedState = if (blake3Hash.isNotBlank()) VerifyState.VALID else VerifyState.UNKNOWN,
+                verifiedState = VerifyState.UNKNOWN,
                 userId = app.userId,
                 userLabel = app.userLabel,
                 isSystemApp = app.isSystemApp,
@@ -1087,8 +1082,12 @@ class BackupPipelineRepository(
                 skippedFilesCount = skippedFilesCount,
                 isCdcSnapshot = isCdcSnapshot
             )
-            catalogStore.upsertRecord(record)
+            // 镜像失败或中断时本地文件仍是完整副本，不能进入半成品清理分支。
+            val mirrorTree = settings.backupDirTreeUri?.takeIf { !rootDirectOutput && it.isNotBlank() }
+            committed = mirrorTree != null
+            val failure = registerWithMirror(record, mirrorTree, cancelFlagFile)
             committed = true
+            if (failure != null) return@withContext failure
 
             SingleBackupOutcome(
                 record = record,
@@ -1579,10 +1578,6 @@ class BackupPipelineRepository(
                 statusMessage = "已完成归档写入 · ${type.label}"
             )
 
-            if (!rootDirectOutput && !settings.backupDirTreeUri.isNullOrBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
-                safMirrorHelper?.mirrorArchiveToTree(outputFile, settings.backupDirTreeUri)
-            }
-
             val ftp = settings.ftpConfig
             if (ftp.autoUploadAfterBackup && ftp.host.isNotBlank() && outputFile.exists() && !cancelFlagFile.exists()) {
                 runCatching {
@@ -1624,7 +1619,7 @@ class BackupPipelineRepository(
                 encrypted = finalEncrypted,
                 createdAtEpochMs = createdAt,
                 compressionLevel = settings.compressionLevel,
-                verifiedState = if (blake3Hash.isNotBlank()) VerifyState.VALID else VerifyState.UNKNOWN,
+                verifiedState = VerifyState.UNKNOWN,
                 userId = 0,
                 userLabel = "扩展数据",
                 isSystemApp = false,
@@ -1642,8 +1637,12 @@ class BackupPipelineRepository(
                 isExtendedData = true,
                 extendedDataType = type
             )
-            catalogStore.upsertRecord(record)
+            // 镜像失败或中断时本地文件仍是完整副本，不能进入半成品清理分支。
+            val mirrorTree = settings.backupDirTreeUri?.takeIf { !rootDirectOutput && it.isNotBlank() }
+            committed = mirrorTree != null
+            val failure = registerWithMirror(record, mirrorTree, cancelFlagFile)
             committed = true
+            if (failure != null) return@withContext failure
 
             SingleBackupOutcome(
                 record = record,
@@ -1672,12 +1671,50 @@ class BackupPipelineRepository(
     }
 
     /**
+     * 在 IO 协程完成可选镜像后登记归档。生成摘要只提供后续比对基准，不能替代实际校验。
+     *
+     * @param record 已写完且尚未校验的本地记录。
+     * @param tree 非空表示必须镜像，直写目标卷时为空。
+     * @param cancelFlagFile 用户取消标记，镜像中断仍在不可取消区登记并锁定本地副本。
+     * @return 无失败时为空，镜像失败不向调度器返回成功记录，禁止触发保留策略清理。
+     */
+    private suspend fun registerWithMirror(
+        record: ArchiveRecord,
+        tree: String?,
+        cancelFlagFile: File
+    ): SingleBackupOutcome? {
+        if (tree == null) {
+            catalogStore.upsertRecord(record)
+            return null
+        }
+        var mirrored = false
+        try {
+            // CDC 快照不是独立归档，单独复制 JSON 会产生不可恢复的镜像。
+            mirrored = !record.isCdcSnapshot && !cancelFlagFile.exists() &&
+                safMirrorHelper?.mirrorArchiveToTree(File(record.archivePath), tree) { cancelFlagFile.exists() } == true
+        } finally {
+            withContext(NonCancellable) {
+                catalogStore.upsertRecord(if (mirrored) record else record.copy(isLocked = true))
+            }
+        }
+        return when {
+            cancelFlagFile.exists() -> SingleBackupOutcome(cancelled = true)
+            mirrored -> null
+            record.isCdcSnapshot -> SingleBackupOutcome(
+                error = "SAF 无法单独镜像去重快照，已保留并锁定本地副本，请改用 Root 直写目录"
+            )
+            else -> SingleBackupOutcome(error = "SAF 镜像失败，已保留并锁定本地副本，请检查目录授权和剩余空间")
+        }
+    }
+
+    /**
      * 在 IO 协程中只读校验普通归档或 CDC 快照。选定的 Root 目录优先直读，普通归档可回退到
      * JNI，CDC 必须使用分块校验。读取和认证失败记为未确认，避免标记为内容损坏。
      *
      * @param archive 本次校验的索引记录。
      * @param passphrase 可选解密口令，仅通过应用私有请求文件或 JNI 传递。
      * @param settings 当前模式和选定目录，缺失时不请求 Root。
+     * @param persistResult 默认为单项落库，批量校验传入 false 时仅返回结果，由调用方统一写入。
      * @param onProgress 在工作线程回传已读字节与总量。
      * @return 终态和脱敏提示，协程取消时向上抛出并清理暂存。
      */
@@ -1685,6 +1722,7 @@ class BackupPipelineRepository(
         archive: ArchiveRecord,
         passphrase: String?,
         settings: BackupSettings? = null,
+        persistResult: Boolean = true,
         onProgress: (bytesProcessed: Long, totalBytes: Long) -> Unit = { _, _ -> }
     ): VerifyOutcome = withContext(Dispatchers.IO) {
         val source = File(archive.archivePath)
@@ -1720,7 +1758,7 @@ class BackupPipelineRepository(
                 )
             }
             val outcome = verificationOutcome(result, cdc)
-            catalogStore.updateVerifyState(archive.id, outcome.verifyState)
+            if (persistResult) catalogStore.updateVerifyState(archive.id, outcome.verifyState)
             outcome
         } finally {
             temporaryRoot.deleteRecursively()

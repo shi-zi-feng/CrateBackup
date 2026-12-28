@@ -58,7 +58,7 @@ class ScheduledBackupWorker(
     /**
      * 执行定时或一键触发的后台增量备份与过期快照清理。
      *
-     * @return 缺少 Root 或加密凭据时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
+     * @return 缺少 Root 或加密凭据、备份未全部完成（含镜像失败）或出现异常时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
      */
     override suspend fun doWork(): Result {
         val forceRun = inputData.getBoolean(ScheduleBackupManager.INPUT_FORCE_RUN, false)
@@ -225,13 +225,17 @@ class ScheduledBackupWorker(
                 TAG,
                 "后台自动增量备份结束，成功 ${result.completedKeys.size}，失败 ${result.failedKeys.size}，总目标 ${targetApps.size}"
             )
-            return Result.success()
+            return if (!result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size) {
+                Result.success()
+            } else {
+                Result.failure()
+            }
         } catch (ce: CancellationException) {
             runCatching { cancelFlagFile.createNewFile() }
             throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "后台自动增量备份异常: ${t.javaClass.simpleName}")
-            return Result.success()
+            return Result.failure()
         } finally {
             runCatching { cancelFlagFile.delete() }
             CrateBackupWidgetProvider.requestUpdate(applicationContext)
