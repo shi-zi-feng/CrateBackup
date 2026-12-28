@@ -195,7 +195,7 @@ class RustJsonParserTest {
     }
 
     /**
-     * 验证 FastCDC 去重快照、冗余块清理、归档内部目录浏览、单文件提取以及云端/NAS 连接与断点续传 JSON 解析。
+     * 验证 FastCDC 快照、块清理、归档浏览、提取及云端传输响应，防止将快照 ID 当作清单摘要。
      */
     @Test
     fun parseCdcBrowserAndCloudResponses_parseAllFields() {
@@ -205,6 +205,7 @@ class RustJsonParserTest {
               "ok": true,
               "snapshotPath": "/data/cdc_vault/snapshots/s1.json",
               "snapshotId": "snap_001",
+              "snapshotBlake3": "snapshot_digest",
               "totalLogicalBytes": 10485760,
               "newChunkBytes": 1048576,
               "dedupSavedBytes": 9437184,
@@ -217,6 +218,8 @@ class RustJsonParserTest {
         )
         assertTrue(cdcSnap.ok)
         assertEquals("snap_001", cdcSnap.snapshotId)
+        assertEquals("snapshot_digest", cdcSnap.snapshotBlake3)
+        assertEquals("", RustJsonResultParser.parseCdcSnapshot("""{"ok":true,"snapshotId":"snap_old"}""").snapshotBlake3)
         assertEquals(9, cdcSnap.reusedChunks)
         assertEquals(9_437_184L, cdcSnap.dedupSavedBytes)
 

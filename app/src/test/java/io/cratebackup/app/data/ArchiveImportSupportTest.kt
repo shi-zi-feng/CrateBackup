@@ -2,6 +2,7 @@ package io.cratebackup.app.data
 
 import io.cratebackup.app.domain.ArchiveManifest
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.CompressionLevel
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.VerifyState
@@ -417,6 +418,77 @@ class ArchiveImportSupportTest {
         val repeatedSaf = repo.importArchiveFile(safArchive)
         assertEquals(afterLocal.single().id, repeatedSaf?.id)
         assertEquals(1, store.loadRecords(pruneMissing = false).size)
+    }
+
+    /**
+     * 验证读权限、文件缺失、口令认证与内容错误独立归类，防止系统拒绝读取时误标损坏或泄露原始错误。
+     */
+    @Test
+    fun verificationSeparatesUnavailableFromDamaged() {
+        for ((error, state) in listOf(
+            "I/O error: Operation not permitted" to VerifyState.UNKNOWN,
+            "Authentication failed: private" to VerifyState.UNKNOWN,
+            "Invalid archive: private" to VerifyState.CORRUPTED,
+            "BLAKE3 checksum mismatch: private" to VerifyState.CORRUPTED
+        )) {
+            val outcome = BackupPipelineRepository.verificationOutcome(
+                NativeVerifyArchiveResult(false, false, error = error), false
+            )
+            assertEquals(state, outcome.verifyState)
+            assertTrue(!outcome.message.contains("private"))
+        }
+        assertEquals(VerifyState.UNKNOWN, BackupPipelineRepository.verificationOutcome(null, true).verifyState)
+    }
+
+    /**
+     * 验证只有当前选定的 Root 目录能启用特权校验，普通归档与去重快照传递各自的校验参数，
+     * 缺少授权时保持未确认状态，且每次都回收请求文件，防止口令残留和跨目录提权。
+     */
+    @Test
+    fun verifySelectedRootArchivesWithoutPrivateCopies() = kotlinx.coroutines.test.runTest {
+        val work = temporaryFolder.newFolder("verify_work")
+        val bin = temporaryFolder.newFolder("bin")
+        File(bin, "libcratebackup_cli.so").apply { createNewFile(); setExecutable(true) }
+        val store = ArchiveCatalogStore(File(temporaryFolder.root, "verify_catalog.json"))
+        val requests = mutableListOf<org.json.JSONObject>()
+        val shell = object : RootShellHelper() {
+            /**
+             * 记录私有请求以核对 ID 和摘要的路由，模拟 Root 校验成功，不启动真实进程。
+             * @param cli 测试工具占位文件。
+             * @param request UTF-8 参数文件。
+             * @param asRoot 是否请求特权。
+             * @param onProgress 本测试无需上报进度。
+             * @return 固定成功响应。
+             */
+            override suspend fun runArchiveVerifyCli(
+                cli: File, request: File, asRoot: Boolean, onProgress: (Long, Long) -> Unit
+            ): String {
+                assertTrue(asRoot)
+                requests.add(org.json.JSONObject(request.readText(Charsets.UTF_8)))
+                return """{"ok":true,"valid":true}"""
+            }
+        }
+        val repo = BackupPipelineRepository(work, FakeImportNativeEngine(), shell, store, nativeLibraryDir = bin)
+        val settings = BackupSettings(mode = BackupMode.ROOT, backupDirPath = "/storage/emulated/0/Selected")
+        val base = requireNotNull(repo.importArchiveFile(temporaryFolder.newFile("seed.cbak")))
+        val record = base.copy(archivePath = "${settings.backupDirPath}/file.cbak")
+        assertEquals(VerifyState.VALID, repo.verifyArchive(record, null, settings).verifyState)
+        assertEquals(base.blake3Hash, requests.single().getString("expected"))
+        assertTrue(!requests.single().getBoolean("cdc"))
+        val snapshot = record.copy(
+            archivePath = "${settings.backupDirPath}/cdc_vault/snapshots/snap_1.json",
+            isCdcSnapshot = true, blake3Hash = "snap_1"
+        )
+        assertEquals(VerifyState.VALID, repo.verifyArchive(snapshot, "unused", settings).verifyState)
+        assertTrue(requests.last().getBoolean("cdc"))
+        assertTrue(!requests.last().has("passphrase"))
+        assertEquals("snap_1", requests.last().getString("expected"))
+        for (other in listOf(settings.copy(mode = BackupMode.NON_ROOT), settings.copy(backupDirPath = "/storage/emulated/0/Other"))) {
+            assertEquals(VerifyState.UNKNOWN, repo.verifyArchive(record, null, other).verifyState)
+        }
+        assertEquals(2, requests.size)
+        assertEquals(VerifyState.UNKNOWN, store.loadRecords(false).single().verifiedState)
+        assertTrue(work.listFiles().isNullOrEmpty())
     }
 
     /** 为目录导入测试提供确定性的归档校验结果，避免依赖 JNI 文件内容。 */

@@ -126,6 +126,9 @@ pub struct CdcCreateResult {
     /// 快照唯一 ID。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// 实际落盘快照 JSON 的 BLAKE3 摘要，与随机快照 ID 分开保存。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_blake3: Option<String>,
     /// 扫描打包的逻辑总字节数。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_logical_bytes: Option<u64>,
@@ -162,6 +165,7 @@ impl CdcCreateResult {
             ok: false,
             snapshot_path: None,
             snapshot_id: None,
+            snapshot_blake3: None,
             total_logical_bytes: None,
             new_chunk_bytes: None,
             dedup_saved_bytes: None,
@@ -528,6 +532,7 @@ pub fn cdc_create_snapshot_with_options(
         ok: true,
         snapshot_path: Some(snapshot_path.to_string_lossy().to_string()),
         snapshot_id: Some(snapshot_id),
+        snapshot_blake3: Some(blake3::hash(&json_bytes).to_hex().to_string()),
         total_logical_bytes: Some(total_logical_bytes),
         new_chunk_bytes: Some(new_chunk_bytes),
         dedup_saved_bytes: Some(dedup_saved_bytes),
@@ -665,6 +670,70 @@ pub fn cdc_restore_snapshot(
         error: None,
         cancelled: None,
     })
+}
+
+/// 在调用线程只读校验 CDC 快照及其引用的全部块，不解包到磁盘，也不遍历无关快照。
+///
+/// `snapshot_path` 必须指向仓内 snapshots 下的 JSON 文件，`expected` 是快照摘要或旧索引的快照 ID。
+/// 逐块复用恢复时的解压上限及 BLAKE3 校验，经 `callback` 同步报告逻辑字节进度。
+/// 返回快照文件自身摘要；格式、身份、文件长度、块内容或读取错误均立即上抛。
+pub fn verify_cdc_snapshot(
+    snapshot_path: &str,
+    expected: Option<&str>,
+    callback: &mut dyn ProgressCallback,
+) -> CoreResult<String> {
+    let path = Path::new(snapshot_path);
+    let vault = path
+        .parent()
+        .filter(|p| p.ends_with("snapshots"))
+        .and_then(Path::parent)
+        .ok_or_else(|| CoreError::InvalidArgument("CDC 快照目录无效".into()))?;
+    let raw = read_file_bounded(path, MAX_CDC_SNAPSHOT_BYTES, "CDC snapshot")?;
+    let digest = blake3::hash(&raw).to_hex().to_string();
+    // 旧版本只保存 snap_ 开头的标识，仍要核对文件名、内部 ID 和每个数据块。
+    if let Some(hash) = expected.filter(|s| !s.starts_with("snap_")) {
+        if !digest.eq_ignore_ascii_case(hash) {
+            return Err(CoreError::ChecksumMismatch {
+                expected: hash.to_owned(),
+                actual: digest,
+            });
+        }
+    }
+    let snapshot: CdcSnapshot = serde_json::from_slice(&raw)
+        .map_err(|_| CoreError::InvalidArchive("CDC 快照格式无效".into()))?;
+    if snapshot.schema_version != 1 {
+        return Err(CoreError::InvalidArgument("不支持的 CDC 版本".into()));
+    }
+    if path.file_stem().and_then(|s| s.to_str()) != Some(snapshot.snapshot_id.as_str())
+        || expected.is_some_and(|id| id.starts_with("snap_") && id != snapshot.snapshot_id)
+    {
+        return Err(CoreError::InvalidArchive("CDC 快照标识不一致".into()));
+    }
+    // 旧快照的逻辑总量取自扫描时估值，可能包含随后消失的缓存文件，逐文件以实际入库长度为准。
+    let mut tracker = ProgressTracker::new(
+        snapshot.total_logical_bytes,
+        CancelChecker::new(""),
+        callback,
+    );
+    for record in &snapshot.files {
+        sanitize_relative_path(&record.path)?;
+        if record.is_dir && (!record.chunk_hashes.is_empty() || record.size != 0) {
+            return Err(CoreError::InvalidArchive("CDC 目录条目无效".into()));
+        }
+        let mut remaining = record.size;
+        for hash in &record.chunk_hashes {
+            let size = read_and_verify_chunk(vault, hash)?.len() as u64;
+            remaining = remaining.checked_sub(size).ok_or_else(|| {
+                CoreError::InvalidArchive("CDC 分块超出文件长度".into())
+            })?;
+            tracker.advance(size)?;
+        }
+        if remaining != 0 {
+            return Err(CoreError::InvalidArchive("CDC 文件缺少分块".into()));
+        }
+    }
+    tracker.finish();
+    Ok(digest)
 }
 
 /// 读取并解压单个去重块文件，严格限制解压体积并重新计算 BLAKE3 校验其未被损坏。

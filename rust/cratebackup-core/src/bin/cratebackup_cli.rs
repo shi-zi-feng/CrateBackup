@@ -11,7 +11,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use cratebackup_core::archive::{
-    create_backup_with_options, BackupFilterOptions, CreateBackupResult,
+    create_backup_with_options, verify_archive_with_progress, BackupFilterOptions, CreateBackupResult,
+    VerifyArchiveResult,
 };
 use cratebackup_core::cdc_vault::{cdc_create_snapshot_with_options, CdcCreateResult};
 use cratebackup_core::incremental::{
@@ -201,7 +202,54 @@ fn collect_cli_flag_values(args: &[String], flag: &str) -> Vec<String> {
     values
 }
 
-/// CLI 主入口：从 UTF-8 请求文件读取任务，按参数执行备份、相册恢复或共享目录操作。
+/// 私有请求文件中的只读校验参数，敏感口令不进入命令行。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyRequest {
+    /// 已由应用按选定目录校验的归档路径。
+    archive_path: String,
+    /// 普通归档的 BLAKE3 摘要，或历史索引中的 CDC 快照 ID。
+    expected: Option<String>,
+    /// 解密普通归档的可选口令。
+    passphrase: Option<String>,
+    /// 指示本次输入为 CDC 快照。
+    cdc: bool,
+    /// 仅扫描导入时需要回传清单。
+    include_manifest: bool,
+}
+
+/// 同步读取 UTF-8 请求 `raw`，只读校验普通归档或 CDC 分块，通过标准输出报告进度及结构化结果。
+/// 请求格式或输出失败返回非零退出码，归档异常由结果对象传递，不回显凭据。
+fn run_verify(raw: &str) -> ExitCode {
+    let Ok(req) = serde_json::from_str::<VerifyRequest>(raw) else {
+        return ExitCode::from(4);
+    };
+    let path = resolve_direct_storage_source_path(&req.archive_path);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return ExitCode::from(5);
+    }
+    let mut callback = StdoutProgressCallback;
+    let expected = req.expected.as_deref().filter(|s| !s.is_empty());
+    let result = if req.cdc {
+        cratebackup_core::cdc_vault::verify_cdc_snapshot(&path, expected, &mut callback)
+            .map(|digest| VerifyArchiveResult::valid(digest, String::new(), false))
+    } else {
+        verify_archive_with_progress(&path, expected, req.passphrase.as_deref(), &mut callback)
+    };
+    let mut result = result.unwrap_or_else(|err| VerifyArchiveResult::from_error(&err));
+    if !req.include_manifest {
+        result.manifest_json = None;
+    }
+    let Ok(json) = serde_json::to_string(&result) else {
+        return ExitCode::from(6);
+    };
+    if writeln!(io::stdout().lock(), "{RESULT_PREFIX}{json}").is_err() {
+        return ExitCode::from(7);
+    }
+    ExitCode::SUCCESS
+}
+
+/// CLI 主入口：从 UTF-8 请求文件读取任务，按参数执行备份、校验、相册恢复或共享目录操作。
 ///
 /// `--restore-media` 使用独立请求结构；备份可附带目录过滤参数。参数或 I/O 失败时返回非零退出码，执行结果通过标准输出回传。
 fn main() -> ExitCode {
@@ -221,6 +269,9 @@ fn main() -> ExitCode {
         }
     };
 
+    if args.get(1).is_some_and(|arg| arg == "--verify") {
+        return run_verify(&raw);
+    }
     if args.get(1).is_some_and(|arg| arg == "--restore-media") {
         return media_restore::run(&raw);
     }
@@ -282,7 +333,7 @@ fn main() -> ExitCode {
 
     let result_json = match req.mode.as_str() {
         "cdc" => {
-            let res = match cdc_create_snapshot_with_options(
+            let mut res = match cdc_create_snapshot_with_options(
                 &direct_vault_dir,
                 &req.manifest_json,
                 &direct_source_paths,
@@ -295,6 +346,10 @@ fn main() -> ExitCode {
                 Ok(ok) => ok,
                 Err(err) => CdcCreateResult::from_error(&err),
             };
+            // 目录索引只保存用户选定的挂载路径，底层 /data/media 路径不能由普通应用直接访问。
+            if let Some(id) = &res.snapshot_id {
+                res.snapshot_path = Some(format!("{}/snapshots/{id}.json", req.vault_dir.trim_end_matches('/')));
+            }
             serde_json::to_string(&res).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialize failed\"}".to_string())
         }
         "incremental" => {

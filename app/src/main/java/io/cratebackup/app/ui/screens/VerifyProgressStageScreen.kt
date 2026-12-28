@@ -84,8 +84,8 @@ import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
  * 1. 顶部横向 `LazyRow` 展示本次待校验归档队列，自动滚动至当前视觉质检项并呈现蓝青色 X 光扫频光束。
  * 2. 中央全尺寸 2.5D 舞台运行 [ChoreographyDirection.VERIFY] 质检流水线：
  *    已封纸箱沿传送带滑入 -> 穿过 BLAKE3 蓝青色 X 光扫描门架（半透明透视内部 4×4×4 体素块逐层校验） ->
- *    校验通过盖绿色「VERIFIED」印章并滑出，损坏则盖红色「CORRUPTED」警示章并分流标记。
- * 3. 底部呈现实时通过/损坏统计胶囊、校验数据量进度，以及「跳过动画」「取消校验」「返回首页 / 返回仓库」操作按钮。
+ *    校验通过盖绿色「VERIFIED」印章并滑出，未通过时显示警示，具体原因见结果摘要。
+ * 3. 底部呈现实时通过/未通过统计胶囊、校验数据量进度，以及「跳过动画」「取消校验」「返回首页 / 返回仓库」操作按钮。
  *
  * @param verifyState 完整性校验任务状态快照。
  * @param onCancelVerify 取消正在进行的批量完整性校验回调。
@@ -178,7 +178,8 @@ fun VerifyProgressStageScreen(
                 val titleText = when {
                     !isEngineFinished -> "正在校验"
                     verifyState.stage == VerifyStage.CANCELLED -> "完整性校验已取消"
-                    verifyState.corruptedIds.isNotEmpty() -> "发现损坏归档"
+                    verifyState.corruptedIds.isNotEmpty() -> "部分归档未通过校验"
+                    verifyState.passedIds.size < verifyState.totalCount -> "校验未完成"
                     else -> "完整性校验全部通过"
                 }
                 AnimatedContent(
@@ -217,7 +218,7 @@ fun VerifyProgressStageScreen(
             }
         }
 
-        // 1. 顶部待校验归档队列轮播（含蓝青色 X 光扫描条与通过/损坏徽标）。
+        // 1. 顶部待校验归档队列轮播（含蓝青色 X 光扫描条与通过/未通过徽标）。
         if (batchArchives.isNotEmpty()) {
             LazyRow(
                 state = carouselState,
@@ -288,7 +289,7 @@ fun VerifyProgressStageScreen(
             }
         }
 
-        // 3. 底部实时通过/损坏统计胶囊与操作按钮区。
+        // 3. 底部实时通过/未通过统计胶囊与操作按钮区。
         val fallbackTotal = remember(batchArchives) {
             batchArchives.sumOf { it.archiveSizeBytes }
         }
@@ -305,7 +306,7 @@ fun VerifyProgressStageScreen(
             contentPadding = PaddingValues(14.dp)
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                // 实时通过 / 损坏统计胶囊行。
+                // 实时通过 / 未通过统计胶囊行。
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -347,7 +348,7 @@ fun VerifyProgressStageScreen(
                         )
                     }
                     AnimatedContent(
-                        targetState = "损坏 $corruptedCount",
+                        targetState = "未通过 $corruptedCount",
                         transitionSpec = { MotionTokens.contentFadeSpec(reducedMotion = reducedMotion) },
                         label = "verifyCorruptedChip"
                     ) { text ->
@@ -437,12 +438,12 @@ fun VerifyProgressStageScreen(
 }
 
 /**
- * 质检舞台顶部待校验队列中的单个归档卡片（带蓝青色 X 光扫频光束与通过/损坏角标）。
+ * 质检舞台顶部待校验队列中的单个归档卡片（带蓝青色 X 光扫频光束与通过/未通过角标）。
  *
  * @param archive 归档记录元数据。
  * @param isCurrent 是否为当前正在 X 光扫描的归档。
  * @param isPassed 后端是否已判定校验通过。
- * @param isCorrupted 后端是否已判定损坏。
+ * @param isCorrupted 后端是否报告未通过或无法读取。
  */
 @Composable
 private fun VerifyQueueCard(
@@ -571,7 +572,7 @@ private fun VerifyQueueCard(
                 )
             }
 
-            // 拆分为互斥可见性动画，避免通过/损坏状态切换退场时徽章颜色闪烁。
+            // 拆分为互斥可见性动画，避免通过/未通过状态切换退场时徽章颜色闪烁。
             AnimatedVisibility(
                 visible = isCorrupted,
                 enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
@@ -588,7 +589,7 @@ private fun VerifyQueueCard(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "已损坏",
+                        contentDescription = "未通过校验",
                         tint = Color.White,
                         modifier = Modifier.size(11.dp)
                     )
