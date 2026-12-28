@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,9 @@ use crate::archive::{
     PayloadReader, PayloadWriter, PlannedEntry, TrackingReader, COPY_BUF_SIZE, MANIFEST_ENTRY_PATH,
     OUTPUT_BUF_SIZE,
 };
-use crate::crypto::{derive_key, ArchiveHeader, EncryptingWriter};
+use crate::crypto::{
+    derive_key, ArchiveHeader, DecryptingReader, EncryptingWriter, CBK1_MAGIC,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::fs_safe::{
     create_file_no_symlink, ensure_dir_no_symlink, read_bounded_io, read_file_bounded,
@@ -42,6 +44,9 @@ const COMPARE_BATCH_MAX_FILES: usize = 128;
 
 /// 慢路径 Rayon 并行比对的单批次最大累计字节数（32 MiB），保证大文件场景每批及时刷新进度。
 const COMPARE_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 加密外置增量索引文件的物理字节上限（在 `MAX_DELTA_BYTES` 明文上限之上预留 CBK1 头部与 AEAD 分帧标签开销）。
+const MAX_ENCRYPTED_INDEX_BYTES: u64 = MAX_DELTA_BYTES + 4 * 1024 * 1024;
 
 /// 单个文件的指纹索引条目（用于增量比对）。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -327,21 +332,11 @@ pub fn create_incremental_backup_with_options(
     let cancel_checker = CancelChecker::new(cancel_flag_path);
     cancel_checker.check()?;
 
-    // 1. 加载基线索引（优先识别真实存在的文件路径，仅在路径不存在且形如 JSON 对象时直接解析文本）
-    let loaded_base_index: Option<BackupIndex> = match base_index_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(path_str) if Path::new(path_str).exists() => {
-            let raw = read_file_bounded(Path::new(path_str), MAX_DELTA_BYTES, "base_index")?;
-            let text = String::from_utf8(raw)?;
-            Some(serde_json::from_str(&text)?)
-        }
-        Some(raw_json) if raw_json.starts_with('{') && raw_json.ends_with('}') => {
-            Some(serde_json::from_str(raw_json)?)
-        }
-        _ => None,
-    };
+    let active_passphrase = passphrase.filter(|p| !p.is_empty());
+    let encrypted = active_passphrase.is_some();
+
+    // 1. 加载基线索引：自动识别 CBK1 加密索引与历史明文 JSON，认证失败或损坏一律中止且绝不静默降级
+    let loaded_base_index = load_base_index(base_index_path, active_passphrase)?;
 
     // 2. 计算当前备份范围指纹，并校验是否与旧基线完全一致（范围不一致时禁止生成删除清单，转为新基线）
     let scope = build_backup_scope(source_paths, archive_entries, filter, &cancel_checker)?;
@@ -389,9 +384,6 @@ pub fn create_incremental_backup_with_options(
     let tmp_path = PathBuf::from(format!("{}.tmp", output_path));
     let _ = fs::remove_file(&tmp_path);
 
-    let active_passphrase = passphrase.filter(|p| !p.is_empty());
-    let encrypted = active_passphrase.is_some();
-
     // 分支 A：首次增量备份（或范围变更降级为新全量基线）—— 单遍流式打包并同步计算单文件 BLAKE3
     if !is_incremental {
         let zstd_level = select_effective_zstd_level(compression_level, &all_planned);
@@ -419,16 +411,33 @@ pub fn create_incremental_backup_with_options(
 
         return match write_res {
             Ok((blake3_hex, archive_size, files_count, updated_index)) => {
+                let staged_index =
+                    match prepare_index_temp(index_output_path, &updated_index, active_passphrase) {
+                        Ok(staged) => staged,
+                        Err(err) => {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(err);
+                        }
+                    };
                 if let Err(err) = tracker.check_cancelled() {
                     let _ = fs::remove_file(&tmp_path);
+                    if let Some((ref idx_tmp, _)) = staged_index {
+                        let _ = fs::remove_file(idx_tmp);
+                    }
                     return Err(err);
                 }
                 if let Err(err) = atomic_replace_file(&tmp_path, out_path) {
                     let _ = fs::remove_file(&tmp_path);
+                    if let Some((ref idx_tmp, _)) = staged_index {
+                        let _ = fs::remove_file(idx_tmp);
+                    }
                     return Err(err);
                 }
-                if !index_output_path.trim().is_empty() {
-                    write_index_atomic(index_output_path, &updated_index)?;
+                if let Some((idx_tmp, idx_dst)) = staged_index {
+                    if let Err(err) = atomic_replace_file(&idx_tmp, &idx_dst) {
+                        let _ = fs::remove_file(&idx_tmp);
+                        return Err(err);
+                    }
                 }
                 tracker.finish();
                 let elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -619,18 +628,34 @@ pub fn create_incremental_backup_with_options(
 
     match write_res {
         Ok((blake3_hex, archive_size, updated_index, files_count)) => {
+            // 先完成外置索引临时文件落盘与加密（加密备份严禁明文降级），再原子提交归档与索引
+            let staged_index =
+                match prepare_index_temp(index_output_path, &updated_index, active_passphrase) {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                };
             if let Err(err) = tracker.check_cancelled() {
                 let _ = fs::remove_file(&tmp_path);
+                if let Some((ref idx_tmp, _)) = staged_index {
+                    let _ = fs::remove_file(idx_tmp);
+                }
                 return Err(err);
             }
             if let Err(err) = atomic_replace_file(&tmp_path, out_path) {
                 let _ = fs::remove_file(&tmp_path);
+                if let Some((ref idx_tmp, _)) = staged_index {
+                    let _ = fs::remove_file(idx_tmp);
+                }
                 return Err(err);
             }
-
-            // 原子落盘最新 UTF-8 索引 JSON，供下一次增量备份使用
-            if !index_output_path.trim().is_empty() {
-                write_index_atomic(index_output_path, &updated_index)?;
+            if let Some((idx_tmp, idx_dst)) = staged_index {
+                if let Err(err) = atomic_replace_file(&idx_tmp, &idx_dst) {
+                    let _ = fs::remove_file(&idx_tmp);
+                    return Err(err);
+                }
             }
 
             tracker.finish();
@@ -1279,21 +1304,143 @@ fn compute_file_blake3_verified(
     )))
 }
 
-/// 将索引对象以显式 UTF-8 JSON 原子写入指定路径。
-fn write_index_atomic(index_output_path: &str, index: &BackupIndex) -> CoreResult<()> {
-    let dst = Path::new(index_output_path);
+/// 加载外置基线增量索引，透明支持既有 `CBK1` 加密索引与历史明文 UTF-8 JSON 索引。
+///
+/// - 若文件以 `CBK1` 魔数开头，复用 `ArchiveHeader` + `derive_key` + `DecryptingReader` 执行流式 AEAD 解密
+///   并排空校验终结帧；缺失口令、口令错误、未加密伪造头或密文损坏一律返回 `CoreError::AuthFailed` 或
+///   `CoreError::InvalidArchive`，严禁静默降级为无基线全量备份。
+/// - 若文件不以 `CBK1` 开头，则按历史明文显式 UTF-8 JSON 解析（受 `MAX_DELTA_BYTES` 上限保护），
+///   兼容旧版已存在的明文索引文件并在下次加密备份时平滑升级为加密外置索引。
+///
+/// # 参数
+/// - `base_index_path`: 调用方提供的上一次外置索引文件路径（或内联 JSON 字符串）。
+/// - `active_passphrase`: 当前备份会话的有效口令（严禁输出到日志或错误文本）。
+///
+/// # 返回
+/// 加载成功返回 `Ok(Some(BackupIndex))`，未提供或路径不存在时返回 `Ok(None)`，认证/格式/I/O 错误上抛。
+fn load_base_index(
+    base_index_path: Option<&str>,
+    active_passphrase: Option<&str>,
+) -> CoreResult<Option<BackupIndex>> {
+    let Some(raw_spec) = base_index_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let candidate = Path::new(raw_spec);
+    if !candidate.exists() {
+        if raw_spec.starts_with('{') && raw_spec.ends_with('}') {
+            return Ok(Some(serde_json::from_str(raw_spec)?));
+        }
+        return Ok(None);
+    }
+
+    let raw_bytes = read_file_bounded(candidate, MAX_ENCRYPTED_INDEX_BYTES, "base_index")?;
+    if raw_bytes.starts_with(&CBK1_MAGIC) {
+        let mut cursor = Cursor::new(raw_bytes);
+        let header = ArchiveHeader::read_from(&mut cursor)?;
+        if !header.is_encrypted() {
+            return Err(CoreError::InvalidArchive(
+                "unexpected unencrypted CBK1 header in incremental index".into(),
+            ));
+        }
+        let pass = active_passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
+            CoreError::AuthFailed("passphrase required for encrypted incremental index".into())
+        })?;
+        let salt = header.salt.ok_or_else(|| {
+            CoreError::InvalidArchive("missing salt in encrypted incremental index".into())
+        })?;
+        let base_nonce = header.base_nonce.ok_or_else(|| {
+            CoreError::InvalidArchive("missing nonce in encrypted incremental index".into())
+        })?;
+        let key = derive_key(pass, &salt);
+        let mut dec = DecryptingReader::new(cursor, &key, header.flags, base_nonce);
+        let plain_bytes = read_bounded_io(&mut dec, MAX_DELTA_BYTES, "base_index")
+            .map_err(|e| map_decode_io_error(e, true))?;
+        dec.drain_to_end()
+            .map_err(|e| map_decode_io_error(e, true))?;
+        let text = String::from_utf8(plain_bytes)?;
+        return Ok(Some(serde_json::from_str(&text)?));
+    }
+
+    // 兼容历史明文 UTF-8 JSON 外置索引（严格校验明文大小上限，损坏时不静默忽略）
+    if raw_bytes.len() as u64 > MAX_DELTA_BYTES {
+        return Err(CoreError::InvalidArchive(format!(
+            "base_index exceeds maximum allowed size ({} bytes)",
+            MAX_DELTA_BYTES
+        )));
+    }
+    let text = String::from_utf8(raw_bytes)?;
+    Ok(Some(serde_json::from_str(&text)?))
+}
+
+/// 将索引对象写入 `<index_output_path>.tmp` 并刷盘，准备原子提交至目标路径。
+///
+/// - 当 `passphrase` 非空（加密备份）时，必须使用项目既有 `CBK1` 分帧 ChaCha20-Poly1305 封装
+///   （`ArchiveHeader::encrypted_random` + `derive_key` + `EncryptingWriter`）加密显式 UTF-8 JSON，
+///   严禁以明文落盘或静默降级。
+/// - 当 `passphrase` 为空（明文备份）时，直接写入显式 UTF-8 JSON。
+/// - 任意写入、加密或刷盘失败都会自动清理 `.tmp` 文件并向上返回错误。
+///
+/// # 参数
+/// - `index_output_path`: 外置索引最终输出路径；为空白时返回 `Ok(None)`。
+/// - `index`: 待持久化的 `BackupIndex` 快照。
+/// - `passphrase`: 可选加密口令（严禁输出到日志）。
+///
+/// # 返回
+/// 若需要落盘则返回 `Ok(Some((tmp_path, dst_path)))` 供调用方原子重命名提交。
+fn prepare_index_temp(
+    index_output_path: &str,
+    index: &BackupIndex,
+    passphrase: Option<&str>,
+) -> CoreResult<Option<(PathBuf, PathBuf)>> {
+    let trimmed = index_output_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let dst = Path::new(trimmed);
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = PathBuf::from(format!("{}.tmp", index_output_path));
+    let tmp = PathBuf::from(format!("{}.tmp", trimmed));
+    let _ = fs::remove_file(&tmp);
+
     let json_bytes = serde_json::to_vec_pretty(index)?;
-    let mut f = File::create(&tmp)?;
-    f.write_all(&json_bytes)?;
-    f.sync_all()?;
-    drop(f);
-    atomic_replace_file(&tmp, dst)
+    let write_res: CoreResult<()> = (|| {
+        if let Some(pass) = passphrase.filter(|p| !p.is_empty()) {
+            let header = ArchiveHeader::encrypted_random();
+            let salt = header
+                .salt
+                .ok_or_else(|| CoreError::Internal("missing salt for encrypted index".into()))?;
+            let base_nonce = header
+                .base_nonce
+                .ok_or_else(|| CoreError::Internal("missing nonce for encrypted index".into()))?;
+            let key = derive_key(pass, &salt);
+
+            let file = File::create(&tmp)?;
+            let mut writer = BufWriter::new(file);
+            header.write_to(&mut writer)?;
+            let mut enc = EncryptingWriter::new(writer, &key, header.flags, base_nonce);
+            enc.write_all(&json_bytes)?;
+            let mut writer = enc.finish()?;
+            writer.flush()?;
+            let raw_file = writer
+                .into_inner()
+                .map_err(|e| CoreError::Io(e.to_string()))?;
+            raw_file.sync_all()?;
+        } else {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&json_bytes)?;
+            f.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(Some((tmp, dst.to_path_buf())))
 }
 
 /// 根据处理总字节与耗时毫秒数估算平均吞吐速率（字节/秒）。
