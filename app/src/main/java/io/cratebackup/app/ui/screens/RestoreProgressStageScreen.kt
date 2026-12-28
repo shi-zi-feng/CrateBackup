@@ -411,7 +411,8 @@ fun RestoreProgressStageScreen(
                 restore = true
             )
 
-            AnimatedVisibility(
+            // 浮层属于 Box，显式使用通用动画入口，避免解析到外层 ColumnScope 的重载。
+            androidx.compose.animation.AnimatedVisibility(
                 visible = isEngineFinished && !isVisuallyFinished && !skipAnimation && !reducedMotion && !isCancelledEnd,
                 enter = stageSkipChipEnter(reducedMotion = reducedMotion),
                 exit = stageSkipChipExit(reducedMotion = reducedMotion),
