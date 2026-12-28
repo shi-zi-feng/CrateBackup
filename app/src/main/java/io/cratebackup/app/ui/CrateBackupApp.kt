@@ -253,14 +253,14 @@ fun CrateBackupApp(
                         onCheckRoot = viewModel::checkRootStatus,
                         onVerifyModePermission = viewModel::verifyOobeModePermission,
                         onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
-                        onCompleteOobe = { customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
+                        onCompleteOobe = { customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onFailure ->
                             viewModel.completeOobe(
                                 customDirPath = customDirPath,
                                 treeUri = treeUri,
                                 themeStyle = themeStyle,
                                 keepAliveEnabled = keepAlive,
                                 enableAutoSchedule = autoSchedule,
-                                onPermissionDenied = onPermissionDenied
+                                onFailure = onFailure
                             )
                         }
                     )

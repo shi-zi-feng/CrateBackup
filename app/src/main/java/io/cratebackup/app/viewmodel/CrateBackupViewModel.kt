@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.ArchiveImportSupport
 import io.cratebackup.app.data.BackupFailureStore
+import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.BackupSelectionStore
 import io.cratebackup.app.data.DualTrackBackupScheduler
@@ -252,13 +253,13 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
 
     /**
      * 完成首次启动引导，异步复核 Root 后保存目录、主题与可选定时策略。
-     * 复核失败时保留旧配置，并通知引导页返回授权步骤。
+     * 复核失败时保留旧配置，通知引导页返回授权或目录选择步骤。
      * @param customDirPath 可选自定义本地路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
      * @param themeStyle 用户选定的界面主题风格（默认取当前配置值）。
      * @param keepAliveEnabled 是否开启后台保活前台通知（引导第三步可选）。
      * @param enableAutoSchedule 是否开启夜间自动增量备份（引导第三步可选）。
-     * @param onPermissionDenied 权限复核未通过时通知引导页重新申请授权。
+     * @param onFailure 主线程失败回调，传递安全提示，第二个参数表示是否应返回目录选择。
      */
     fun completeOobe(
         customDirPath: String?,
@@ -266,22 +267,28 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         themeStyle: AppThemeStyle = uiState.value.settings.themeStyle,
         keepAliveEnabled: Boolean = false,
         enableAutoSchedule: Boolean = false,
-        onPermissionDenied: ((String) -> Unit)? = null
+        onFailure: ((String, Boolean) -> Unit)? = null
     ) {
         viewModelScope.launch {
             val permissionCheck = verifyOobeModePermission()
             if (!permissionCheck.isAllowed) {
                 val reason = permissionCheck.reason ?: "请先授予 Root 权限"
-                _uiState.update { it.copy(toastMessage = reason) }
-                onPermissionDenied?.invoke(reason)
+                onFailure?.invoke(reason, false)
                 return@launch
             }
-            val resolvedDirPath = resolveRootDirectBackupPath(
-                mode = BackupMode.ROOT,
-                customDirPath = customDirPath,
-                treeUri = treeUri
+            val resolvedDirPath = BackupDirectoryAccess.prepare(
+                getApplication<Application>(), rootShellHelper, customDirPath, treeUri
             )
-            settingsRepository.completeOobe(resolvedDirPath, treeUri, themeStyle)
+            if (resolvedDirPath == null) {
+                onFailure?.invoke(BackupDirectoryAccess.UNAVAILABLE, true)
+                return@launch
+            }
+            try {
+                settingsRepository.completeOobe(resolvedDirPath, treeUri, themeStyle)
+            } catch (_: java.io.IOException) {
+                onFailure?.invoke("保存设置失败，请检查可用空间后重试", true)
+                return@launch
+            }
             if (keepAliveEnabled) {
                 updateKeepAliveConfig(true)
             }
@@ -347,6 +354,27 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      */
     fun checkRootStatus() {
         viewModelScope.launch { verifyOobeModePermission() }
+    }
+
+    /**
+     * 在恢复协程启动后复核实际授权，避免 ColorOS 收回权限后仍按缓存状态进入解包流程。
+     * @return 授权有效时返回真，否则同步结束进度页并显示失败原因，取消异常交给调用者。
+     */
+    private suspend fun checkRestorePermission(): Boolean {
+        if (verifyOobeModePermission().isAllowed) return true
+        val message = "Root 授权已失效，已停止恢复"
+        _uiState.update { state ->
+            state.copy(
+                restoreState = state.restoreState.copy(
+                    isRunning = false,
+                    isEngineFinished = true,
+                    stage = RestoreStage.FAILED,
+                    message = message
+                ),
+                toastMessage = message
+            )
+        }
+        return false
     }
 
     /**
@@ -882,6 +910,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             try {
                 // 授权可能在用户选择应用后被系统收回，先复核再开始预热和数据导出。
                 check(verifyOobeModePermission().isAllowed) { "Root 授权已失效，请重新授权" }
+                check(BackupDirectoryAccess.ready(getApplication<Application>(), rootShellHelper, settings)) {
+                    BackupDirectoryAccess.UNAVAILABLE
+                }
                 // 若选中了扩展数据，异步估算其待备份体积（含相册照片/视频）并并入批次总计，不阻塞主备份启动。
                 if (selectedExtended.isNotEmpty()) {
                     extendedEstimateJob = launch(Dispatchers.IO) {
@@ -1928,6 +1959,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             var cancelled = false
 
             try {
+                if (!checkRestorePermission()) return@launch
                 for ((idx, archive) in targetArchives.withIndex()) {
                     if (cancelFlag.exists()) {
                         cancelled = true
@@ -2242,6 +2274,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
 
         viewModelScope.launch {
+            if (!checkRestorePermission()) return@launch
             val mediaExtType = extType?.takeIf {
                 archive.isExtendedData && (
                     it == ExtendedDataType.PHOTOS ||
@@ -2370,22 +2403,30 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    /** 当前目录检查任务，由主线程替换，防止较慢的旧卷回调覆盖用户最新选择。 */
+    private var directoryCheckJob: Job? = null
+
     /**
-     * 更新归档输出目录及可选 SAF 镜像目录树 URI。Root 模式下优先保存可解析的真实外置卷路径，
-     * 解析失败时保留原路径并继续使用 SAF 镜像兼容流程。
-     *
-     * @param dirPath 本地目录路径。
-     * @param treeUri 可选 SAF 目录树 URI。
+     * 在 ViewModel 生命周期内检查目录，探测与授权均调度到 IO，失败保留原配置。
+     * @param dirPath 内置浏览器确认的绝对路径，使用系统选择器时忽略。
+     * @param treeUri 本次系统选择返回的目录树，内置浏览器传 null。
      */
     fun updateBackupDirectory(dirPath: String, treeUri: String?) {
-        viewModelScope.launch {
-            val resolvedDirPath = resolveRootDirectBackupPath(
-                mode = _uiState.value.settings.mode,
-                customDirPath = dirPath,
-                treeUri = treeUri
+        directoryCheckJob?.cancel()
+        directoryCheckJob = viewModelScope.launch {
+            val resolved = BackupDirectoryAccess.prepare(
+                getApplication<Application>(), rootShellHelper, dirPath, treeUri
             )
-            settingsRepository.updateBackupDirectory(resolvedDirPath ?: dirPath, treeUri)
-            _uiState.update { it.copy(toastMessage = "已更新备份输出目录") }
+            if (resolved == null) {
+                _uiState.update { it.copy(toastMessage = BackupDirectoryAccess.UNAVAILABLE) }
+                return@launch
+            }
+            try {
+                settingsRepository.updateBackupDirectory(resolved, treeUri)
+                _uiState.update { it.copy(toastMessage = "已更新备份输出目录") }
+            } catch (_: java.io.IOException) {
+                _uiState.update { it.copy(toastMessage = "保存目录失败，请检查可用空间") }
+            }
         }
     }
 
@@ -2398,7 +2439,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
      * @return 无返回值；完成后通过 [CrateBackupUiState.toastMessage] 反馈结果。
      */
     fun resetBackupDirectoryToDefault() {
-        viewModelScope.launch {
+        directoryCheckJob?.cancel()
+        directoryCheckJob = viewModelScope.launch {
             val previousSettings = _uiState.value.settings
             val previousTreeUri = previousSettings.backupDirTreeUri
             val previousDirPath = previousSettings.backupDirPath
@@ -2435,26 +2477,6 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
             }
             _uiState.update { it.copy(toastMessage = "已恢复默认备份目录") }
         }
-    }
-
-    /**
-     * 在 Root 模式下优先把 SAF 目录解析为真实外置存储路径，使 Rust 归档直接落盘到目标卷。
-     *
-     * 解析失败时保留原有路径并继续使用 SAF 镜像兼容链路。解析只改变持久化的输出路径，
-     * 不撤销系统授予的 URI 权限，所有失败均在当前协程内降级，不影响设置保存。
-     *
-     * @param mode 当前备份模式。
-     * @param customDirPath 用户已有的本地输出路径。
-     * @param treeUri 用户选择的 SAF 目录树 URI。
-     * @return Root 模式下可解析的真实路径，或原始路径。
-     */
-    private fun resolveRootDirectBackupPath(
-        mode: BackupMode,
-        customDirPath: String?,
-        treeUri: String?
-    ): String? {
-        if (mode != BackupMode.ROOT) return customDirPath
-        return RootStoragePathResolver.resolve(treeUri) ?: customDirPath
     }
 
     /**

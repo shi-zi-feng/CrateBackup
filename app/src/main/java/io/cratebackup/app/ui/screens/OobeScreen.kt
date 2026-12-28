@@ -1,8 +1,7 @@
 package io.cratebackup.app.ui.screens
 
-import android.content.Intent
 import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
+import io.cratebackup.app.data.RootStoragePathResolver
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -84,7 +83,7 @@ import kotlinx.coroutines.launch
  *
  * - **第 1 步（1/4 视觉主题）**：卡通纸箱工坊 / Material Design 3，点选实时热切换预览。
  * - **第 2 步（2/4 Root 授权）**：实际确认超级用户权限后才允许选择备份目录。
- * - **第 3 步（3/4 备份目录）**：选择并授权备份目录（进入下一步前会复核自定义目录可写性），或沿用默认目录。
+ * - **第 3 步（3/4 备份目录）**：可浏览内部共享目录或使用系统选择器，保存时检查实际写入能力。
  * - **第 4 步（4/4 后台守护 · 可选）**：电池优化白名单、后台保活通知与夜间自动增量备份；完成前再次复核运行模式权限。
  *
  * @param uiState 当前全局 UI 状态。
@@ -92,7 +91,7 @@ import kotlinx.coroutines.launch
  * @param onCheckRoot 重新检测设备 Root 权限回调。
  * @param onVerifyModePermission 进入目录选择前在后台复核 Root 授权。
  * @param onRefreshBatteryOptimization 返回前台时刷新电池优化状态。
- * @param onCompleteOobe 完成引导时复核授权并保存配置，失败时回到授权步骤。
+ * @param onCompleteOobe 保存前复核授权及目录，失败回调的第二个参数为真时返回目录选择步骤。
  */
 @Composable
 fun OobeScreen(
@@ -107,7 +106,7 @@ fun OobeScreen(
         themeStyle: AppThemeStyle,
         keepAliveEnabled: Boolean,
         enableAutoSchedule: Boolean,
-        onPermissionDenied: (String) -> Unit
+        onFailure: (String, Boolean) -> Unit
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -118,6 +117,8 @@ fun OobeScreen(
     var modeValidationError by rememberSaveable { mutableStateOf<String?>(null) }
     var isVerifyingMode by remember { mutableStateOf(false) }
     var selectedTreeUri by rememberSaveable { mutableStateOf(uiState.settings.backupDirTreeUri) }
+    var rootDirectory by rememberSaveable { mutableStateOf<String?>(null) }
+    var showRootPicker by rememberSaveable { mutableStateOf(false) }
     var directoryError by rememberSaveable { mutableStateOf<String?>(null) }
     var lastDirectoryError by remember { mutableStateOf("") }
     var keepAliveChecked by rememberSaveable { mutableStateOf(false) }
@@ -169,15 +170,17 @@ fun OobeScreen(
      */
     fun finishOobeWithValidation(keepAlive: Boolean, autoSchedule: Boolean) {
         if (isVerifyingMode) return
+        isVerifyingMode = true
         onCompleteOobe(
-            uiState.settings.backupDirPath.ifBlank { null },
+            rootDirectory,
             selectedTreeUri,
             selectedTheme,
             keepAlive,
             autoSchedule
-        ) { reason ->
-            modeValidationError = reason
-            currentStep = 2
+        ) { reason, directoryFailure ->
+            isVerifyingMode = false
+            if (directoryFailure) directoryError = reason else modeValidationError = reason
+            currentStep = if (directoryFailure) 3 else 2
         }
     }
 
@@ -185,20 +188,17 @@ fun OobeScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                )
-                check(DocumentFile.fromTreeUri(context, uri)?.canWrite() == true) {
-                    "所选目录不可写，请重新选择并授予读写权限"
-                }
-            }.onSuccess {
-                selectedTreeUri = uri.toString()
-                directoryError = null
-            }.onFailure {
-                directoryError = "无法访问所选目录，请重新选择并授予读写权限"
-            }
+            rootDirectory = null
+            selectedTreeUri = uri.toString()
+            directoryError = null
+        }
+    }
+    if (showRootPicker) {
+        RootBackupDirectoryDialog(onDismiss = { showRootPicker = false }) { path ->
+            showRootPicker = false
+            rootDirectory = path
+            selectedTreeUri = null
+            directoryError = null
         }
     }
 
@@ -426,19 +426,15 @@ fun OobeScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (selectedTreeUri == null) "默认备份目录" else "已选择备份目录",
+                                text = if (selectedTreeUri == null && rootDirectory == null) "默认备份目录" else "已选择备份目录",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = selectedTreeUri?.let { tree ->
-                                    runCatching {
-                                        DocumentFile.fromTreeUri(context, Uri.parse(tree))?.name
-                                    }.getOrNull() ?: Uri.decode(tree.substringAfterLast('/'))
-                                } ?: uiState.settings.backupDirPath.ifBlank {
-                                    "默认应用专属目录（无需额外授权）"
-                                },
+                                text = rootDirectory ?: selectedTreeUri?.let { tree ->
+                                    RootStoragePathResolver.resolve(tree) ?: Uri.decode(tree.substringAfterLast('/'))
+                                } ?: uiState.settings.backupDirPath.ifBlank { "默认应用专属目录" },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 3,
@@ -447,7 +443,7 @@ fun OobeScreen(
                         }
                         Spacer(modifier = Modifier.size(10.dp))
                         CartoonButton(
-                            text = "选择目录",
+                            text = "系统选择",
                             leadingIcon = Icons.Rounded.FolderOpen,
                             containerColor = CrateColors.KraftPaperSurface,
                             onClick = { directoryPicker.launch(selectedTreeUri?.let(Uri::parse)) }
@@ -455,6 +451,12 @@ fun OobeScreen(
                     }
                 }
 
+                CartoonButton(
+                    text = "使用 Root 浏览内部存储",
+                    containerColor = CrateColors.KraftPaperSurface,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { showRootPicker = true }
+                )
                 AnimatedVisibility(
                     visible = directoryError != null,
                     enter = MotionTokens.expandCollapseEnter(reducedMotion),
@@ -467,14 +469,14 @@ fun OobeScreen(
                     )
                 }
                 AnimatedVisibility(
-                    visible = selectedTreeUri != null,
+                    visible = selectedTreeUri != null || rootDirectory != null,
                     enter = MotionTokens.expandCollapseEnter(reducedMotion),
                     exit = MotionTokens.expandCollapseExit(reducedMotion)
                 ) {
                     CartoonButton(
                         text = "改用默认目录",
                         containerColor = CrateColors.KraftPaperSurface,
-                        onClick = { selectedTreeUri = null; directoryError = null }
+                        onClick = { rootDirectory = null; selectedTreeUri = null; directoryError = null }
                     )
                 }
 
@@ -495,17 +497,6 @@ fun OobeScreen(
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.58f),
                         onClick = {
-                            val tree = selectedTreeUri
-                            if (tree != null) {
-                                // 若用户沿用了先前保存或已选择的 SAF 目录，推进前再次确认读写权限仍然有效。
-                                val writable = runCatching {
-                                    DocumentFile.fromTreeUri(context, Uri.parse(tree))?.canWrite() == true
-                                }.getOrDefault(false)
-                                if (!writable) {
-                                    directoryError = "所选目录当前不可写或权限已失效，请重新选择目录或改用默认目录"
-                                    return@CartoonButton
-                                }
-                            }
                             directoryError = null
                             currentStep = 4
                         }

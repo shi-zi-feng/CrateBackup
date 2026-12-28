@@ -92,7 +92,6 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.domain.AppThemeStyle
-import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.MediaFolderBucket
@@ -175,7 +174,7 @@ fun ExtendedBackupScreen(
     var videosExpanded by rememberSaveable { mutableStateOf(false) }
 
     val selectableTypes = remember { ExtendedDataType.selectableEntries }
-    val useRootMediaBypass = uiState.rootAvailable || uiState.settings.mode == BackupMode.ROOT
+    val useRootMediaBypass = uiState.rootAvailable
 
     /**
      * 刷新单项扩展数据的异步预计大小与媒体文件夹列表。

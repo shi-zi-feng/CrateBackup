@@ -1,6 +1,6 @@
 package io.cratebackup.app.ui.screens
 
-import android.content.Intent
+import io.cratebackup.app.data.RootStoragePathResolver
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,7 +17,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
-import androidx.documentfile.provider.DocumentFile
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -112,9 +111,7 @@ import io.cratebackup.app.ui.theme.LocalCrateSemanticColors
 import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.ui.util.AppLogReader
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
  * 工坊设置界面（5 大分组卡片重构版，完整适配卡通纸箱工坊与 Material Design 3 浅/深色四态主题）。
@@ -211,38 +208,16 @@ fun SettingsScreen(
         }
     }
 
+    var showRootPicker by remember { mutableStateOf(false) }
     val dirPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        // 将持久化授权与 DocumentFile.canWrite() IPC 校验移到 IO 线程，失败时提示原因并拒绝保存失效 URI。
-        logRefreshScope.launch {
-            val validationError = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    )
-                    val tree = DocumentFile.fromTreeUri(context, uri)
-                    check(tree != null && tree.canWrite()) {
-                        "所选目录不可写或未授予读写权限"
-                    }
-                }.exceptionOrNull()
-            }
-            if (validationError == null) {
-                onUpdateBackupDirectory(settings.backupDirPath, uri.toString())
-            } else {
-                val reason = when (validationError) {
-                    is SecurityException -> "未获得持久化读写权限，请重新授权"
-                    is IllegalStateException -> validationError.message ?: "所选目录不可写"
-                    else -> "请重新选择并授予读写权限"
-                }
-                Toast.makeText(
-                    context,
-                    "无法访问所选目录：$reason",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
+        if (uri != null) onUpdateBackupDirectory(settings.backupDirPath, uri.toString())
+    }
+    if (showRootPicker) {
+        RootBackupDirectoryDialog(onDismiss = { showRootPicker = false }) { path ->
+            showRootPicker = false
+            onUpdateBackupDirectory(path, null)
         }
     }
 
@@ -477,13 +452,15 @@ fun SettingsScreen(
                         val isUsingCustomDir = hasCustomSafUri || isCustomLocalDir
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                text = "备份目录与 SAF 导入/镜像",
+                                text = "备份保存目录",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold),
                                 color = scheme.onSurface
                             )
                             Text(
                                 text = when {
-                                    hasCustomSafUri -> "当前已配置 SAF 外部目录：${settings.backupDirTreeUri}"
+                                    hasCustomSafUri && RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath ->
+                                        "Root 直写：${settings.backupDirPath}"
+                                    hasCustomSafUri -> "已选择系统文档目录，使用 SAF 镜像"
                                     isCustomLocalDir -> "当前自定义目录：${settings.backupDirPath}"
                                     else -> "当前使用默认目录：${settings.backupDirPath.ifBlank { defaultDirPath }}"
                                 },
@@ -497,7 +474,7 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 CartoonButton(
-                                    text = "选择目录",
+                                    text = "系统选择",
                                     leadingIcon = Icons.Rounded.FolderOpen,
                                     containerColor = CrateColors.KraftPaperSurface,
                                     shadowOffset = 2.dp,
@@ -523,8 +500,15 @@ fun SettingsScreen(
                                     onClick = onResetBackupDirectoryToDefault
                                 )
                             }
+                            CartoonButton(
+                                text = "使用 Root 浏览内部存储",
+                                modifier = Modifier.fillMaxWidth(),
+                                containerColor = CrateColors.KraftPaperSurface,
+                                enabled = rootAvailable,
+                                onClick = { showRootPicker = true }
+                            )
                             Text(
-                                text = "卸载重装后，Android 会清除目录授权。重新选择原备份文件夹，应用会自动扫描其中的 .cbak 归档；点击「恢复默认目录」会释放 SAF 授权并清理缓存副本，不删除已有本地备份。",
+                                text = "保存前会检查目录读写能力。选择原备份目录可重新扫描 .cbak 文件。恢复默认目录会释放系统目录授权并清理缓存副本。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = scheme.onSurfaceVariant
                             )

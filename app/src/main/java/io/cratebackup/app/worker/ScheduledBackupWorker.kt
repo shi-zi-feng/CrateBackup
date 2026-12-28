@@ -9,6 +9,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import io.cratebackup.app.R
 import io.cratebackup.app.data.ArchiveCatalogStore
+import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.InstalledAppScanner
@@ -120,6 +121,10 @@ class ScheduledBackupWorker(
                 return Result.failure()
             }
 
+            if (!BackupDirectoryAccess.ready(applicationContext, rootShellHelper, settings)) {
+                Log.w(TAG, BackupDirectoryAccess.UNAVAILABLE)
+                return Result.failure()
+            }
             val scanResult = appScanner.scanInstalledApps(
                 includeSystemApps = settings.includeSystemApps,
                 rootAvailable = rootAvailable
