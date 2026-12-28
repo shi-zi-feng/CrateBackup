@@ -500,6 +500,7 @@ fun CrateBackupApp(
                     SubFlowRoute.VERIFY_STAGE -> {
                         VerifyProgressStageScreen(
                             verifyState = uiState.verifyState,
+                            config = uiState.settings.workshop,
                             onCancelVerify = viewModel::cancelVerification,
                             onFinishGoHome = {
                                 subFlow = SubFlowRoute.NONE

@@ -73,7 +73,7 @@ import kotlin.math.sin
  * @param vignetteColor 四周柔和暗角色。
  * @return 挂载静态背景缓存层的 [Modifier]。
  */
-private fun Modifier.workshopStaticBackdrop(
+internal fun Modifier.workshopStaticBackdrop(
     wallTop: Color,
     wallBottom: Color,
     floorBottom: Color,
@@ -937,7 +937,7 @@ private fun drawParallelFastLaneBoxes(
  * @param isScanning 当前是否正在扫描纸箱。
  * @param isCorruptedAlert 当前是否触发损坏红灯告警。
  */
-private fun drawXrayPortalBack(
+internal fun drawXrayPortalBack(
     drawScope: DrawScope,
     portalCenterX: Float,
     beltY: Float,
@@ -991,7 +991,7 @@ private fun drawXrayPortalBack(
  * @param elapsedSec 舞台累计秒数（用于未完成时的扫描呼吸波动）。
  * @param isCorruptedAlert 当前是否触发损坏红灯告警。
  */
-private fun drawXrayPortalFront(
+internal fun drawXrayPortalFront(
     drawScope: DrawScope,
     portalCenterX: Float,
     beltY: Float,
@@ -1113,7 +1113,7 @@ private fun drawXrayPortalFront(
  * @param previewClipPath 复用的缩略图圆角裁剪路径（避免逐帧分配）。
  * @param playBadgePath 复用的视频播放三角路径（避免逐帧分配）。
  */
-private fun drawLiveIconPixelGrid(
+internal fun drawLiveIconPixelGrid(
     drawScope: DrawScope,
     centerX: Float,
     centerY: Float,

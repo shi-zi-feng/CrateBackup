@@ -1047,6 +1047,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                         .coerceIn(0f, 1f)
                 }
 
+                /** 汇总后台终态，保留调度器已发布而单项回调尚未写入的结果，避免并发完成时计数倒退。 */
                 fun syncBatchProgress() {
                     _uiState.update { state ->
                         state.copy(
@@ -1055,8 +1056,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                                     state.activeBackup.batchProgressFraction,
                                     currentBatchProgressFraction()
                                 ),
-                                completedPackages = completed.toSet(),
-                                failedPackages = failed.toMap()
+                                completedPackages = state.activeBackup.completedPackages + completed,
+                                failedPackages = state.activeBackup.failedPackages + failed
                             )
                         )
                     }
