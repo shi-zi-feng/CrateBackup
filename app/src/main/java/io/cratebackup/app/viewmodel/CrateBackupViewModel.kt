@@ -548,8 +548,8 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     /**
-     * 在 IO 协程中刷新历史归档和备份批次；无传输任务时扫描本地目录及已授权的 SAF 目录，将遗漏的 `.cbak` 纳入恢复仓库。
-     * 传输中只读现有索引。Root 模式按当前选定目录直接枚举和校验，失败时回退到普通可读文件。
+     * 在 IO 协程中刷新历史归档和备份批次；无传输任务时扫描配置目录，并用已授权的 SAF 目录补充发现遗漏的 `.cbak`。
+     * 传输中只读现有索引。Root 直读结果不完整或应用 UID 看不到外置卷时，仍通过 SAF 读取兜底；已发现的主归档会跳过重复复制。
      *
      * @return 无返回值；异步任务由 ViewModel 作用域管理。
      */
@@ -570,18 +570,16 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     settings = settings
                 )
                 val currentRecords = catalogStore.loadRecords(pruneMissing = true)
-                // Root 直写外置卷时，归档已在目标卷就地登记；跳过 SAF 复制导入避免产生双份大文件与重复索引。
-                val rootDirectSameDir = settings.mode == BackupMode.ROOT &&
-                    RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
-                    !settings.backupDirTreeUri.isNullOrBlank() &&
-                    RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath
-                if (!rootDirectSameDir && !settings.backupDirTreeUri.isNullOrBlank()) {
+                // 即使 Root 路径与 SAF 树指向同一外置目录，也必须保留文档提供方兜底：FUSE 或 CLI 枚举失败时应用 UID 可能看不到文件。
+                // shouldSkip 会对已由主路径登记的同名同体积归档提前跳过，避免正常 Root 扫描时重复缓存大型文件。
+                val backupTreeUri = settings.backupDirTreeUri
+                if (!backupTreeUri.isNullOrBlank()) {
                     val safCacheRoot = File(
                         getApplication<Application>().filesDir,
                         ArchiveImportSupport.SAF_CACHE_DIR_NAME
                     )
                     val importedSafArchives = safMirrorHelper.importArchivesFromTree(
-                        treeUriString = settings.backupDirTreeUri,
+                        treeUriString = backupTreeUri,
                         importRoot = safCacheRoot,
                         shouldSkip = { name, sizeBytes ->
                             // 仅在本地/Root 主记录已覆盖该文件名与字节数时跳过复制与导入，
