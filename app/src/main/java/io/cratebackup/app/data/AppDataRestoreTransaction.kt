@@ -114,6 +114,7 @@ internal class AppDataRestoreTransaction(
     /**
      * 生成固定分区的事务命令。只移动应用根目录下的条目，保留根目录、系统缓存目录和库链接。
      * 各分区先保存旧树，再发布新树。回滚先移走新数据并删除发布标记，重复执行不会删除已还原的旧文件。
+     * 事务日志通过同目录改名发布目录身份。若挂载暂不可见，则保留日志供下次恢复。
      * @param action 内部恢复、应用或提交阶段。
      * @param sources 私有解包目录，目标路径不从归档或日志解析。
      * @param lease 应用阶段的私有取消许可文件。
@@ -161,6 +162,12 @@ internal class AppDataRestoreTransaction(
             identity() {
                 stat -c '%d:%i:%u:%g' "${'$'}1"
             }
+            # 将指定目录和 stat 格式生成的非空身份发布到日志标记。临时文件与标记同卷，失败后保留日志。
+            record_identity() {
+                recorded_identity=${'$'}(stat -c "${'$'}1" "${'$'}2") || exit 40
+                [ -n "${'$'}recorded_identity" ] || exit 40
+                printf '%s\n' "${'$'}recorded_identity" >"${'$'}3.tmp" && mv -- "${'$'}3.tmp" "${'$'}3" || exit 40
+            }
             match_slot() {
                 [ -d "${'$'}slot" ] && [ "${'$'}(identity "${'$'}slot")" = "${'$'}(cat "${'$'}mark.slot")" ] &&
                     [ "${'$'}(stat -c '%u:%a' "${'$'}slot")" = 0:700 ] || exit 40
@@ -196,18 +203,22 @@ internal class AppDataRestoreTransaction(
                 required=${'$'}(du -sk "${'$'}src" | awk 'NR==1 {print ${'$'}1}')
                 free=${'$'}(df -k "${'$'}parent" | awk 'END {print ${'$'}4}')
                 [ -n "${'$'}required" ] && [ -n "${'$'}free" ] && [ "${'$'}free" -gt "${'$'}((required + 16384))" ] || exit 41
+                # 在创建固定暂存路径前记录父目录身份，恢复时可区分原目录和挂载后露出的占位目录。
+                record_identity '%d:%i' "${'$'}parent" "${'$'}mark.preparing"
                 mkdir -m 700 "${'$'}slot" && chmod 700 "${'$'}slot" || exit 40
-                identity "${'$'}slot" >"${'$'}mark.slot" || exit 40
+                record_identity '%d:%i:%u:%g' "${'$'}slot" "${'$'}mark.slot"
                 match_slot
                 mkdir "${'$'}slot/new" "${'$'}slot/old" "${'$'}slot/discard" || exit 40
                 if [ ! -d "${'$'}dst" ]; then
                     case "${'$'}kind" in ce|de) exit 42;; esac
                     gid=${'$'}(stat -c %g "${'$'}parent") || exit 42
-                    mkdir "${'$'}dst" || exit 42
+                    # 目标目录尚未存在时先记录创建意图，避免 mkdir 后进程退出留下孤立目录。
                     touch "${'$'}mark.created" || exit 40
+                    mkdir -m 700 "${'$'}dst" || exit 42
+                    record_identity '%d:%i' "${'$'}dst" "${'$'}mark.created_id"
                     chown "${'$'}appuid:${'$'}gid" "${'$'}dst" && chmod 2770 "${'$'}dst" && restorecon -F "${'$'}dst" || exit 43
                 fi
-                identity "${'$'}dst" >"${'$'}mark.target" || exit 40
+                record_identity '%d:%i:%u:%g' "${'$'}dst" "${'$'}mark.target"
                 owner=${'$'}(stat -c '%u:%g' "${'$'}dst") || exit 42
                 label=${'$'}(ls -Zd "${'$'}dst" | awk '{print ${'$'}1}')
                 case "${'$'}label" in u:object_r:*:s0*) ;; *) exit 43;; esac
@@ -241,17 +252,40 @@ internal class AppDataRestoreTransaction(
                     rm -- "${'$'}journal/pending" || exit 40
                 fi
                 for key in media obb data de ce; do
-                    [ -f "${'$'}journal/${'$'}key.slot" ] || continue
+                    [ -f "${'$'}journal/${'$'}key.slot" ] || [ -f "${'$'}journal/${'$'}key.preparing" ] || continue
                     select_tree "${'$'}key"
+                    # 暂不可见或已替换的父目录也可能在之后重新挂载。遇到这类状态须保留事务日志。
+                    if [ -s "${'$'}mark.preparing" ]; then
+                        [ "${'$'}(stat -c '%d:%i' "${'$'}parent")" = "${'$'}(cat "${'$'}mark.preparing")" ] || exit 42
+                    fi
+                    if [ -f "${'$'}mark.preparing" ] && [ ! -s "${'$'}mark.slot" ]; then
+                        # 暂存身份写入完成前尚未搬移数据。仅回收 root 创建的空目录，兼容旧版空身份文件。
+                        if [ -e "${'$'}slot" ]; then
+                            [ -d "${'$'}slot" ] && [ ! -L "${'$'}slot" ] || exit 40
+                            [ "${'$'}(stat -c '%u:%a' "${'$'}slot")" = 0:700 ] || exit 40
+                            rmdir "${'$'}slot" || exit 40
+                        fi
+                        rm -f -- "${'$'}mark.slot" "${'$'}mark.preparing" || exit 40
+                        continue
+                    fi
+                    [ -s "${'$'}mark.slot" ] || exit 40
                     if [ ! -f "${'$'}journal/committed" ] && [ -f "${'$'}mark.created" ] && [ -d "${'$'}dst" ]; then
-                        match_target
+                        if [ -s "${'$'}mark.target" ]; then
+                            match_target
+                        elif [ -s "${'$'}mark.created_id" ]; then
+                            [ "${'$'}(stat -c '%d:%i' "${'$'}dst")" = "${'$'}(cat "${'$'}mark.created_id")" ] || exit 42
+                        else
+                            # 尚无 inode 记录时目录还未交给目标应用，只允许删除 root 独占的空目录。
+                            [ "${'$'}(stat -c '%u:%a' "${'$'}dst")" = 0:700 ] || exit 42
+                        fi
                         rmdir "${'$'}dst" || exit 40
                     fi
                     if [ -e "${'$'}slot" ]; then
                         match_slot
                         rm -rf -- "${'$'}slot" || exit 40
                     fi
-                    rm -- "${'$'}mark.slot" || exit 40
+                    # 先移除准备标记，清理中断后仍可使用暂存身份收尾。
+                    rm -f -- "${'$'}mark.preparing" "${'$'}mark.slot" || exit 40
                 done
                 rm -rf -- "${'$'}journal" || exit 40
             }

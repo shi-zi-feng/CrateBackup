@@ -358,7 +358,7 @@ class RootShellHelperTest {
             "select_tree \"\$1\"",
             "if [ ! -d \"\$dst\" ]; then",
             "gid=\$(stat -c %g \"\$parent\") || exit 42",
-            "mkdir \"\$dst\" || exit 42",
+            "mkdir -m 700 \"\$dst\" || exit 42",
             "chown \"\$appuid:\$gid\" \"\$dst\" && chmod 2770 \"\$dst\" && restorecon -F \"\$dst\" || exit 43",
             "fi",
             "owner=\$(stat -c '%u:%g' \"\$dst\") || exit 42",
