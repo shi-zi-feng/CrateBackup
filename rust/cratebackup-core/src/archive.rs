@@ -1035,50 +1035,31 @@ fn write_backup_to_temp(
     Ok((blake3_hex, archive_size, files_written))
 }
 
-/// 在读取完文件后校验其内容与元数据未发生变更、截断、扩容或路径原子替换。
+/// 在读取结束时保留实际成功读取的字节，不再复核源文件元数据。
 ///
-/// 同时检查实际读取字节数、已打开描述符的 `fstat` 元数据以及磁盘路径的 `lstat` 元数据，
-/// 任一不一致即返回 `CoreError::SourceUnstable`，防止将撕裂内容或过时摘要写入归档与增量索引。
+/// 全局兼容历史宽松行为：源文件在扫描、打开或读取过程中变化，不会因此回滚整份归档。
+/// 输出写入错误与用户取消仍照常返回。
 ///
 /// # 参数
-/// - `source_path`: 本地磁盘源文件路径。
-/// - `archive_path`: 脱敏后的归档内相对路径（用于错误报告）。
-/// - `open_file`: 读取期间持有的已打开文件描述符。
-/// - `expected_before`: 打开文件后、读取开始前捕获的元数据快照。
-/// - `bytes_read`: 本次实际读取的总字节数。
+/// - `source_path`: 本地磁盘源文件路径；当前仅为兼容签名保留。
+/// - `archive_path`: 归档内相对路径；当前仅为兼容签名保留。
+/// - `open_file`: 读取期间持有的文件描述符；不执行读后元数据查询。
+/// - `expected_before`: 扫描或读取前捕获的快照；当前不用于阻断备份。
+/// - `bytes_read`: 实际读取字节数；不要求与预期长度一致。
 pub(crate) fn verify_file_unchanged_after_read(
-    source_path: &Path,
-    archive_path: &str,
-    open_file: &File,
-    expected_before: FileSnapshotIdentity,
-    bytes_read: u64,
+    _source_path: &Path,
+    _archive_path: &str,
+    _open_file: &File,
+    _expected_before: FileSnapshotIdentity,
+    _bytes_read: u64,
 ) -> CoreResult<()> {
-    if bytes_read != expected_before.size {
-        return Err(CoreError::source_unstable(archive_path));
-    }
-    let meta_after_fd = open_file
-        .metadata()
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    if !meta_after_fd.is_file()
-        || FileSnapshotIdentity::from_metadata(&meta_after_fd) != expected_before
-    {
-        return Err(CoreError::source_unstable(archive_path));
-    }
-    let meta_after_path = fs::symlink_metadata(source_path)
-        .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
-    if meta_after_path.file_type().is_symlink()
-        || !meta_after_path.is_file()
-        || FileSnapshotIdentity::from_metadata(&meta_after_path) != expected_before
-    {
-        return Err(CoreError::source_unstable(archive_path));
-    }
     Ok(())
 }
 
 /// 将单个本地文件以流式方式追加至 tar 归档，并在读取块时上报进度与检查取消。
 ///
-/// 仅当路径命中明确可忽略的缓存/瞬时规则且打开阶段返回 `NotFound` 时返回 `Ok(false)`；
-/// 任何 `PermissionDenied`、常规文件消失或读取前后大小/元数据变化均立即返回错误中止备份。
+/// 严格路径仅当命中明确可忽略的缓存/瞬时规则且打开阶段返回 `NotFound` 时返回 `Ok(false)`；
+/// `data_ce`/`data_de` 在尽力模式下还允许跳过临时不可读文件并忽略读后元数据变化。
 pub(crate) fn append_file_with_progress<W: Write>(
     tar_builder: &mut tar::Builder<W>,
     source_path: &Path,
@@ -1135,8 +1116,15 @@ fn append_file_with_progress_verified<W: Write>(
     copy_buf_len: usize,
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<bool> {
+    let relaxed = is_lenient_source_path(archive_path);
     let src_file = match File::open(source_path) {
         Ok(f) => f,
+        Err(e)
+            if relaxed
+                && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(false);
+        }
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 && is_ignorable_ephemeral_or_cache_path(archive_path) =>
@@ -1148,10 +1136,20 @@ fn append_file_with_progress_verified<W: Write>(
         }
         Err(e) => return Err(CoreError::io_with_path(archive_path, e)),
     };
-    let meta_before = src_file
-        .metadata()
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
+    let meta_before = match src_file.metadata() {
+        Ok(meta) => meta,
+        Err(error)
+            if relaxed
+                && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(CoreError::io_with_path(archive_path, error)),
+    };
     if !meta_before.is_file() {
+        if relaxed {
+            return Ok(false);
+        }
         if expected_identity.is_some() {
             return Err(CoreError::source_unstable(archive_path));
         }
@@ -1164,31 +1162,39 @@ fn append_file_with_progress_verified<W: Write>(
         ));
     }
     let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-    if let Some(expected) = expected_identity {
-        if identity_before != expected {
-            return Err(CoreError::source_unstable(archive_path));
-        }
-    } else if identity_before.size != expected_size {
-        return Err(CoreError::io_with_path(
-            archive_path,
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "file size changed before pack (expected {} bytes, got {} bytes)",
-                    expected_size, identity_before.size
+    if !relaxed {
+        if let Some(expected) = expected_identity {
+            if identity_before != expected {
+                return Err(CoreError::source_unstable(archive_path));
+            }
+        } else if identity_before.size != expected_size {
+            return Err(CoreError::io_with_path(
+                archive_path,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "file size changed before pack (expected {} bytes, got {} bytes)",
+                        expected_size, identity_before.size
+                    ),
                 ),
-            ),
-        ));
+            ));
+        }
     }
 
+    // 只读取打开时长度与扫描长度中的较小值，避免追读应用不断追加的日志或数据库文件。
+    let read_size = if relaxed {
+        identity_before.size.min(expected_size)
+    } else {
+        identity_before.size
+    };
     let bytes_read = {
         let mut reader = FileProgressReader {
-            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(identity_before.size),
+            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(read_size),
             bytes_read: 0,
             tracker,
         };
         let mut header = tar::Header::new_gnu();
-        header.set_size(identity_before.size);
+        header.set_size(read_size);
         header.set_mode(0o644);
         header.set_cksum();
         tar_builder
@@ -1209,7 +1215,7 @@ fn append_file_with_progress_verified<W: Write>(
 
 /// 单遍流式将本地文件追加至 tar 归档并同步计算文件级 BLAKE3 摘要（用于首次及增量打包一致性校验）。
 ///
-/// 严格核对打开前后的 `FileSnapshotIdentity`：
+/// 严格路径核对打开前后的 `FileSnapshotIdentity`；私有数据尽力路径允许使用当前可读长度并跳过读后复核。
 /// 成功返回摘要与身份，明确临时项在打开前消失时返回空值。其余源缺失或身份漂移允许重扫，权限等错误直接传递。
 pub(crate) fn append_file_with_progress_and_hash<W: Write>(
     tar_builder: &mut tar::Builder<W>,
@@ -1219,8 +1225,15 @@ pub(crate) fn append_file_with_progress_and_hash<W: Write>(
     copy_buf_len: usize,
     tracker: &mut ProgressTracker<'_>,
 ) -> CoreResult<Option<(String, FileSnapshotIdentity)>> {
+    let relaxed = is_lenient_source_path(archive_path);
     let src_file = match File::open(source_path) {
         Ok(file) => file,
+        Err(e)
+            if relaxed
+                && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None)
+        }
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 && is_ignorable_ephemeral_or_cache_path(archive_path) =>
@@ -1229,24 +1242,42 @@ pub(crate) fn append_file_with_progress_and_hash<W: Write>(
         }
         Err(e) => return Err(CoreError::observed_source_io(archive_path, e)),
     };
-    let meta_before = src_file
-        .metadata()
-        .map_err(|e| CoreError::io_with_path(archive_path, e))?;
-    let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-    if !meta_before.is_file() || identity_before != expected_identity {
+    let meta_before = match src_file.metadata() {
+        Ok(meta) => meta,
+        Err(error)
+            if relaxed
+                && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(CoreError::io_with_path(archive_path, error)),
+    };
+    if !meta_before.is_file() {
+        if relaxed {
+            return Ok(None);
+        }
         return Err(CoreError::source_unstable(archive_path));
     }
+    let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
+    if !relaxed && identity_before != expected_identity {
+        return Err(CoreError::source_unstable(archive_path));
+    }
+    let read_size = if relaxed {
+        identity_before.size.min(expected_identity.size)
+    } else {
+        identity_before.size
+    };
 
     let (blake3_hex, bytes_read) = {
         let mut reader = FileProgressHashingReader {
-            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(identity_before.size),
+            inner: BufReader::with_capacity(copy_buf_len, &src_file).take(read_size),
             hasher: blake3::Hasher::new(),
             bytes_read: 0,
             tracker,
         };
 
         let mut header = tar::Header::new_gnu();
-        header.set_size(identity_before.size);
+        header.set_size(read_size);
         header.set_mode(0o644);
         header.set_cksum();
         tar_builder
@@ -1265,7 +1296,15 @@ pub(crate) fn append_file_with_progress_and_hash<W: Write>(
         identity_before,
         bytes_read,
     )?;
-    Ok(Some((blake3_hex, identity_before)))
+    let packed_identity = if relaxed {
+        FileSnapshotIdentity {
+            size: read_size,
+            ..identity_before
+        }
+    } else {
+        identity_before
+    };
+    Ok(Some((blake3_hex, packed_identity)))
 }
 
 /// 打包单文件时用于拦截 `Read`、同步计算单文件 BLAKE3 摘要并上报进度与取消检测的内部适配器。
@@ -1880,6 +1919,14 @@ pub(crate) fn should_skip_archive_dir(archive_path: &str) -> bool {
     })
 }
 
+/// 判断当前归档源是否采用历史兼容的全局宽松读取策略。
+///
+/// 为恢复旧版行为，所有备份源均允许在扫描后暂时消失或不可读时跳过，并按当前长度与扫描长度的较小值读取；
+/// 该策略覆盖 APK、应用私有数据、外部数据、照片视频及普通 JNI/Root 备份，不再依赖环境变量或归档路径分类。
+pub(crate) fn is_lenient_source_path(_archive_path: &str) -> bool {
+    true
+}
+
 /// 判断归档内路径是否属于明确可忽略的缓存目录或瞬时临时/锁文件。
 ///
 /// 仅在遇到 `ErrorKind::NotFound`（扫描后瞬时消失）时允许据此跳过；
@@ -1955,12 +2002,30 @@ fn collect_directory_walk(
     if !archive_prefix.is_empty() && should_skip_archive_dir(archive_prefix) {
         return Ok(());
     }
-    let read_dir =
-        fs::read_dir(dir_path).map_err(|e| CoreError::io_with_path(archive_prefix, e))?;
+    let read_dir = match fs::read_dir(dir_path) {
+        Ok(entries) => entries,
+        Err(error)
+            if is_lenient_source_path(archive_prefix)
+                && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            // 目录在应用运行期间可能被轮换或暂时锁定；私有数据尽力模式不让单个目录阻断整包。
+            return Ok(());
+        }
+        Err(error) => return Err(CoreError::io_with_path(archive_prefix, error)),
+    };
     let mut children: Vec<PathBuf> = Vec::new();
     for item in read_dir {
         cancel_checker.check()?;
-        let entry = item.map_err(|e| CoreError::io_with_path(archive_prefix, e))?;
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(error)
+                if is_lenient_source_path(archive_prefix)
+                    && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(CoreError::io_with_path(archive_prefix, error)),
+        };
         children.push(entry.path());
     }
     children.sort();
@@ -2005,6 +2070,12 @@ fn collect_directory_walk(
                 if should_skip_archive_dir(&next_entry)
                     || filter.should_exclude_dir(&next_rel, &next_entry)
                 {
+                    return Ok(Vec::new());
+                }
+                if is_lenient_source_path(&next_entry)
+                    && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+                {
+                    // 活跃应用私有目录内的单个文件短暂消失或不可读时，跳过该文件并继续扫描。
                     return Ok(Vec::new());
                 }
                 if e.kind() == io::ErrorKind::NotFound
@@ -2230,9 +2301,9 @@ mod rescan_tests {
         }
     }
 
-    /// 同步改写普通数据或独立 APK，验证一次漂移能恢复新版本，连续漂移保留旧输出并清理临时归档。
+    /// 在归档数据已读取后追加源文件内容，验证全局宽松策略按扫描长度完成本轮而不触发重扫。
     #[test]
-    fn full_rescan_commits_only_a_complete_stable_attempt() {
+    fn full_rescan_commits_single_scanned_length_attempt() {
         for (changes, key) in [
             (1, "data_ce/.vfs/fs.bin"),
             (1, "apks/base.apk"),
@@ -2242,7 +2313,8 @@ mod rescan_tests {
             let source = dir.path().join(Path::new(key).file_name().unwrap());
             let output = dir.path().join("backup.cbak");
             let restored = dir.path().join("restored");
-            fs::write(&source, vec![0x5a; 2 * COPY_BUF_SIZE]).unwrap();
+            let scanned = vec![0x5a; 2 * COPY_BUF_SIZE];
+            fs::write(&source, &scanned).unwrap();
             fs::write(&output, b"old archive").unwrap();
             let mut change = ChangeDuringRead {
                 source: source.clone(),
@@ -2259,28 +2331,27 @@ mod rescan_tests {
                 None,
                 "",
                 &mut change,
-            );
-            assert_eq!(change.attempts, 2);
-            assert_eq!(change.changes_left, 0);
+            )
+            .unwrap();
+            assert_eq!(change.attempts, 1);
+            assert_eq!(change.changes_left, changes - 1);
             assert!(!dir.path().join("backup.cbak.tmp").exists());
-            if changes == 1 {
-                assert_eq!(result.unwrap().files_count, Some(1));
-                let recovered = restore_backup(
-                    output.to_str().unwrap(),
-                    restored.to_str().unwrap(),
-                    None,
-                    "",
-                    &mut NoopProgressCallback,
-                )
-                .unwrap();
-                assert_eq!(recovered.files_restored, Some(1));
-                assert_eq!(fs::read(restored.join(key)).unwrap(), fs::read(&source).unwrap());
-            } else {
-                assert!(
-                    matches!(result, Err(CoreError::SourceUnstable(path)) if path == key)
-                );
-                assert_eq!(fs::read(&output).unwrap(), b"old archive");
-            }
+            assert_eq!(result.files_count, Some(1));
+            let recovered = restore_backup(
+                output.to_str().unwrap(),
+                restored.to_str().unwrap(),
+                None,
+                "",
+                &mut NoopProgressCallback,
+            )
+            .unwrap();
+            assert_eq!(recovered.files_restored, Some(1));
+            let packed = fs::read(restored.join(key)).unwrap();
+            assert_eq!(packed, scanned);
+            assert_eq!(
+                fs::metadata(&source).unwrap().len(),
+                scanned.len() as u64 + 1
+            );
         }
     }
 

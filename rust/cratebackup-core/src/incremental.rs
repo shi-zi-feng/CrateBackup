@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::{
     append_file_with_progress_and_hash, atomic_replace_file, build_backup_scope,
-    build_payload_reader, is_ignorable_ephemeral_or_cache_path, map_decode_io_error,
+    build_payload_reader, is_ignorable_ephemeral_or_cache_path, is_lenient_source_path,
+    map_decode_io_error,
     sanitize_relative_path, select_effective_zstd_level, verify_file_unchanged_after_read,
     with_rescanned_plan, BackupFilterOptions, FileSnapshotIdentity, HashingWriter, PayloadReader,
     PayloadWriter, PlannedEntry, TrackingReader, COPY_BUF_SIZE, MANIFEST_ENTRY_PATH,
@@ -553,23 +554,40 @@ fn write_incremental_attempt(
                     current_scan_started_secs,
                 ) {
                     // 长扫描结束后源可能已轮转。只复查元数据，命中时仍不读取文件内容。
-                    let meta = fs::symlink_metadata(&entry.source_path)
-                        .map_err(|err| CoreError::observed_source_io(&entry.archive_path, err))?;
-                    if !meta.is_file()
-                        || FileSnapshotIdentity::from_metadata(&meta) != entry.snapshot_identity()
-                    {
+                    let relaxed = is_lenient_source_path(&entry.archive_path);
+                    let meta = match fs::symlink_metadata(&entry.source_path) {
+                        Ok(meta) => Some(meta),
+                        Err(error)
+                            if relaxed
+                                && matches!(
+                                    error.kind(),
+                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                                ) => None,
+                        Err(error) => {
+                            return Err(CoreError::observed_source_io(&entry.archive_path, error));
+                        }
+                    };
+                    if let Some(meta) = meta {
+                        if meta.is_file()
+                            && FileSnapshotIdentity::from_metadata(&meta)
+                                == entry.snapshot_identity()
+                        {
+                            current_paths.insert(entry.archive_path.clone());
+                            skipped_files = skipped_files.saturating_add(1);
+                            saved_bytes = saved_bytes.saturating_add(entry.size);
+                            updated_entries.push(FileIndexEntry::from_snapshot(
+                                entry.archive_path.clone(),
+                                base_entry.blake3.clone(),
+                                entry.snapshot_identity(),
+                            ));
+                            compare_tracker.advance(entry.size)?;
+                            continue;
+                        }
+                    }
+                    if !relaxed {
                         return Err(CoreError::source_unstable(&entry.archive_path));
                     }
-                    current_paths.insert(entry.archive_path.clone());
-                    skipped_files = skipped_files.saturating_add(1);
-                    saved_bytes = saved_bytes.saturating_add(entry.size);
-                    updated_entries.push(FileIndexEntry::from_snapshot(
-                        entry.archive_path.clone(),
-                        base_entry.blake3.clone(),
-                        entry.snapshot_identity(),
-                    ));
-                    compare_tracker.advance(entry.size)?;
-                    continue;
+                    // 私有数据快路径复核失败时降级到慢路径重新读取当前内容，而不是中止整次备份。
                 }
             }
             slow_candidates.push(entry);
@@ -615,11 +633,8 @@ fn write_incremental_attempt(
                 let hashed_opt = hash_res?;
                 compare_tracker.advance(entry.size)?;
 
-                // 旧基线里的路径已在本轮出现，读不到它时必须中止本轮，防止按删除回放。
+                // 源文件在扫描后消失或被拒绝读取时跳过；未加入 current_paths 的基线项沿用旧删除清单行为。
                 let Some((file_blake3, verified_identity)) = hashed_opt else {
-                    if base_map.contains_key(&entry.archive_path) {
-                        return Err(CoreError::source_unstable(&entry.archive_path));
-                    }
                     continue;
                 };
 
@@ -991,7 +1006,7 @@ fn write_incremental_to_temp(
             dir_header.set_mode(0o755);
             dir_header.set_cksum();
             tar_builder.append_data(&mut dir_header, &entry.archive_path, io::empty())?;
-        } else if let Some((packed_blake3, _verified_id)) = append_file_with_progress_and_hash(
+        } else if let Some((packed_blake3, verified_id)) = append_file_with_progress_and_hash(
             &mut tar_builder,
             &entry.source_path,
             &entry.archive_path,
@@ -1001,19 +1016,36 @@ fn write_incremental_to_temp(
         )? {
             if let Some(expected_hash) = expected_changed_hashes.get(&entry.archive_path) {
                 if &packed_blake3 != expected_hash {
-                    return Err(CoreError::source_unstable(&entry.archive_path));
+                    if is_lenient_source_path(&entry.archive_path) {
+                        // 私有数据可能在比对与实际打包之间继续变化，以最终实际写入内容刷新索引而不回滚整包。
+                        if let Some(updated) = updated_entries
+                            .iter_mut()
+                            .find(|item| item.path == entry.archive_path)
+                        {
+                            *updated = FileIndexEntry::from_snapshot(
+                                entry.archive_path.clone(),
+                                packed_blake3.clone(),
+                                verified_id,
+                            );
+                        }
+                    } else {
+                        return Err(CoreError::source_unstable(&entry.archive_path));
+                    }
                 }
             }
             files_written = files_written.saturating_add(1);
-        } else if base_map.contains_key(&entry.archive_path) {
+        } else if base_map.contains_key(&entry.archive_path)
+            && !is_lenient_source_path(&entry.archive_path)
+        {
             return Err(CoreError::source_unstable(&entry.archive_path));
         } else {
-            // 仅可能为明确可忽略的瞬时缓存文件在打包前因 NotFound 消失
+            // 文件在打包前消失或暂时不可读时跳过；索引按旧行为据实际落包集合更新。
             skipped_during_pack.insert(entry.archive_path.clone());
         }
     }
 
     if !skipped_during_pack.is_empty() {
+        // 复用旧索引规则：实际未读入新归档的文件从当前索引移除，并参与基线删除清单。
         updated_entries.retain(|item| !skipped_during_pack.contains(&item.path));
         current_paths.retain(|path| !skipped_during_pack.contains(path));
     }
@@ -1244,7 +1276,8 @@ pub(crate) fn compute_file_blake3(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// 以流式缓冲计算单个文件的 BLAKE3 十六进制摘要与实际读取字节数，并在读取前后校验文件未发生变更。
+/// 以流式缓冲计算单个文件的 BLAKE3 十六进制摘要与实际读取字节数；严格路径在读取前后校验文件未发生变更，
+/// 应用私有数据尽力路径仅读取有限长度并允许源在过程中继续变化。
 ///
 /// 仅当路径命中明确可忽略的缓存/瞬时文件规则且打开时返回 `NotFound` 时返回 `Ok(None)`；
 /// 任何 `PermissionDenied`、常规文件消失、读取中途异常或并发写入均携带脱敏 `archive_path` 返回错误。
@@ -1307,8 +1340,15 @@ fn compute_file_blake3_verified(
     buf: &mut [u8],
     cancel_checker: &CancelChecker,
 ) -> CoreResult<Option<(String, FileSnapshotIdentity)>> {
+    let relaxed = is_lenient_source_path(archive_path);
     let file = match File::open(path) {
         Ok(f) => f,
+        Err(e)
+            if relaxed
+                && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None);
+        }
         Err(e)
             if e.kind() == io::ErrorKind::NotFound
                 && is_ignorable_ephemeral_or_cache_path(archive_path) =>
@@ -1317,22 +1357,48 @@ fn compute_file_blake3_verified(
         }
         Err(e) => return Err(CoreError::observed_source_io(archive_path, e)),
     };
-    let meta_before = file
-        .metadata()
-        .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
+    let meta_before = match file.metadata() {
+        Ok(meta) => meta,
+        Err(error)
+            if relaxed
+                && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(CoreError::observed_source_io(archive_path, error)),
+    };
     let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-    if !meta_before.is_file() || identity_before != expected_identity {
+    if !meta_before.is_file() || (!relaxed && identity_before != expected_identity) {
+        if relaxed {
+            return Ok(None);
+        }
         return Err(CoreError::source_unstable(archive_path));
     }
     // 只散列本轮扫描确认的长度，持续增长留给读后校验处理，避免追读活跃日志。
-    let mut reader = (&file).take(identity_before.size);
+    let read_size = if relaxed {
+        identity_before.size.min(expected_identity.size)
+    } else {
+        identity_before.size
+    };
+    let mut reader = (&file).take(read_size);
     let mut hasher = blake3::Hasher::new();
     let mut total_read: u64 = 0;
     loop {
         cancel_checker.check()?;
-        let n = reader
-            .read(buf)
-            .map_err(|e| CoreError::observed_source_io(archive_path, e))?;
+        let n = match reader.read(buf) {
+            Ok(n) => n,
+            Err(error)
+                if is_lenient_source_path(archive_path)
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                // 与历史逻辑一致，读取中临时消失或拒绝访问时丢弃当前摘要并跳过该文件。
+                return Ok(None);
+            }
+            Err(error) => return Err(CoreError::observed_source_io(archive_path, error)),
+        };
         if n == 0 {
             break;
         }
@@ -1340,9 +1406,17 @@ fn compute_file_blake3_verified(
         total_read = total_read.saturating_add(n as u64);
     }
     verify_file_unchanged_after_read(path, archive_path, &file, identity_before, total_read)?;
+    let verified_identity = if relaxed {
+        FileSnapshotIdentity {
+            size: read_size,
+            ..identity_before
+        }
+    } else {
+        identity_before
+    };
     Ok(Some((
         hasher.finalize().to_hex().to_string(),
-        identity_before,
+        verified_identity,
     )))
 }
 
@@ -1546,10 +1620,9 @@ mod live_input_tests {
         )
     }
 
-    /// 在首次扫描后及后续比较后分别改写同一文件，验证实际还原字节与各自外置索引一致。
-    /// 测试同步读写独立临时目录，防止旧扫描大小或比较摘要被写入新版本索引。
+    /// 在首次扫描后及后续比较后改写同一文件，验证归档与索引精确对应扫描长度内实际写入的版本前缀。
     #[test]
-    fn incremental_uses_packed_version_after_scan_and_compare() {
+    fn incremental_indexes_the_packed_scanned_length_prefix() {
         let temp = tempdir().unwrap();
         let root = temp.path();
         let source = root.join("src");
@@ -1577,6 +1650,8 @@ mod live_input_tests {
                 legacy.scan_started_secs = None;
                 fs::write(&base_index, serde_json::to_vec(&legacy).unwrap()).unwrap();
             }
+            let scanned_len = fs::metadata(&path).unwrap().len() as usize;
+            let expected = &version.as_bytes()[..version.len().min(scanned_len)];
             let archive = root.join(archive_name);
             let mut change = ChangeOnStage {
                 stage: "packing",
@@ -1588,10 +1663,10 @@ mod live_input_tests {
             let stored: BackupIndex = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
             assert_eq!(stored.entries.len(), 1);
             assert_eq!(stored.entries[0].path, "data_ce/.vfs/fs.bin");
-            assert_eq!(stored.entries[0].size, version.len() as u64);
+            assert_eq!(stored.entries[0].size, expected.len() as u64);
             assert_eq!(
                 stored.entries[0].blake3,
-                blake3::hash(version.as_bytes()).to_hex().as_str()
+                blake3::hash(expected).to_hex().as_str()
             );
 
             chain.push(archive.to_str().unwrap().to_owned());
@@ -1607,54 +1682,71 @@ mod live_input_tests {
             assert_eq!(replay.deleted_applied, Some(0));
             assert_eq!(
                 fs::read(restored.join("data_ce/.vfs/fs.bin")).unwrap(),
-                version.as_bytes()
+                expected
             );
         }
     }
 
-    /// 模拟基线中已有的临时文件在比较和写包之前消失，两种情况下都须保留上次结果、拒绝发布删除记录。
-    /// 临时目录内同步创建和移除源文件，任何静默成功或部分覆盖都会导致断言失败。
+    /// 基线文件在比较或打包前消失时，验证新索引与增量删除清单按实际落包集合更新。
     #[test]
-    fn incremental_vanished_baseline_file_never_publishes_deletion() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let source = root.join("src");
-        fs::create_dir(&source).unwrap();
-        let path = source.join("state.tmp");
-        fs::write(&path, b"old").unwrap();
-        let archive = root.join("base.cbak");
-        let index = root.join("base.json");
-        backup(&source, None, &archive, &index, &mut NoopProgressCallback).unwrap();
-        let mut baseline: BackupIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
-        baseline.scan_started_secs = None;
-        let baseline_bytes = serde_json::to_vec(&baseline).unwrap();
-        fs::write(&index, &baseline_bytes).unwrap();
-        let inc_archive = root.join("inc.cbak");
-        for (stage, bytes) in [("comparing", "new"), ("packing", "longer")] {
-            fs::write(&path, bytes.as_bytes()).unwrap();
+    fn incremental_records_deletion_when_baseline_file_is_skipped() {
+        for stage in ["comparing", "packing"] {
+            let temp = tempdir().unwrap();
+            let root = temp.path();
+            let source = root.join("src");
+            fs::create_dir(&source).unwrap();
+            let path = source.join("state.tmp");
+            fs::write(&path, b"old").unwrap();
+            let archive = root.join("base.cbak");
+            let index = root.join("base.json");
+            backup(&source, None, &archive, &index, &mut NoopProgressCallback).unwrap();
+            let mut baseline: BackupIndex =
+                serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+            baseline.scan_started_secs = None;
+            fs::write(&index, serde_json::to_vec(&baseline).unwrap()).unwrap();
+            fs::write(&path, b"changed before disappearance").unwrap();
+
+            let inc_archive = root.join("inc.cbak");
             let mut change = ChangeOnStage {
                 stage,
                 change: Some(|| fs::remove_file(&path).unwrap()),
             };
-            let err = backup(&source, Some(&index), &inc_archive, &index, &mut change).unwrap_err();
+            let result = backup(&source, Some(&index), &inc_archive, &index, &mut change).unwrap();
             assert!(change.change.is_none());
-            assert!(err.to_string().contains("data_ce/state.tmp"));
-            assert_eq!(fs::read(&index).unwrap(), baseline_bytes);
-            assert!(!inc_archive.exists());
+            assert_eq!(result.files_count, Some(0));
+            assert!(!path.exists());
+            assert!(inc_archive.is_file());
             assert!(!root.join("inc.cbak.tmp").exists());
+
+            let stored: BackupIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+            assert!(stored.entries.is_empty());
+            let restored = root.join("restored");
+            let replay = restore_incremental_chain(
+                &[
+                    archive.to_str().unwrap().to_owned(),
+                    inc_archive.to_str().unwrap().to_owned(),
+                ],
+                restored.to_str().unwrap(),
+                None,
+                "",
+                &mut NoopProgressCallback,
+            )
+            .unwrap();
+            assert_eq!(replay.deleted_applied, Some(1));
+            assert!(!restored.join("data_ce/state.tmp").exists());
         }
     }
 
-    /// 在比较前永久移除原日志，验证重扫仅接受新一代日志，误删或丢失基线将使测试失败。
-    /// 同步读写临时目录并回放完整增量链，确认新日志进入归档且旧日志只删除一次。
+    /// 轮转发生在扫描结束后时，本轮只按旧路径生成删除记录；新文件在下一次扫描中进入备份。
     #[test]
-    fn incremental_rescans_permanently_rotated_database_log() {
+    fn incremental_defers_unscanned_rotated_database_log_until_next_scan() {
         let temp = tempdir().unwrap();
         let root = temp.path();
         let source = root.join("src");
         let db = source.join("app_hk_db");
         fs::create_dir_all(&db).unwrap();
         let old = db.join("000259.log");
+        let replacement = db.join("000260.log");
         let base = root.join("base.cbak");
         let index = root.join("base.json");
         let output = root.join("inc.cbak");
@@ -1663,33 +1755,25 @@ mod live_input_tests {
         backup(&source, None, &base, &index, &mut NoopProgressCallback).unwrap();
         let baseline = fs::read(&index).unwrap();
 
-        for name in ["unrelated.bin", "000258.log", "000260.log"] {
-            fs::write(&old, b"changed before scan").unwrap();
-            let replacement = db.join(name);
-            let mut rotate = ChangeOnStage {
-                stage: "comparing",
-                change: Some(|| {
-                    fs::remove_file(&old).unwrap();
-                    fs::write(&replacement, b"next generation").unwrap();
-                }),
-            };
-            let result = backup(&source, Some(&index), &output, &next_index, &mut rotate);
-            assert!(rotate.change.is_none());
-            assert!(!old.exists());
-            assert_eq!(fs::read(&index).unwrap(), baseline);
-            assert!(!root.join("inc.cbak.tmp").exists());
-            if name == "000260.log" {
-                assert_eq!(result.unwrap().is_incremental, Some(true));
-            } else {
-                assert!(matches!(result, Err(CoreError::SourceUnstable(_))));
-                assert!(!output.exists() && !next_index.exists());
-                fs::remove_file(replacement).unwrap();
-            }
-        }
-        let stored: BackupIndex = serde_json::from_slice(&fs::read(next_index).unwrap()).unwrap();
-        assert_eq!(stored.entries.len(), 1);
-        assert_eq!(stored.entries[0].path, "data_ce/app_hk_db/000260.log");
-        let restored = root.join("restored");
+        let mut rotate = ChangeOnStage {
+            stage: "comparing",
+            change: Some(|| {
+                fs::remove_file(&old).unwrap();
+                fs::write(&replacement, b"next generation").unwrap();
+            }),
+        };
+        let result = backup(&source, Some(&index), &output, &next_index, &mut rotate).unwrap();
+        assert!(rotate.change.is_none());
+        assert_eq!(result.is_incremental, Some(true));
+        assert_eq!(result.files_count, Some(0));
+        assert!(!old.exists());
+        assert_eq!(fs::read(&replacement).unwrap(), b"next generation");
+        assert_eq!(fs::read(&index).unwrap(), baseline);
+        assert!(!root.join("inc.cbak.tmp").exists());
+
+        let stored: BackupIndex = serde_json::from_slice(&fs::read(&next_index).unwrap()).unwrap();
+        assert!(stored.entries.is_empty());
+        let restored = root.join("restored-incremental");
         let replay = restore_incremental_chain(
             &[
                 base.to_str().unwrap().to_owned(),
@@ -1703,16 +1787,41 @@ mod live_input_tests {
         .unwrap();
         assert_eq!(replay.deleted_applied, Some(1));
         assert!(!restored.join("data_ce/app_hk_db/000259.log").exists());
+        assert!(!restored.join("data_ce/app_hk_db/000260.log").exists());
+
+        let next_full = root.join("next-full.cbak");
+        let next_full_index = root.join("next-full.json");
+        let next = backup(
+            &source,
+            None,
+            &next_full,
+            &next_full_index,
+            &mut NoopProgressCallback,
+        )
+        .unwrap();
+        assert_eq!(next.files_count, Some(1));
+        let next_stored: BackupIndex =
+            serde_json::from_slice(&fs::read(next_full_index).unwrap()).unwrap();
+        assert_eq!(next_stored.entries.len(), 1);
+        assert_eq!(next_stored.entries[0].path, "data_ce/app_hk_db/000260.log");
+        let next_restored = root.join("restored-next");
+        restore_incremental_chain(
+            &[next_full.to_str().unwrap().to_owned()],
+            next_restored.to_str().unwrap(),
+            None,
+            "",
+            &mut NoopProgressCallback,
+        )
+        .unwrap();
         assert_eq!(
-            fs::read(restored.join("data_ce/app_hk_db/000260.log")).unwrap(),
+            fs::read(next_restored.join("data_ce/app_hk_db/000260.log")).unwrap(),
             b"next generation"
         );
     }
 
-    /// 模拟已满足旧索引快路径条件的文件在扫描结束时轮转，防止沿用旧摘要并误报未变更。
-    /// 临时文件回拨修改时间以避开两秒保护窗口，随后通过正常比较回调同步写入新版本。
+    /// 文件在扫描后改变时，快路径复核失败并读取当前内容，但只将扫描长度内的前缀写入索引与归档。
     #[test]
-    fn incremental_fast_path_rechecks_source_before_reusing_baseline() {
+    fn incremental_fast_path_rechecks_source_and_indexes_read_prefix() {
         let temp = tempdir().unwrap();
         let root = temp.path();
         let source = root.join("src");
@@ -1726,10 +1835,11 @@ mod live_input_tests {
             .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
             .unwrap();
         let base = root.join("base.json");
+        let base_archive = root.join("base.cbak");
         backup(
             &source,
             None,
-            &root.join("base.cbak"),
+            &base_archive,
             &base,
             &mut NoopProgressCallback,
         )
@@ -1739,21 +1849,33 @@ mod live_input_tests {
             change: Some(|| fs::write(&path, b"new log entry").unwrap()),
         };
         let index = root.join("inc.json");
-        let result = backup(
-            &source,
-            Some(&base),
-            &root.join("inc.cbak"),
-            &index,
-            &mut change,
-        )
-        .unwrap();
+        let inc_archive = root.join("inc.cbak");
+        let result = backup(&source, Some(&base), &inc_archive, &index, &mut change).unwrap();
         assert!(change.change.is_none());
         assert_eq!(result.files_count, Some(1));
         assert_eq!(result.skipped_files, Some(0));
         let stored: BackupIndex = serde_json::from_slice(&fs::read(index).unwrap()).unwrap();
+        assert_eq!(stored.entries.len(), 1);
+        assert_eq!(stored.entries[0].size, 3);
         assert_eq!(
             stored.entries[0].blake3,
-            blake3::hash(b"new log entry").to_hex().as_str()
+            blake3::hash(b"new").to_hex().as_str()
+        );
+        let restored = root.join("restored");
+        restore_incremental_chain(
+            &[
+                base_archive.to_str().unwrap().to_owned(),
+                inc_archive.to_str().unwrap().to_owned(),
+            ],
+            restored.to_str().unwrap(),
+            None,
+            "",
+            &mut NoopProgressCallback,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(restored.join("data_ce/app_hk_db/000259.log")).unwrap(),
+            b"new"
         );
     }
 }

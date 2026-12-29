@@ -402,17 +402,17 @@ class RootShellHelperTest {
     }
 
     /**
-     * 验证已由系统标记停止时先观察进程，避免重复强停唤起应用。进程复活和读取失败分别报告并拦截打包。
-     * @return 无返回值。同步检查命令与失败结果，断言失败由 JUnit 报告。
+     * 验证备份前只尽力停止目标应用，强停失败、进程复活或进程表读取失败都不会输出业务失败并拦截后续打包。
+     * @return 无返回值。同步检查生成脚本，断言失败由 JUnit 报告。
      */
     @Test
-    fun stopBeforeRootBackupChecksTargetProfileAndReportsFailure() {
+    fun stopBeforeRootBackupUsesBestEffortAndDoesNotBlockPacking() {
         val script = RootShellHelper.buildStopBeforeRootBackupScript(999, "com.tencent.mm")
         val stop = script.indexOf("am force-stop --user 999 'com.tencent.mm' >/dev/null 2>&1")
         val inspect = script.indexOf("ps -A -w -o UID,ARGS")
         val stoppedCheck = script.indexOf("dumpsys package 'com.tencent.mm'")
-        val response = script.indexOf("""@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止""")
-        assertTrue(inspect >= 0 && stoppedCheck > inspect && stop > stoppedCheck && response > stop)
+        val continueMarker = script.indexOf("# 强停只是最佳努力")
+        assertTrue(inspect >= 0 && stoppedCheck > inspect && stop > stoppedCheck && continueMarker > stop)
         assertTrue(script.contains("if (int(\$1 / 100000) != user) next"))
         assertTrue(script.contains("\$2 == pkg || index(\$2, pkg \":\") == 1"))
         assertTrue(script.contains("stat -c %u -- '/data/user/999/com.tencent.mm'"))
@@ -421,8 +421,10 @@ class RootShellHelperTest {
         assertTrue(script.contains("backup_app_idle && sleep 0.25 && backup_app_idle && sleep 0.25 && backup_app_idle"))
         assertTrue(script.contains("if [ \"\$stop_state\" = 1 ]; then"))
         assertTrue(script.contains("for attempt in 1 2 3; do"))
-        assertTrue(script.contains("应用强停后仍在运行或被系统重新拉起"))
-        assertTrue(script.indexOf("exit 0", startIndex = response) > response)
+        assertTrue(script.contains("am force-stop --user 999 'com.tencent.mm' >/dev/null 2>&1 || { stop_state=2; break; }"))
+        assertFalse(script.contains("@@RESULT:"))
+        assertFalse(script.contains("应用强停后仍在运行或被系统重新拉起"))
+        assertFalse(script.contains("exit 0"))
     }
 
     /** 验证直读目录探测只枚举元信息，防止在打包开始前再次强停已由用户手动停止的应用。 */

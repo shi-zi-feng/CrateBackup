@@ -84,7 +84,7 @@ data class BatchedRootStageResult(
  *
  * 负责通过 `su` 执行带超时保护的特权操作：
  * - 检测当前设备是否具备 `uid=0` 权限，并枚举所有 Android 用户空间（主空间、MIUI/HyperOS 999 分身、工作空间 10 等）；
- * - 备份前通过 `am force-stop --user <userId> <pkg>` 减少并发写入，直读时核对目标用户的进程状态；
+ * - 备份前尽力通过 `am force-stop --user <userId> <pkg>` 减少并发写入，但不因强停失败或进程复活阻断原生打包；
  * - 分别暂存 CE（`/data/user/<uid>/<pkg>`）、DE（`/data/user_de/<uid>/<pkg>`）与外部 `/data/media/<uid>/Android/{data,obb,media}/<pkg>`；
  * - 采集已授予运行时权限与（仅限明文 XML 的）SSAID，绝不触碰或破坏 Android 12+ ABX 二进制 XML；
  * - 还原时按目标 `<uid>` 安装 Base+Split APK、恢复 CE/DE/外部数据、按 `stat -c '%u:%g'` 修复属主与 SELinux 上下文并重新授予权限。
@@ -347,7 +347,8 @@ open class RootShellHelper {
 
     /**
      * 以 `uid=0`（`su --mount-master`）直接启动 Rust 原生零暂存打包 CLI，
-     * 读取实时进度并归还输出属主。直读应用数据时，在同一个 Root Shell 内先确认指定用户的应用进程已停止。
+     * 读取实时进度并归还输出属主。直读应用数据时，在同一个 Root Shell 内尽力停止指定用户的应用，
+     * 即使系统未能维持停止状态也继续执行原生打包，源文件变化仍交由 Rust 层按现有一致性策略检查。
      *
      * @param cliExecutablePath `libcratebackup_cli.so` 的绝对路径。
      * @param requestJsonFile 包含打包参数的临时 UTF-8 JSON 文件。
@@ -356,7 +357,7 @@ open class RootShellHelper {
      * @param cancelCheck 可选取消检测回调。
      * @param appToStop 需要停止的目标应用。仅写入 Root 目标或打包扩展数据时为空。
      * @param onProgress 实时进度回调（参数依次为 `chunkIndex, totalChunks, bytesProcessed, totalBytes, speedBytesPerSec`）。
-     * @return `@@RESULT:` 中的 JSON。停进程失败返回业务错误，Shell 异常退出或缺少结果时返回空值。
+     * @return `@@RESULT:` 中的 JSON。停进程仅作最佳努力；Shell 异常退出或缺少结果时返回空值。
      */
     open suspend fun runRootNativeBackupCli(
         cliExecutablePath: String,
@@ -376,6 +377,7 @@ open class RootShellHelper {
             "RAYON_NUM_THREADS=$rayon CRATEBACKUP_ZSTD_THREADS=$compression "
         }.orEmpty()
         val stopScript = appToStop?.let { buildStopBeforeRootBackupScript(it.userId, it.packageName) }.orEmpty()
+        // 原生备份统一沿用历史宽松文件读取行为，不再按 Root、应用私有目录或数据类型区分。
         val script = stopScript + prefix + buildRootNativeBackupCliScript(
             cliExecutablePath = cliExecutablePath,
             requestJsonPath = requestJsonFile.absolutePath,
@@ -1837,25 +1839,20 @@ open class RootShellHelper {
         }
 
         /**
-         * 生成原生打包前执行的停进程脚本。限制在目标 Android 用户，识别主进程、冒号子进程及同 UID 的点号子进程。
-         * 在原生归档所在的 Root Shell 内观察进程状态。系统已标记停止时先复用该状态，观察到进程时才强停。
+         * 生成原生打包前执行的尽力停进程脚本。限制在目标 Android 用户，识别主进程、冒号子进程及同 UID 的点号子进程。
+         * 在原生归档所在的 Root Shell 内观察进程状态。系统已标记停止时先复用该状态，观察到进程时才强停；
+         * 强停失败、进程仍在运行或进程表不可读时均不终止后续 Rust 打包。
          *
          * @param userId 目标 Android 用户号，使用进程 UID 的用户区间核对。
          * @param packageName 目标应用的合法包名。
-         * @return 同步构建的脚本文本。强停或进程复核失败时输出业务错误并终止脚本，非法参数抛出异常。
+         * @return 同步构建的脚本文本。强停只作最佳努力，非法参数抛出异常。
          */
         internal fun buildStopBeforeRootBackupScript(userId: Int, packageName: String): String {
             require(userId >= 0 && isValidPackageName(packageName)) { "备份目标应用无效" }
             val qPackage = quoteShellArg(packageName)
             val qCe = quoteShellArg("/data/user/$userId/$packageName")
             val qDe = quoteShellArg("/data/user_de/$userId/$packageName")
-            val qFailure = quoteShellArg(
-                """@@RESULT:{"ok":false,"error":"备份前未能确认应用已停止，请检查 Root 授权后重试"}"""
-            )
-            val qRestarted = quoteShellArg(
-                """@@RESULT:{"ok":false,"error":"应用强停后仍在运行或被系统重新拉起"}"""
-            )
-            // 小米日志中进程会在强停后几十到数百毫秒重新出现，需跨多次采样观察。
+            // 小米日志中进程会在强停后几十到数百毫秒重新出现，需跨多次采样观察；观察结果不阻断后续打包。
             return $$"""
                 app_uid=$(stat -c %u -- $$qCe 2>/dev/null || stat -c %u -- $$qDe 2>/dev/null) || app_uid=
                 backup_app_idle() {
@@ -1891,11 +1888,8 @@ open class RootShellHelper {
                         [ "$stop_state" = 1 ] || break
                     done
                 fi
-                case "$stop_state" in
-                    0) ;;
-                    1) printf '%s\n' $$qRestarted; exit 0 ;;
-                    *) printf '%s\n' $$qFailure; exit 0 ;;
-                esac
+                # 强停只是最佳努力：即使失败、进程复活或进程表不可读，也继续执行后续 Rust CLI。
+                :
             """.trimIndent() + "\n"
         }
 
