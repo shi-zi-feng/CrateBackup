@@ -1,6 +1,5 @@
 package io.cratebackup.app.ui.screens
 
-import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -79,7 +78,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -144,14 +142,14 @@ private data class StageBackupQueueEntry(
 /**
  * 专属 2.5D 打包动画舞台界面（解耦生产-消费连续编排版，完整支持应用与扩展数据）。
  *
- * [BackupStageCanvas] 根据任务快照独立推进视觉队列，展示图标或模糊缩略图切片、体素装箱、封箱盖章和发运。
- * 视觉快车道按应用估算体积分组，后端并发快照只用于判断该车道内项目的活跃状态。
+ * 后端 Rust 以 100% 满速无休眠运行，前端舞台通过 [BackupStageCanvas] 连续动态倍速（1.0x..2.6x）
+ * 逐一演示每个应用及扩展数据项的「真实 4×4 图标/模糊缩略图切片 -> 厚实 4×4×4 卡通亚克力立方体 -> 跃入纸箱 -> 封箱盖章 -> 发运」：
  * - 顶部横向轮播展示本次选中的应用队列与展开后的扩展数据队列，自动跟随视觉活跃项平滑滚动并扫描激光。
  * - 相册照片/视频在开启模糊缩略图开关时轮换展示隐私模糊缩略图（视频叠加播放角标），非媒体或关闭开关时展示专属矢量卡通图标与配色底板。
  * - 当后端已完成全部打包而动画仍在收尾播放时，在舞台右下角呈现「后台已全部完成 · 跳过动画」悬浮胶囊。
  * - 底部展示真实速率、已处理/总字节数与压缩结果汇总。
  *
- * @param uiState 批次所需的选择、进度与设置快照；页面随 Compose 生命周期消费状态，缩略图不可用时使用默认色阵。
+ * @param uiState 全局 UI 状态快照。
  * @param onCancelBackup 取消正在进行的打包任务回调。
  * @param onFinishGoHome 打包结束或用户返回首页回调。
  * @param onFinishOpenVault 打包结束后前往纸箱仓库查看归档回调。
@@ -289,13 +287,6 @@ fun BackupProgressStageScreen(
         }
     }
 
-    // 上游非主线调度键也可能包含大应用，只将本地视觉快车道中的活跃键交给舞台。
-    val liveFastLaneKeys = remember(choreographyItems, uiState.activeBackupFastTrackKeys) {
-        choreographyItems.asSequence()
-            .filter { it.isFastLane && it.key in uiState.activeBackupFastTrackKeys }
-            .map { it.key }
-            .toSet()
-    }
     val isEngineFinished = !active.isRunning && (
         active.stage == BackupStage.COMPLETED ||
             active.stage == BackupStage.FAILED ||
@@ -468,7 +459,7 @@ fun BackupProgressStageScreen(
                     val isFailed = entry.key in active.failedPackages
                     val isPrimaryCurrent = !isVisuallyFinished && highlightKey == entry.key
                     val isFastTrackActive = !isVisuallyFinished && !isDone && !isFailed &&
-                        entry.key in liveFastLaneKeys
+                        entry.key in uiState.activeBackupFastTrackKeys
                     val isCurrent = isPrimaryCurrent || isFastTrackActive
 
                     StageQueueAppCard(
@@ -497,7 +488,7 @@ fun BackupProgressStageScreen(
                 failedKeys = active.failedPackages.keys,
                 liveChunkIndex = active.chunkIndex,
                 liveActiveKey = uiState.activeBackupMainKey ?: active.currentApp?.appKey,
-                liveActiveFastKeys = liveFastLaneKeys,
+                liveActiveFastKeys = uiState.activeBackupFastTrackKeys,
                 isEngineFinished = isEngineFinished,
                 skipAnimation = skipAnimation,
                 statusMessage = active.statusMessage,
@@ -881,22 +872,18 @@ private fun StageQueueAppCard(
  *
  * @param frames 后端注入的扩展数据视觉帧列表。
  * @param showThumbnails 用户是否开启了「动画显示模糊照片缩略图」开关。
- * @param bitmapCache 可选的 `Bitmap -> ImageBitmap` 复用缓存，避免重复包装未变更的模糊缩略图。
  * @return 可安全复用的舞台视觉帧列表。
  */
 internal fun convertExtendedVisualFrames(
     frames: List<ExtendedVisualFrame>?,
-    showThumbnails: Boolean,
-    bitmapCache: MutableMap<Bitmap, ImageBitmap>? = null
+    showThumbnails: Boolean
 ): List<ChoreographyVisualFrame> {
     if (frames.isNullOrEmpty()) return emptyList()
     return frames.map { frame ->
         val safeImageBitmap = if (showThumbnails) {
             val raw = frame.blurredBitmap
             if (raw != null && !raw.isRecycled) {
-                bitmapCache?.get(raw) ?: runCatching { raw.asImageBitmap() }.getOrNull()?.also { converted ->
-                    bitmapCache?.put(raw, converted)
-                }
+                runCatching { raw.asImageBitmap() }.getOrNull()
             } else {
                 null
             }

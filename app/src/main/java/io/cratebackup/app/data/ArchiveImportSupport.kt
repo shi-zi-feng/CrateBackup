@@ -33,14 +33,12 @@ internal object ArchiveImportSupport {
      * 根据归档文件与原生校验结果生成可持久化的目录记录。
      * 若清单包含批次字段则沿用原批次以恢复跨设备归组，并从扩展归档的保留标记恢复照片、视频等数据类型。
      * 旧清单继续按单个归档建立导入批次。
-     * 方法会读取文件属性但不修改文件；只有完整校验通过或明确的口令认证失败才允许登记。
-     * 认证失败、存在错误信息、仅含摘要而未通过完整校验或加密归档未能解密清单时，
-     * 均沿用 [VerifyState.UNKNOWN] 表示待校验，绝不误标为已校验完好。
+     * 方法会读取文件属性但不修改文件；只有校验成功或明确的口令认证失败才允许登记。
      *
      * @param file 待导入的归档文件。
      * @param verification 原生归档校验结果。
      * @param rootFileSize 由 Root 枚举并校验的普通文件大小，普通应用可能无法读取其属性。
-     * @return 可登记的记录；非 `.cbak` 文件或读取/格式校验失败时返回 `null`。
+     * @return 可登记的记录；非 `.cbak` 文件或其他校验失败时返回 `null`。
      */
     fun createRecord(file: File, verification: NativeVerifyArchiveResult, rootFileSize: Long? = null): ArchiveRecord? {
         if ((rootFileSize == null && !file.isFile) || !file.extension.equals("cbak", ignoreCase = true)) return null
@@ -77,16 +75,8 @@ internal object ArchiveImportSupport {
             ?: "import_$stableId"
         val sessionLabel = manifest?.sessionLabel?.takeIf { it.isNotBlank() }
             ?: "导入归档 · ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(createdAt))}"
-        val authFailure = isAuthenticationFailure(verification.error)
+        val authFailure = verification.error?.contains("Authentication failed", ignoreCase = true) == true
         if ((!verification.ok || !verification.valid) && !authFailure) return null
-
-        val encrypted = manifest?.encrypted ?: (verification.encrypted || authFailure)
-        val verifiedState = resolveImportedVerifyState(
-            verification = verification,
-            manifest = manifest,
-            encrypted = encrypted,
-            authFailure = authFailure
-        )
 
         return ArchiveRecord(
             id = id,
@@ -97,10 +87,10 @@ internal object ArchiveImportSupport {
             archivePath = canonicalPath,
             archiveSizeBytes = rootFileSize ?: file.length(),
             blake3Hash = verification.actualBlake3,
-            encrypted = encrypted,
+            encrypted = manifest?.encrypted ?: (verification.encrypted || authFailure),
             createdAtEpochMs = createdAt,
             compressionLevel = manifest?.compressionLevel ?: CompressionLevel.BALANCED,
-            verifiedState = verifiedState,
+            verifiedState = if (verification.ok && verification.valid) VerifyState.VALID else VerifyState.UNKNOWN,
             userId = manifest?.userId ?: filename?.userId ?: 0,
             userLabel = userLabel,
             isSystemApp = manifest?.isSystemApp ?: false,
@@ -112,45 +102,6 @@ internal object ArchiveImportSupport {
             isExtendedData = extendedDataType != null,
             extendedDataType = extendedDataType
         )
-    }
-
-    /**
-     * 判断原生校验错误文本是否表示加密口令认证失败。
-     *
-     * @param error 原生校验器返回的可选错误说明。
-     * @return 命中认证失败特征时返回 `true`。
-     */
-    internal fun isAuthenticationFailure(error: String?): Boolean {
-        if (error.isNullOrBlank()) return false
-        return error.contains("Authentication failed", ignoreCase = true) ||
-            error.contains("认证失败", ignoreCase = true) ||
-            error.contains("认证未通过", ignoreCase = true)
-    }
-
-    /**
-     * 依据原生校验结果与清单解密情况判定导入记录的初始校验状态。
-     *
-     * 仅在校验完整通过、无错误文本，且加密归档已成功解出清单时才记为 [VerifyState.VALID]；
-     * 其余场景（认证失败、仅有外层摘要、读取或跳过异常）一律返回 [VerifyState.UNKNOWN] 表示待校验。
-     *
-     * @param verification 原生归档校验结果。
-     * @param manifest 解析得到的归档清单，未解出时为 `null`。
-     * @param encrypted 归档是否标记为加密包。
-     * @param authFailure 本次校验是否发生口令认证失败。
-     * @return 可安全持久化的 [VerifyState]。
-     */
-    internal fun resolveImportedVerifyState(
-        verification: NativeVerifyArchiveResult,
-        manifest: ArchiveManifest?,
-        encrypted: Boolean,
-        authFailure: Boolean
-    ): VerifyState {
-        val fullyVerified = verification.ok &&
-            verification.valid &&
-            !authFailure &&
-            verification.error.isNullOrBlank() &&
-            (!encrypted || manifest != null)
-        return if (fullyVerified) VerifyState.VALID else VerifyState.UNKNOWN
     }
 
     /**
@@ -318,15 +269,13 @@ internal object ArchiveImportSupport {
     /**
      * 将校验状态映射为可比较的优先级分值。
      *
-     * 瞬时态 `VERIFYING` 优先级低于稳定的 `UNKNOWN`，避免残留校验中记录在去重时压过正常待校验记录。
-     *
      * @param state 归档校验状态。
      * @return 数值越大表示状态越可靠。
      */
     private fun verifyStateRank(state: VerifyState): Int = when (state) {
         VerifyState.VALID -> 3
-        VerifyState.UNKNOWN -> 2
-        VerifyState.VERIFYING -> 1
+        VerifyState.VERIFYING -> 2
+        VerifyState.UNKNOWN -> 1
         VerifyState.CORRUPTED -> 0
     }
 

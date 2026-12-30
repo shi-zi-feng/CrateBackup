@@ -1,12 +1,11 @@
 package io.cratebackup.app
 
-import android.content.ContextWrapper
 import io.cratebackup.app.data.AppIconPaletteExtractor
 import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.BatchedRootStageResult
 import io.cratebackup.app.data.ExternalStageResult
-import io.cratebackup.app.data.RestoreBatchScheduler
+import io.cratebackup.app.data.RestoreOutcome
 import io.cratebackup.app.data.RootShellHelper
 import io.cratebackup.app.data.ShellCommandResult
 import io.cratebackup.app.data.StagePacingConfig
@@ -15,6 +14,7 @@ import io.cratebackup.app.domain.AppCategory
 import io.cratebackup.app.domain.AppItem
 import io.cratebackup.app.domain.AppSortField
 import io.cratebackup.app.domain.ArchiveManifest
+import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.domain.BackupStage
@@ -33,7 +33,6 @@ import io.cratebackup.app.viewmodel.CrateBackupUiState
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
 import java.io.File
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -219,7 +218,7 @@ class BackupPipelineAndPaletteTest {
         )
         assertTrue(restoreOutcome.message, restoreOutcome.success)
         assertEquals(1, fakeRoot.apkInstallCalls)
-        assertTrue(fakeRoot.committedCeDeUsers.contains(999 to "com.miui.notes"))
+        assertTrue(fakeRoot.restoredCeDeUsers.contains(999 to "com.miui.notes"))
         assertEquals(listOf("android.permission.POST_NOTIFICATIONS"), fakeRoot.regrantedPermissions)
     }
 
@@ -269,7 +268,7 @@ class BackupPipelineAndPaletteTest {
     }
 
     /**
-     * 验证校验与非 Root 单项及批量恢复。两条入口都应定位解包后的 APK 并移交系统安装器，避免批量路径误用 Root。
+     * 验证校验与非 Root 还原流程：归档解包后能正确定位 `base.apk` 并调用系统安装器回调。
      */
     @Test
     fun verifyAndNonRootRestore_launchesInstallerWithUnpackedApk() = runTest {
@@ -325,29 +324,7 @@ class BackupPipelineAndPaletteTest {
             onProgress = { _, _ -> }
         )
         assertTrue(restoreOutcome.success)
-        assertTrue(restoreOutcome.awaitingInstaller)
         assertNotNull(launchedApk)
-        assertEquals("base.apk", launchedApk?.name)
-
-        val context = object : ContextWrapper(null) {
-            /** 为调度器提供临时卷路径，使测试不访问设备缓存目录。 */
-            override fun getCacheDir(): File = workCache
-        }
-        launchedApk = null
-        val results = mutableListOf<Pair<String, Boolean>>()
-        repo.restoreBatch(
-            scheduler = RestoreBatchScheduler(context, BackupSettings(backupDirPath = outputDir.absolutePath)),
-            archives = listOf(record),
-            activeMode = BackupMode.NON_ROOT,
-            passphrase = null,
-            cancelFlag = cancelFlag,
-            stop = CompletableDeferred(),
-            fileRestoreTarget = null,
-            onMedia = { _, _ -> },
-            onProgress = { _, _, _ -> },
-            onResult = { archive, result -> results.add(archive.id to (result.success && result.awaitingInstaller)) }
-        )
-        assertEquals(listOf(record.id to true), results)
         assertEquals("base.apk", launchedApk?.name)
     }
 
@@ -571,7 +548,7 @@ class BackupPipelineAndPaletteTest {
         )
         assertTrue(restoreRes.message, restoreRes.success)
         assertEquals(0, fakeRoot.apkInstallCalls)
-        assertTrue(fakeRoot.committedCeDeUsers.contains(0 to "com.demo.scope"))
+        assertTrue(fakeRoot.restoredCeDeUsers.contains(0 to "com.demo.scope"))
 
         // 2. 仅本体备份
         val stagedCountBefore = fakeRoot.batchedStagedUsers.size
@@ -800,6 +777,89 @@ class BackupPipelineAndPaletteTest {
     }
 
     /**
+     * 验证旧清单多报 DE、外置目录及 APK 时，实际解出的 CE 仍通过事务提交，避免遗漏可用的私有数据。
+     */
+    @Test
+    fun rootRestore_keepsAvailableCeWhenOtherDeclaredEntriesAreAbsent() = runTest {
+        val (outcome, shell) = restorePartialRootPayload("data_ce/shared_prefs/settings.xml")
+        assertTrue(outcome.message, outcome.success)
+        assertEquals(0, shell.apkInstallCalls)
+        assertEquals(listOf("recover", "apply", "commit"), shell.transactionActions)
+        assertEquals(listOf(0 to "com.example.partial"), shell.restoredCeDeUsers)
+        assertEquals(setOf("ce"), shell.committedPartitions)
+    }
+
+    /**
+     * 验证旧清单多报数据分区及拆分 APK 时，仍安装实际存在的本体，防止缺少可选条目拦截安装。
+     */
+    @Test
+    fun rootRestore_installsAvailableApkWhenDeclaredDataAndSplitAreAbsent() = runTest {
+        val (outcome, shell) = restorePartialRootPayload("apks/base.apk")
+        assertTrue(outcome.message, outcome.success)
+        assertEquals(1, shell.apkInstallCalls)
+        assertEquals(listOf("base.apk"), shell.installedApkNames)
+        assertEquals(listOf("recover"), shell.transactionActions)
+        assertTrue(shell.restoredCeDeUsers.isEmpty())
+    }
+
+    /**
+     * 验证只有清单而没有 APK 或应用数据的归档在接触目标应用前失败，防止误报恢复成功。
+     */
+    @Test
+    fun rootRestore_rejectsManifestWithoutPayloadBeforeTouchingApplication() = runTest {
+        val (outcome, shell) = restorePartialRootPayload()
+        assertFalse(outcome.success)
+        assertEquals("归档中没有可恢复的 APK 或应用数据", outcome.message)
+        assertEquals(0, shell.apkInstallCalls)
+        assertTrue(shell.transactionActions.isEmpty())
+    }
+
+    /**
+     * 通过真实恢复入口模拟旧清单与解包结果的差异。校验与解包返回相同应用身份，文件仅写入测试临时目录。
+     *
+     * @param entries 本次模拟实际解出的相对文件路径，空列表表示仅有清单。
+     * @return 挂起等待恢复完成后返回结果及该用例独占的 Root 替身，供断言安装和事务行为。
+     */
+    private suspend fun restorePartialRootPayload(vararg entries: String): Pair<RestoreOutcome, FakeRootShellHelper> {
+        val archive = tempFolder.newFile("partial.cbak").apply { writeBytes(ByteArray(32)) }
+        val manifest = ArchiveManifest(
+            packageName = "com.example.partial",
+            appName = "部分归档",
+            versionName = "1.0",
+            versionCode = 1L,
+            backupMode = BackupMode.ROOT,
+            compressionLevel = CompressionLevel.BALANCED,
+            encrypted = false,
+            createdAtEpochMs = 1000L,
+            apkEntryNames = listOf("base.apk", "split_config.apk"),
+            includesPrivateData = true,
+            includesDeviceEncryptedData = true,
+            includesExternalData = true
+        )
+        val record = ArchiveRecord(
+            id = "partial",
+            packageName = manifest.packageName,
+            appName = manifest.appName,
+            versionName = manifest.versionName,
+            backupMode = manifest.backupMode,
+            archivePath = archive.absolutePath,
+            archiveSizeBytes = archive.length(),
+            blake3Hash = "blake3_fake_hash_001",
+            encrypted = manifest.encrypted,
+            createdAtEpochMs = manifest.createdAtEpochMs,
+            compressionLevel = manifest.compressionLevel
+        )
+        val shell = FakeRootShellHelper()
+        val repo = BackupPipelineRepository(
+            workCacheDir = tempFolder.newFolder("work_partial"),
+            nativeEngine = FakeBackupNativeEngine(entries.toList()).apply { lastManifestJson = manifest.toJsonString() },
+            rootShellHelper = shell,
+            catalogStore = ArchiveCatalogStore(File(tempFolder.root, "catalog_partial.json"))
+        )
+        return repo.restoreArchive(record, BackupMode.ROOT, passphrase = null) { _, _ -> } to shell
+    }
+
+    /**
      * 验证 CDC 去重仓目录解析严格要求祖父目录名等于 `cdc_vault`，且还原异常路径会拒绝非法路径而不触碰 Root 复制。
      *
      * 回归风险：防止篡改的快照路径将任意系统或用户目录当作去重仓复制。
@@ -905,14 +965,17 @@ class BackupPipelineAndPaletteTest {
         }
 
         assertTrue("restoreArchive 必须向上重抛 CancellationException", caughtCancellation)
-        assertEquals(listOf("recover", "apply", "recover"), fakeRoot.restoreActions)
+        assertEquals(listOf("recover", "apply", "recover"), fakeRoot.transactionActions)
         assertTrue("取消后必须清理还原临时目录与取消标记", workCache.listFiles().orEmpty().isEmpty())
     }
 
     /**
-     * 用于 JVM 单元测试的纯内存/文件替身原生引擎实现。
+     * 每个 JVM 用例独占一个替身原生引擎，使用临时目录模拟解包，允许实际文件和清单声明分别设置。
+     * @property restoreEntries 测试指定的相对文件路径，默认模拟含本体和 CE、DE 数据的归档。
      */
-    private class FakeBackupNativeEngine : BackupNativeEngine {
+    private class FakeBackupNativeEngine(
+        private val restoreEntries: List<String> = listOf("apks/base.apk", "data_ce/state", "data_de/state")
+    ) : BackupNativeEngine {
 
         /**
          * 记录最近一次打包传入的归档条目名称列表，便于断言 CE/DE/meta 是否被采集。
@@ -1017,7 +1080,13 @@ class BackupPipelineAndPaletteTest {
         }
 
         /**
-         * 模拟解包并在目标目录下生成 `apks/base.apk`、`data_ce`、`data_de` 与 `manifest.json`。
+         * 在调用线程写出指定文件与清单，文件异常直接交给测试。进度回调在全部写入后同步触发。
+         * @param archivePath 模拟归档路径，内容由夹具提供。
+         * @param targetDir 测试独占的解包目标目录。
+         * @param passphrase 可选口令，替身不解密。
+         * @param cancelFlagPath 取消标志路径，取消由事务替身模拟。
+         * @param callback 接收模拟完成进度。
+         * @return 包含清单和实际模拟文件数量的成功结果。
          */
         override fun restoreBackup(
             archivePath: String,
@@ -1026,10 +1095,11 @@ class BackupPipelineAndPaletteTest {
             cancelFlagPath: String,
             callback: BackupProgressCallback
         ): NativeRestoreBackupResult {
-            val apksDir = File(targetDir, "apks").apply { mkdirs() }
-            File(apksDir, "base.apk").writeBytes(ByteArray(32))
-            File(targetDir, "data_ce").apply { mkdirs() }
-            File(targetDir, "data_de").apply { mkdirs() }
+            restoreEntries.forEach { entry ->
+                val file = File(targetDir, entry)
+                file.parentFile?.mkdirs()
+                file.writeBytes(ByteArray(32))
+            }
             val manifest = lastManifestJson ?: ArchiveManifest(
                 packageName = "io.restore.app",
                 appName = "还原测试",
@@ -1043,11 +1113,12 @@ class BackupPipelineAndPaletteTest {
                 includesPrivateData = false
             ).toJsonString()
             File(targetDir, "manifest.json").writeText(manifest, Charsets.UTF_8)
-            callback.onProgress(64, 64, 32L, 32L, 1024L)
+            val payloadBytes = 32L * restoreEntries.size
+            callback.onProgress(64, 64, payloadBytes, payloadBytes, 1024L)
             return NativeRestoreBackupResult(
                 ok = true,
-                filesRestored = 3,
-                bytesRestored = 64L,
+                filesRestored = restoreEntries.size,
+                bytesRestored = payloadBytes,
                 manifestJson = manifest,
                 elapsedMs = 10L
             )
@@ -1058,6 +1129,7 @@ class BackupPipelineAndPaletteTest {
      * 用于验证 Root 多用户备份与系统应用还原容错的替身 [RootShellHelper]。
      *
      * @property failApkInstall 是否模拟系统应用 `pm install` 失败。
+     * @property throwCancelOnRestore 是否在事务应用阶段抛出取消异常，验证回滚和临时目录清理。
      */
     private class FakeRootShellHelper(
         private val failApkInstall: Boolean = false,
@@ -1069,14 +1141,17 @@ class BackupPipelineAndPaletteTest {
          */
         val batchedStagedUsers = mutableListOf<Pair<Int, String>>()
 
-        /** 记录数据恢复事务的阶段序列，便于确认取消后执行回滚。 */
-        val restoreActions = mutableListOf<String>()
+        /** 记录通过事务提交 CE 或 DE 数据的用户和应用标识。 */
+        val restoredCeDeUsers = mutableListOf<Pair<Int, String>>()
 
-        /** 记录已提交 CE 和 DE 的用户与应用标识，用于确认两个分区均通过同一事务恢复。 */
-        val committedCeDeUsers = mutableListOf<Pair<Int, String>>()
+        /** 记录本用例内恢复事务调用顺序。该替身由单项恢复用例独占。 */
+        val transactionActions = mutableListOf<String>()
 
-        /** 暂存本次应用阶段声明的分区，提交时才追加到已恢复记录。 */
-        private var preparedCeDe: Pair<Int, String>? = null
+        /** 保存已应用但尚未提交的分区，回滚时清除，对应设备的事务暂存。 */
+        private val pendingPartitions = mutableMapOf<Pair<Int, String>, Set<String>>()
+
+        /** 保存已提交的分区名，用于断言只恢复实际解出的内容。 */
+        val committedPartitions = mutableSetOf<String>()
 
         /**
          * 记录已重新授予的运行时权限列表。
@@ -1114,8 +1189,19 @@ class BackupPipelineAndPaletteTest {
          */
         var apkInstallCalls: Int = 0
 
+        /** 记录交给包管理器的实际文件名，用于确认缺少拆分包时仅提交存在的 APK。 */
+        var installedApkNames: List<String> = emptyList()
+            private set
+
+        /**
+         * 记录测试提交的安装请求，并模拟系统应用拒绝降级或正常安装。
+         * @param userId 本次安装的 Android 用户。
+         * @param apkFiles 实际解包并选中安装的 APK 文件。
+         * @return 按夹具设置返回命令结果，不启动真实进程。
+         */
         override suspend fun installApksAsRoot(userId: Int, apkFiles: List<File>): ShellCommandResult {
             apkInstallCalls++
+            installedApkNames = apkFiles.map { it.name }
             return if (failApkInstall) {
                 ShellCommandResult(1, "", "INSTALL_FAILED_VERSION_DOWNGRADE")
             } else {
@@ -1124,21 +1210,12 @@ class BackupPipelineAndPaletteTest {
         }
 
         /**
-         * 复用测试命令执行器处理不带取消回调的事务提交与恢复阶段。
-         * @param command 生产代码生成的完整事务脚本。
-         * @param timeoutMs 命令超时值。
-         * @return 模拟的退出状态。
-         */
-        override suspend fun execSu(command: String, timeoutMs: Long): ShellCommandResult =
-            execSu(command, timeoutMs, cancelCheck = null, onStdoutLine = null)
-
-        /**
-         * 在测试进程记录真实事务请求，确认 CE、DE 两个分区由同一个事务提交。
-         * @param command 应用生成的 Root 事务脚本。
-         * @param timeoutMs 执行阶段超时值。
-         * @param cancelCheck 调用方传入的许可撤销检测。
-         * @param onStdoutLine 测试不发送子进程输出。
-         * @return 事务阶段模拟结果；按夹具配置在应用阶段抛出协程取消异常。
+         * 模拟同一次恢复的事务准备、提交和回滚，在调用线程更新测试内存状态。
+         * @param command 事务层生成的 Root 命令，未知命令直接导致测试失败。
+         * @param timeoutMs 命令超时预算，替身不等待真实进程。
+         * @param cancelCheck 应用阶段用于检查取消的回调，替身可在应用阶段主动抛出取消异常。
+         * @param onStdoutLine 输出回调，替身直接返回命令结果。
+         * @return 已模拟完成阶段的成功命令结果。
          */
         override suspend fun execSu(
             command: String,
@@ -1146,20 +1223,33 @@ class BackupPipelineAndPaletteTest {
             cancelCheck: (() -> Boolean)?,
             onStdoutLine: ((String) -> Unit)?
         ): ShellCommandResult {
-            val action = Regex("(?m)^[ \t]*action=(recover|apply|commit)$").find(command)?.groupValues?.get(1)
-                ?: return ShellCommandResult(1, "", "未识别的恢复事务")
-            restoreActions.add(action)
+            // 仅拦截事务脚本。其他测试用 Root 命令由旧夹具视为成功，避免 JVM 测试触碰真实 su。
+            if (!command.contains("action=")) return ShellCommandResult(0, "", "")
+            val lines = command.lines().map { it.trim() }
+            assertEquals("未预期的 Root 命令", "umask 077", lines.firstOrNull()?.trim())
+            val userId = lines.single { it.startsWith("user=") }.substringAfter('=').toInt()
+            val packageName = lines.single { it.startsWith("pkg=") }.substringAfter('=').trim('\'')
+            val action = lines.single { it.startsWith("action=") }.substringAfter('=')
+            val target = userId to packageName
+            transactionActions.add(action)
             when (action) {
+                "recover" -> pendingPartitions.remove(target)
                 "apply" -> {
-                    if (throwCancelOnRestore) throw CancellationException("模拟还原过程中协程取消")
-                    assertTrue(command.contains("prepare ce "))
-                    assertTrue(command.contains("prepare de "))
-                    val userId = requireNotNull(Regex("(?m)^[ \t]*user=(\\d+)$").find(command)).groupValues[1].toInt()
-                    val packageName = requireNotNull(Regex("(?m)^[ \t]*pkg='([^']+)'$").find(command)).groupValues[1]
-                    preparedCeDe = userId to packageName
+                    val partitions = lines.filter { it.startsWith("prepare ") }
+                        .map { it.substringAfter(' ').substringBefore(' ') }
+                        .toSet()
+                    assertTrue("事务必须暂存受支持的分区", partitions.isNotEmpty())
+                    assertTrue(setOf("ce", "de", "data", "obb", "media").containsAll(partitions))
+                    assertNull("同一应用不得有尚未提交的事务", pendingPartitions.put(target, partitions))
+                    if (throwCancelOnRestore) throw CancellationException("模拟应用数据切换时取消")
                 }
-                "commit" -> committedCeDeUsers.add(requireNotNull(preparedCeDe))
-                "recover" -> preparedCeDe = null
+                "commit" -> {
+                    val partitions = pendingPartitions.remove(target)
+                        ?: throw AssertionError("提交前必须先暂存应用数据")
+                    committedPartitions.addAll(partitions)
+                    if ("ce" in partitions || "de" in partitions) restoredCeDeUsers.add(target)
+                }
+                else -> throw AssertionError("未预期的恢复事务阶段")
             }
             return ShellCommandResult(0, "", "")
         }

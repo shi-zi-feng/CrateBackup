@@ -52,9 +52,7 @@ object BackupFailureDetails {
     }
 
     /**
-     * 根据脱敏后的失败原因关键词推断面向用户的排查建议。纯文本分类，无磁盘访问。
-     * 已发现的备份源发生变化时给出单独说明，避免把活跃应用的文件变化归为应用卸载。
-     * 系统在强停后拉起应用时提示从系统应用信息页面手动停止。
+     * 根据脱敏后的失败原因关键词推断面向用户的可能原因与排查建议。
      *
      * @param reason 已脱敏或原始的失败原因文本。
      * @return 可直接展示在 UI 与明细报告中的排查建议。
@@ -68,10 +66,6 @@ object BackupFailureDetails {
                 "可能未授予 Root、Shizuku 或目录访问权限，请检查授权。"
             value.contains("password") || value.contains("passphrase") || value.contains("口令") || value.contains("decrypt") ->
                 "加密口令不正确或当前加密设置不可用，请检查口令。"
-            value.contains("应用强停后仍在运行或被系统重新拉起") ->
-                "请在系统的应用信息中点「强行停止」，然后直接返回 CrateBackup 重试。"
-            value.contains("备份期间源文件发生变化") || value.contains("file changed between scan and pack") ->
-                "应用在备份期间仍在写入或轮换文件，未能读取到稳定的数据。若应用被系统拉起，可手动强行停止后重试。"
             value.contains("not found") || value.contains("no such file") || value.contains("未能采集") || value.contains("不存在") ->
                 "应用可能已卸载、数据目录不可读，或本次未选择可访问的备份内容。"
             value.contains("timeout") || value.contains("超时") ->

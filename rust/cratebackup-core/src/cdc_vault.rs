@@ -18,9 +18,8 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{
-    atomic_replace_file, is_ignorable_ephemeral_or_cache_path, is_lenient_source_path,
-    sanitize_relative_path, verify_file_unchanged_after_read, with_rescanned_plan, BackupFilterOptions,
-    FileSnapshotIdentity, PlannedEntry, COPY_BUF_SIZE,
+    atomic_replace_file, plan_backup_entries_with_options, sanitize_relative_path,
+    BackupFilterOptions, COPY_BUF_SIZE,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::fs_safe::{
@@ -347,10 +346,8 @@ pub fn cdc_create_snapshot(
 
 /// 创建基于 FastCDC 块级去重的备份快照（支持扩展名白名单、排除目录与归档前缀过滤）。
 ///
-/// 仅对明确可忽略的缓存/瞬时文件在打开前遇到 `NotFound` 时允许跳过；
-/// 应用私有数据尽力路径允许跳过临时不可读文件并按有限长度创建块快照，其他路径仍在变化时重扫一次。
-/// 权限、仓库写入或取消错误直接返回。
-/// 输入路径与归档名一一对应，压缩和进度回调在调用线程执行。成功返回已发布快照的信息。
+/// 容忍扫描后瞬时消失（`NotFound`）或无权读取（`PermissionDenied`）的临时文件，
+/// 对其他 I/O 错误携带脱敏后的归档相对路径向上返回。
 #[allow(clippy::too_many_arguments)]
 pub fn cdc_create_snapshot_with_options(
     vault_dir: &str,
@@ -385,39 +382,12 @@ pub fn cdc_create_snapshot_with_options(
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    with_rescanned_plan(
-        source_paths,
-        archive_entries,
-        filter,
-        &cancel_checker,
-        |planned| {
-            write_cdc_snapshot(
-                planned,
-                vault_root,
-                manifest_json,
-                compression_level,
-                cancel_checker.clone(),
-                callback,
-            )
-        },
-    )
-}
-
-/// 将一次扫描计划流式写入指定仓库，使用给定压缩级别、清单、取消标志与进度回调。
-/// 调用方在整个尝试期间持有仓库读锁。所有文件复核成功才提交快照并返回统计；
-/// 失败时已发布的完整块可被并发快照复用，后续 GC 按已提交快照回收孤块。
-fn write_cdc_snapshot(
-    planned: &[PlannedEntry],
-    vault_root: &Path,
-    manifest_json: &str,
-    compression_level: i32,
-    cancel_checker: CancelChecker,
-    callback: &mut dyn ProgressCallback,
-) -> CoreResult<CdcCreateResult> {
-    let estimated_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
+    let planned =
+        plan_backup_entries_with_options(source_paths, archive_entries, filter, &cancel_checker)?;
+    let total_logical_bytes: u64 = planned.iter().map(|e| e.size).sum();
     let zstd_level = compression_level.clamp(1, 19);
 
-    let mut tracker = ProgressTracker::new(estimated_logical_bytes, cancel_checker, callback);
+    let mut tracker = ProgressTracker::new(total_logical_bytes, cancel_checker, callback);
     let mut file_records: Vec<CdcFileRecord> = Vec::with_capacity(planned.len());
     let mut new_chunk_bytes: u64 = 0;
     let mut dedup_saved_bytes: u64 = 0;
@@ -431,7 +401,7 @@ fn write_cdc_snapshot(
         tracker.check_cancelled()?;
         if entry.is_dir {
             file_records.push(CdcFileRecord {
-                path: entry.archive_path.clone(),
+                path: entry.archive_path,
                 size: 0,
                 mtime_secs: 0,
                 is_dir: true,
@@ -440,146 +410,93 @@ fn write_cdc_snapshot(
             continue;
         }
 
-        let expected_identity = entry.snapshot_identity();
         let mtime_secs = entry.mtime_secs;
-        let relaxed = is_lenient_source_path(&entry.archive_path);
         let file = match File::open(&entry.source_path) {
             Ok(f) => f,
             Err(e)
-                if relaxed
-                    && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-            {
-                tracker.advance(entry.size)?;
-                continue;
-            }
-            Err(e)
                 if e.kind() == io::ErrorKind::NotFound
-                    && is_ignorable_ephemeral_or_cache_path(&entry.archive_path) =>
+                    || e.kind() == io::ErrorKind::PermissionDenied =>
             {
                 tracker.advance(entry.size)?;
                 continue;
             }
-            Err(e) => return Err(CoreError::observed_source_io(&entry.archive_path, e)),
+            Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
         };
-        let meta_before = match file.metadata() {
-            Ok(meta) => meta,
-            Err(error)
-                if relaxed
-                    && matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-            {
-                tracker.advance(entry.size)?;
-                continue;
-            }
-            Err(error) => return Err(CoreError::observed_source_io(&entry.archive_path, error)),
-        };
-        if !meta_before.is_file() {
-            if relaxed {
-                tracker.advance(entry.size)?;
-                continue;
-            }
-            return Err(CoreError::source_unstable(&entry.archive_path));
-        }
-        let identity_before = FileSnapshotIdentity::from_metadata(&meta_before);
-        if !relaxed && identity_before != expected_identity {
-            return Err(CoreError::source_unstable(&entry.archive_path));
-        }
 
+        let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, file);
         let mut chunk_hashes: Vec<String> = Vec::new();
+        let mut valid_len: usize = 0;
+        let mut eof = false;
         let mut actual_size: u64 = 0;
-        let mut source_became_unreadable = false;
-        {
-            // 最多读取打开时记录的长度；持续追加的数据由末尾身份复核识别，避免单次尝试一直追读。
-            let read_size = if relaxed {
-                identity_before.size.min(expected_identity.size)
-            } else {
-                identity_before.size
-            };
-            let mut reader = BufReader::with_capacity(COPY_BUF_SIZE, (&file).take(read_size));
-            let mut valid_len: usize = 0;
-            let mut eof = false;
+        let mut ephemeral_vanished = false;
 
-            loop {
-                tracker.check_cancelled()?;
-                // 填满窗口或遇到 EOF；源读错误与块仓库错误分开归类。
-                while valid_len < CDC_MAX_SIZE && !eof {
-                    match reader.read(&mut window[valid_len..CDC_MAX_SIZE]) {
-                        Ok(0) => eof = true,
-                        Ok(n) => {
-                            valid_len += n;
-                            actual_size = actual_size.saturating_add(n as u64);
-                        }
-                        Err(error)
-                            if relaxed
-                                && matches!(
-                                    error.kind(),
-                                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                                ) =>
-                        {
-                            // 沿用历史行为：读取途中不可访问则丢弃当前文件的快照记录，已写孤块由 GC 清理。
-                            source_became_unreadable = true;
-                            break;
-                        }
-                        Err(error) => {
-                            return Err(CoreError::observed_source_io(&entry.archive_path, error))
-                        }
+        loop {
+            tracker.check_cancelled()?;
+            // 将窗口填满至 CDC_MAX_SIZE 或遇到 EOF
+            while valid_len < CDC_MAX_SIZE && !eof {
+                match reader.read(&mut window[valid_len..CDC_MAX_SIZE]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        valid_len += n;
+                        actual_size = actual_size.saturating_add(n as u64);
                     }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::NotFound
+                            || e.kind() == io::ErrorKind::PermissionDenied =>
+                    {
+                        ephemeral_vanished = true;
+                        break;
+                    }
+                    Err(e) => return Err(CoreError::io_with_path(&entry.archive_path, e)),
                 }
-                if source_became_unreadable {
-                    break;
-                }
-                if valid_len == 0 {
-                    break;
-                }
+            }
+            if ephemeral_vanished {
+                break;
+            }
+            if valid_len == 0 {
+                break;
+            }
 
-                let cut = find_fastcdc_cut(&window[..valid_len]);
-                let chunk_slice = &window[..cut];
-                let hash_hex = blake3::hash(chunk_slice).to_hex().to_string();
-                let cpath = chunk_file_path(vault_root, &hash_hex)?;
+            let cut = find_fastcdc_cut(&window[..valid_len]);
+            let chunk_slice = &window[..cut];
+            let hash_hex = blake3::hash(chunk_slice).to_hex().to_string();
+            let cpath = chunk_file_path(vault_root, &hash_hex)?;
 
-                if cpath.try_exists()? {
+            if cpath.exists() {
+                reused_chunks = reused_chunks.saturating_add(1);
+                dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
+            } else {
+                if let Some(parent) = cpath.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
+                    .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
+                if publish_chunk(&cpath, &compressed)? {
+                    new_chunks = new_chunks.saturating_add(1);
+                    new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
+                } else {
                     reused_chunks = reused_chunks.saturating_add(1);
                     dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
-                } else {
-                    if let Some(parent) = cpath.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let compressed = zstd::bulk::compress(chunk_slice, zstd_level)
-                        .map_err(|e| CoreError::Io(format!("CDC zstd compress failed: {}", e)))?;
-                    if publish_chunk(&cpath, &compressed)? {
-                        new_chunks = new_chunks.saturating_add(1);
-                        new_chunk_bytes = new_chunk_bytes.saturating_add(compressed.len() as u64);
-                    } else {
-                        reused_chunks = reused_chunks.saturating_add(1);
-                        dedup_saved_bytes = dedup_saved_bytes.saturating_add(cut as u64);
-                    }
-                }
-
-                chunk_hashes.push(hash_hex);
-                tracker.advance(cut as u64)?;
-
-                if cut < valid_len {
-                    window.copy_within(cut..valid_len, 0);
-                    valid_len -= cut;
-                } else {
-                    valid_len = 0;
                 }
             }
+
+            chunk_hashes.push(hash_hex);
+            tracker.advance(cut as u64)?;
+
+            if cut < valid_len {
+                window.copy_within(cut..valid_len, 0);
+                valid_len -= cut;
+            } else {
+                valid_len = 0;
+            }
         }
-        if source_became_unreadable {
+
+        if ephemeral_vanished {
             continue;
         }
 
-        // 读取完毕后不再核对源文件是否变化，历史兼容策略保留本次已读到的内容。
-        verify_file_unchanged_after_read(
-            &entry.source_path,
-            &entry.archive_path,
-            &file,
-            identity_before,
-            actual_size,
-        )?;
-
         file_records.push(CdcFileRecord {
-            path: entry.archive_path.clone(),
+            path: entry.archive_path,
             size: actual_size,
             mtime_secs,
             is_dir: false,
@@ -587,10 +504,6 @@ fn write_cdc_snapshot(
         });
     }
 
-    let total_logical_bytes: u64 = file_records
-        .iter()
-        .map(|r| r.size)
-        .fold(0u64, |acc, s| acc.saturating_add(s));
     let snapshot_id = generate_snapshot_id();
     let snapshot_path = vault_root
         .join("snapshots")
@@ -607,18 +520,11 @@ fn write_cdc_snapshot(
 
     let tmp_snap = PathBuf::from(format!("{}.tmp", snapshot_path.to_string_lossy()));
     let json_bytes = serde_json::to_vec_pretty(&snapshot)?;
-    let write_snap_res: CoreResult<()> = (|| {
-        let mut sf = File::create(&tmp_snap)?;
-        sf.write_all(&json_bytes)?;
-        sf.sync_all()?;
-        drop(sf);
-        tracker.check_cancelled()?;
-        atomic_replace_file(&tmp_snap, &snapshot_path)
-    })();
-    if let Err(err) = write_snap_res {
-        let _ = fs::remove_file(&tmp_snap);
-        return Err(err);
-    }
+    let mut sf = File::create(&tmp_snap)?;
+    sf.write_all(&json_bytes)?;
+    sf.sync_all()?;
+    drop(sf);
+    atomic_replace_file(&tmp_snap, &snapshot_path)?;
 
     tracker.finish();
     let elapsed_ms = tracker.elapsed_ms();
@@ -694,50 +600,7 @@ fn commit_chunk_temp(temp_path: &Path, final_path: &Path) -> std::io::Result<boo
     }
 }
 
-/// 根据 CDC 快照文件绝对路径推导并校验所属去重仓库根目录。
-///
-/// 严格要求快照文件位于 `<vaultDir>/snapshots/` 目录下，且 `snapshots`、`vaultDir`
-/// 及 `chunks` 均为真实目录（非符号链接），禁止猜测或回退到无关目录。
-///
-/// # 参数
-/// - `snapshot_path`: 快照文件绝对路径。
-///
-/// # 返回
-/// 校验通过的去重仓库根目录路径；目录结构不合法或含符号链接时返回 `CoreError::InvalidArgument`。
-pub fn resolve_cdc_vault_from_snapshot(snapshot_path: &Path) -> CoreResult<PathBuf> {
-    let snapshots_dir = snapshot_path
-        .parent()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("snapshots"))
-        .ok_or_else(|| CoreError::InvalidArgument("CDC 快照目录无效".into()))?;
-    let snapshots_meta = fs::symlink_metadata(snapshots_dir)
-        .map_err(|_| CoreError::InvalidArgument("CDC 快照目录不可访问".into()))?;
-    if snapshots_meta.file_type().is_symlink() || !snapshots_meta.is_dir() {
-        return Err(CoreError::InvalidArgument("CDC 快照目录无效".into()));
-    }
-
-    let vault_dir = snapshots_dir
-        .parent()
-        .ok_or_else(|| CoreError::InvalidArgument("CDC 仓库根目录无效".into()))?;
-    let vault_meta = fs::symlink_metadata(vault_dir)
-        .map_err(|_| CoreError::InvalidArgument("CDC 仓库根目录不可访问".into()))?;
-    if vault_meta.file_type().is_symlink() || !vault_meta.is_dir() {
-        return Err(CoreError::InvalidArgument("CDC 仓库根目录无效".into()));
-    }
-
-    let chunks_dir = vault_dir.join("chunks");
-    let chunks_meta = fs::symlink_metadata(&chunks_dir)
-        .map_err(|_| CoreError::InvalidArgument("CDC 分块目录缺失".into()))?;
-    if chunks_meta.file_type().is_symlink() || !chunks_meta.is_dir() {
-        return Err(CoreError::InvalidArgument("CDC 分块目录无效".into()));
-    }
-
-    Ok(vault_dir.to_path_buf())
-}
-
-/// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3 与文件长度。
-///
-/// 仅读取快照实际引用的分块，通过 `sanitize_relative_path`、`ensure_dir_no_symlink` 与
-/// `create_file_no_symlink` 阻断目录穿越与符号链接逃逸，且不对恢复目标执行 `chown`。
+/// 从 CDC 去重仓库与指定快照 JSON 完整还原所有目录与文件，并逐块校验 BLAKE3。
 pub fn cdc_restore_snapshot(
     vault_dir: &str,
     snapshot_path: &str,
@@ -762,9 +625,6 @@ pub fn cdc_restore_snapshot(
     )?;
     let text = String::from_utf8(raw)?;
     let snapshot: CdcSnapshot = serde_json::from_str(&text)?;
-    if snapshot.schema_version != 1 {
-        return Err(CoreError::InvalidArgument("不支持的 CDC 版本".into()));
-    }
 
     let vault_root = Path::new(vault_dir);
     let target_root = Path::new(target_dir);
@@ -781,29 +641,18 @@ pub fn cdc_restore_snapshot(
             continue;
         }
         if record.is_dir {
-            if !record.chunk_hashes.is_empty() || record.size != 0 {
-                return Err(CoreError::InvalidArchive("CDC 目录条目无效".into()));
-            }
             ensure_dir_no_symlink(target_root, &safe_rel)?;
             continue;
         }
 
         let file = create_file_no_symlink(target_root, &safe_rel)?;
         let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, file);
-        let mut remaining = record.size;
         for hash in &record.chunk_hashes {
             tracker.check_cancelled()?;
             let chunk_bytes = read_and_verify_chunk(vault_root, hash)?;
-            let chunk_len = chunk_bytes.len() as u64;
-            remaining = remaining
-                .checked_sub(chunk_len)
-                .ok_or_else(|| CoreError::InvalidArchive("CDC 分块超出文件长度".into()))?;
             writer.write_all(&chunk_bytes)?;
-            bytes_restored = bytes_restored.saturating_add(chunk_len);
-            tracker.advance(chunk_len)?;
-        }
-        if remaining != 0 {
-            return Err(CoreError::InvalidArchive("CDC 文件缺少分块".into()));
+            bytes_restored = bytes_restored.saturating_add(chunk_bytes.len() as u64);
+            tracker.advance(chunk_bytes.len() as u64)?;
         }
         writer.flush()?;
         files_restored = files_restored.saturating_add(1);
@@ -1071,131 +920,5 @@ mod concurrent_publish_tests {
         assert!(commit_chunk_temp(&temp_path, &destination).expect("commit complete chunk"));
         assert!(!temp_path.exists(), "rename consumes the temporary name");
         assert_eq!(fs::read(destination).unwrap(), b"first half and second half");
-    }
-}
-
-/// 使用真实快照入口和同步进度回调，在分块与身份复核之间确定性地修改源文件。
-#[cfg(test)]
-mod unstable_source_tests {
-    use super::{
-        cdc_create_snapshot, cdc_prune_vault, cdc_restore_snapshot, chunk_file_path, CdcSnapshot,
-    };
-    use crate::progress::{NoopProgressCallback, ProgressCallback};
-    use std::fs;
-
-    /// 第一次产生有效进度时执行一次文件变更，使测试无需依赖并发调度或固定延时。
-    struct ChangeOnce<F>(Option<F>);
-
-    impl<F: FnOnce()> ProgressCallback for ChangeOnce<F> {
-        /// 在打包线程同步执行预设变更，后续进度事件不再修改源文件。
-        fn on_progress(&mut self, _: i32, _: i32, processed: u64, _: u64, _: u64) {
-            if processed > 0 {
-                if let Some(change) = self.0.take() {
-                    change();
-                }
-            }
-        }
-    }
-
-    /// 首个已读分块后覆盖源文件，验证快照保留本轮实际读取的扫描长度内容且不重试。
-    #[test]
-    fn cdc_keeps_bytes_read_before_source_changes() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("fs.bin");
-        let vault = temp.path().join("vault");
-        let old = b"old";
-        let new = b"a complete replacement";
-        fs::write(&source, old).unwrap();
-        let mut callback = ChangeOnce(Some(|| fs::write(&source, new).unwrap()));
-        let result = cdc_create_snapshot(
-            vault.to_str().unwrap(),
-            "{}",
-            &[source.to_str().unwrap().to_owned()],
-            &["data_ce/.vfs/fs.bin".to_owned()],
-            1,
-            "",
-            &mut callback,
-        )
-        .unwrap();
-        assert!(callback.0.is_none());
-        let path = result.snapshot_path.unwrap();
-        let snapshot: CdcSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        let hash = blake3::hash(old).to_hex().to_string();
-        let chunk = chunk_file_path(&vault, &hash).unwrap();
-        assert_eq!(result.new_chunks, Some(1));
-        assert_eq!(result.reused_chunks, Some(0));
-        assert_eq!(
-            snapshot.new_chunk_bytes,
-            fs::metadata(&chunk).unwrap().len()
-        );
-        assert_eq!(snapshot.dedup_saved_bytes, 0);
-        assert_eq!(snapshot.total_logical_bytes, old.len() as u64);
-        assert_eq!(snapshot.files.len(), 1);
-        assert_eq!(snapshot.files[0].chunk_hashes, vec![hash]);
-        let replacement = chunk_file_path(&vault, &blake3::hash(new).to_hex()).unwrap();
-        assert!(!replacement.exists());
-        let pruned = cdc_prune_vault(vault.to_str().unwrap(), std::slice::from_ref(&path)).unwrap();
-        assert_eq!(pruned.deleted_chunks, Some(0));
-        assert!(chunk.is_file());
-        let restored = temp.path().join("restore");
-        cdc_restore_snapshot(
-            vault.to_str().unwrap(),
-            &path,
-            restored.to_str().unwrap(),
-            "",
-            &mut NoopProgressCallback,
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(restored.join("data_ce/.vfs/fs.bin"))
-                .unwrap()
-                .as_slice(),
-            old
-        );
-    }
-
-    /// 已读到日志内容后源路径消失时，仍发布包含该内容的快照；只有不再保留快照时 GC 才移除分块。
-    #[test]
-    fn cdc_publishes_snapshot_when_database_log_vanishes_after_read() {
-        let temp = tempfile::tempdir().unwrap();
-        let db = temp.path().join("app_hk_db");
-        fs::create_dir(&db).unwrap();
-        let source = db.join("000259.log");
-        let vault = temp.path().join("vault");
-        let contents = b"database journal";
-        fs::write(&source, contents).unwrap();
-        let mut callback = ChangeOnce(Some(|| fs::remove_file(&source).unwrap()));
-        let result = cdc_create_snapshot(
-            vault.to_str().unwrap(),
-            "{}",
-            &[db.to_str().unwrap().to_owned()],
-            &["data_ce/app_hk_db".to_owned()],
-            1,
-            "",
-            &mut callback,
-        )
-        .unwrap();
-        assert!(callback.0.is_none());
-        let path = result.snapshot_path.unwrap();
-        let snapshot: CdcSnapshot = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(snapshot.total_logical_bytes, contents.len() as u64);
-        assert_eq!(snapshot.files.len(), 1);
-        let restored = temp.path().join("restore");
-        cdc_restore_snapshot(
-            vault.to_str().unwrap(),
-            &path,
-            restored.to_str().unwrap(),
-            "",
-            &mut NoopProgressCallback,
-        )
-        .unwrap();
-        assert_eq!(
-            fs::read(restored.join("data_ce/app_hk_db/000259.log")).unwrap(),
-            contents
-        );
-        let kept = cdc_prune_vault(vault.to_str().unwrap(), std::slice::from_ref(&path)).unwrap();
-        assert_eq!(kept.deleted_chunks, Some(0));
-        let pruned = cdc_prune_vault(vault.to_str().unwrap(), &[]).unwrap();
-        assert_eq!(pruned.deleted_chunks, Some(1));
     }
 }

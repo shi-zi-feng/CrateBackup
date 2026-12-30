@@ -24,7 +24,6 @@ import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 /**
@@ -75,7 +74,7 @@ class SettingsRepository(private val context: Context) {
     /**
      * 完成首次启动引导（OOBE），持久化用户选择的模式、可选主题风格与备份目录。
      *
-     * @param mode 用户选定的备份模式（Root、Shizuku 或无 Root）。
+     * @param mode 用户选定的备份模式（Root 或无 Root）。
      * @param customDirPath 可选自定义本地路径；为空时保留默认路径。
      * @param treeUri 可选 SAF 目录树 URI 字符串。
      * @param themeStyle 可选界面主题风格；非空时一并持久化。
@@ -148,6 +147,16 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
+     * 更新备份模式（Root / 无 Root）。设置页可随时切换。
+     *
+     * @param mode 新的备份模式。
+     */
+    suspend fun updateBackupMode(mode: BackupMode) {
+        context.crateBackupDataStore.edit { prefs ->
+            prefs[KEY_BACKUP_MODE] = mode.name
+        }
+    }
+    /**
      * 在 DataStore 事务内按最新值更新单项，连续调整多条滑杆或切换模式时保留三项独立上限且避免旧快照覆盖新值。
      *
      * @param change 不含 I/O 的偏好变换，写入失败交由调用者提示。
@@ -174,33 +183,6 @@ class SettingsRepository(private val context: Context) {
         customVerify = prefs[KEY_VERIFY_LIMIT]?.takeIf { it in 1..8 } ?: 4,
         customRestore = prefs[KEY_RESTORE_LIMIT]?.takeIf { it in 1..8 } ?: 4
     )
-
-    /**
-     * 在同一 DataStore 事务中保存运行模式和对应的本地目录，避免任务读到新模式与旧路径的组合。
-     * @param mode 用户选择的运行模式。
-     * @param directoryPath 当前模式使用的本地目录。
-     * @param treeUri 通过当前模式访问检查的目录授权，失败回退时移除。
-     * @param previousRootPath 切换出 Root 前的自定义直写目录，供返回 Root 时重新检查。
-     */
-    suspend fun updateBackupMode(
-        mode: BackupMode,
-        directoryPath: String,
-        treeUri: String?,
-        previousRootPath: String?
-    ) {
-        context.crateBackupDataStore.edit { prefs ->
-            prefs[KEY_BACKUP_MODE] = mode.name
-            prefs[KEY_BACKUP_DIR_PATH] = directoryPath
-            if (treeUri == null) prefs.remove(KEY_BACKUP_DIR_TREE_URI) else prefs[KEY_BACKUP_DIR_TREE_URI] = treeUri
-            if (previousRootPath != null) prefs[KEY_LAST_ROOT_DIR_PATH] = previousRootPath
-        }
-    }
-
-    /**
-     * 从 DataStore 读取上次退出 Root 时保存的直写目录，读写异常交由调用方提示。
-     * @return 尚未探测的历史直写路径，无记录则为空。
-     */
-    suspend fun lastRootBackupDirectory(): String? = context.crateBackupDataStore.data.first()[KEY_LAST_ROOT_DIR_PATH]
 
     /**
      * 更新 Zstandard 压缩档位。
@@ -346,7 +328,6 @@ class SettingsRepository(private val context: Context) {
         context.crateBackupDataStore.edit { prefs ->
             prefs[KEY_BACKUP_DIR_PATH] = defaultPath
             prefs.remove(KEY_BACKUP_DIR_TREE_URI)
-            prefs.remove(KEY_LAST_ROOT_DIR_PATH)
         }
         return defaultPath
     }
@@ -454,8 +435,6 @@ class SettingsRepository(private val context: Context) {
         private val KEY_OOBE_COMPLETED = booleanPreferencesKey("oobe_completed")
         private val KEY_BACKUP_MODE = stringPreferencesKey("backup_mode")
         private val KEY_BACKUP_DIR_PATH = stringPreferencesKey("backup_dir_path")
-        /** 切回 Root 时可恢复的旧直写目录，显式重置目录时同时清除。 */
-        private val KEY_LAST_ROOT_DIR_PATH = stringPreferencesKey("last_root_backup_dir_path")
         private val KEY_BACKUP_DIR_TREE_URI = stringPreferencesKey("backup_dir_tree_uri")
         private val KEY_COMPRESSION_LEVEL = stringPreferencesKey("compression_level")
         /** 持久化性能预设及三项互相独立的自定义上限。 */

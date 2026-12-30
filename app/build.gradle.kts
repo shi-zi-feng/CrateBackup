@@ -13,14 +13,13 @@ android {
         applicationId = "io.cratebackup.app"
         minSdk = 31
         targetSdk = 37
-        versionCode = 13
-        versionName = "1.1.1"
+        versionCode = 14
+        versionName = "1.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // APK 仅打包 ARM64 设备使用的原生库，依赖中其他架构的库也会一并过滤。
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
     }
 

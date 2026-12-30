@@ -55,8 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.domain.AppThemeStyle
-import io.cratebackup.app.domain.ArchiveDependencyInspection
-import io.cratebackup.app.domain.ArchiveDependencyInspector
 import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSession
@@ -128,23 +126,16 @@ internal fun formatDateSectionHeader(
 }
 
 /**
- * 单个备份批次卡片的预计算展示摘要，将多次集合遍历与时间/体积格式化收敛到单次 `remember(session, dependencyById)`。
- *
- * 严格区分“单文件校验状态”与“增量父链依赖有效性”，避免将待校验、跳过文件或依赖断裂的批次误标为完好。
+ * 单个备份批次卡片的预计算展示摘要，将多次集合遍历与时间/体积格式化收敛到单次 `remember(session)`。
  *
  * @property titleText 卡片主标题文本。
  * @property subtitleText 归档数量、体积与时间的汇总副标题文本。
- * @property verifiedValidCount 单文件已校验完好的归档数量。
- * @property pendingVerifyCount 仍处于 [VerifyState.UNKNOWN]（待校验）状态的归档数量。
- * @property corruptedCount 已判定为 [VerifyState.CORRUPTED]（内容损坏）的归档数量。
+ * @property verifiedValidCount 已校验完好的归档数量。
  * @property verifyingAny 是否存在正在校验中的归档。
  * @property hasLockedArchive 是否包含已锁定防误删的归档。
  * @property firstNote 批次内首条非空备注文本。
  * @property incrementalCount 增量归档数量。
- * @property cdcCount 块级去重（CDC）快照数量。
- * @property totalSkipped 增量归档累计跳过未变更文件数。
- * @property brokenDependencyCount 增量父链缺失、循环、不匹配或父归档已损坏的归档数量。
- * @property unverifiedDependencyCount 增量父链完整但仍有父归档待校验的归档数量。
+ * @property totalSkipped 增量归档累计跳过文件数。
  * @property previewApps 图标预览条最多展示的前 5 条归档记录。
  * @property overflowCount 超出 5 个预览图标后的剩余归档数量。
  */
@@ -152,16 +143,11 @@ private data class SessionCardSummary(
     val titleText: String,
     val subtitleText: String,
     val verifiedValidCount: Int,
-    val pendingVerifyCount: Int,
-    val corruptedCount: Int,
     val verifyingAny: Boolean,
     val hasLockedArchive: Boolean,
     val firstNote: String,
     val incrementalCount: Int,
-    val cdcCount: Int,
     val totalSkipped: Int,
-    val brokenDependencyCount: Int,
-    val unverifiedDependencyCount: Int,
     val previewApps: List<ArchiveRecord>,
     val overflowCount: Int
 )
@@ -391,9 +377,6 @@ fun ArchiveVaultScreen(
                 } else {
                     // 仅捕获是否配置了默认口令的布尔值，避免 LazyColumn 项闭包捕获整个 uiState 引发无谓重组。
                     val hasDefaultPassphrase = uiState.settings.defaultPassphrase.isNotBlank()
-                    val dependencyById = remember(uiState.archives) {
-                        ArchiveDependencyInspector.inspectAll(uiState.archives)
-                    }
                     val sessionsByDate = remember(uiState.backupSessions) {
                         val todayStr = DateSectionFormatterCache.get().format(Date())
                         uiState.backupSessions.groupBy { formatDateSectionHeader(it.createdAtEpochMs, todayStr) }
@@ -426,7 +409,6 @@ fun ArchiveVaultScreen(
                             ) { session ->
                                 BackupSessionCard(
                                     session = session,
-                                    dependencyById = dependencyById,
                                     reducedMotion = reducedMotion,
                                     modifier = Modifier.animateItem(placementSpec = MotionTokens.SmoothPlacementSpring),
                                     onOpenClick = { onOpenSession(session.sessionId) },
@@ -453,7 +435,6 @@ fun ArchiveVaultScreen(
  * 单个备份批次展示与操作卡片。
  *
  * @param session 备份批次聚合模型。
- * @param dependencyById 按归档 ID 预计算的跨批次依赖有效性诊断映射。
  * @param reducedMotion 是否开启减弱动效。
  * @param modifier 外部布局修饰符（供列表项重排动画透传）。
  * @param onOpenClick 点击打开批次进入恢复应用选择页回调。
@@ -465,7 +446,6 @@ fun ArchiveVaultScreen(
 @Composable
 private fun BackupSessionCard(
     session: BackupSession,
-    dependencyById: Map<String, ArchiveDependencyInspection>,
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
     onOpenClick: () -> Unit,
@@ -477,37 +457,21 @@ private fun BackupSessionCard(
     val semantics = LocalCrateSemanticColors.current
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
 
-    // 单次遍历完成所有统计指标、依赖风险计数、预览切片与时间/容量文本格式化，彻底消除滑动重组期间的重复计算。
-    val summary = remember(session, dependencyById) {
+    // 单次遍历完成所有统计指标、预览切片与时间/容量文本格式化，彻底消除滑动重组期间的重复计算。
+    val summary = remember(session) {
         var validCount = 0
-        var pendingCount = 0
-        var corruptedCount = 0
         var anyVerifying = false
         var locked = false
         var note = ""
         var incCount = 0
-        var cdcCount = 0
         var skippedSum = 0
-        var brokenDeps = 0
-        var unverifiedDeps = 0
         for (rec in session.archives) {
-            when (rec.verifiedState) {
-                VerifyState.VALID -> validCount++
-                VerifyState.UNKNOWN -> pendingCount++
-                VerifyState.CORRUPTED -> corruptedCount++
-                VerifyState.VERIFYING -> anyVerifying = true
-            }
+            if (rec.verifiedState == VerifyState.VALID) validCount++
+            if (rec.verifiedState == VerifyState.VERIFYING) anyVerifying = true
             if (rec.isLocked) locked = true
             if (note.isEmpty() && rec.note.isNotBlank()) note = rec.note
             if (rec.isIncremental) incCount++
-            if (rec.isCdcSnapshot) cdcCount++
             skippedSum += rec.skippedFilesCount
-            val dep = dependencyById[rec.id]
-            if (dep?.isDependencyInvalid == true) {
-                brokenDeps++
-            } else if (dep?.requiresParentVerification == true) {
-                unverifiedDeps++
-            }
         }
         val formattedTime = formatTimestamp(session.createdAtEpochMs)
         val preview = if (session.archives.size <= 5) session.archives else session.archives.subList(0, 5)
@@ -519,30 +483,18 @@ private fun BackupSessionCard(
                 append(" · 共 ${formatBytes(session.totalSizeBytes)} · $formattedTime")
             },
             verifiedValidCount = validCount,
-            pendingVerifyCount = pendingCount,
-            corruptedCount = corruptedCount,
             verifyingAny = anyVerifying,
             hasLockedArchive = locked,
             firstNote = note,
             incrementalCount = incCount,
-            cdcCount = cdcCount,
             totalSkipped = skippedSum,
-            brokenDependencyCount = brokenDeps,
-            unverifiedDependencyCount = unverifiedDeps,
             previewApps = preview,
             overflowCount = (session.archives.size - preview.size).coerceAtLeast(0)
         )
     }
-    val allFilesVerified = summary.verifiedValidCount == session.archives.size &&
+    val allVerified = summary.verifiedValidCount == session.archives.size &&
         session.archives.isNotEmpty() &&
-        session.failedApps.isEmpty() &&
-        !summary.verifyingAny
-    val verifiedChipLabel = when {
-        summary.incrementalCount == 0 && summary.cdcCount == 0 && summary.brokenDependencyCount == 0 -> "全部文件已校验"
-        summary.brokenDependencyCount == 0 && summary.unverifiedDependencyCount == 0 && summary.cdcCount == 0 -> "文件与父链已校验"
-        summary.cdcCount > 0 && summary.incrementalCount == 0 -> "快照与块已校验"
-        else -> "本批文件已校验"
-    }
+        session.failedApps.isEmpty()
 
     CartoonCard(
         modifier = modifier.fillMaxWidth(),
@@ -709,72 +661,15 @@ private fun BackupSessionCard(
                     )
                 }
                 AnimatedVisibility(
-                    visible = summary.corruptedCount > 0,
+                    visible = allVerified,
                     enter = MotionTokens.badgePopEnter(reducedMotion),
                     exit = MotionTokens.badgePopExit(reducedMotion)
                 ) {
                     CartoonChip(
-                        text = "文件损坏 ${summary.corruptedCount} 项",
-                        icon = Icons.Rounded.ErrorOutline,
-                        containerColor = scheme.errorContainer,
-                        contentColor = scheme.onErrorContainer
-                    )
-                }
-                AnimatedVisibility(
-                    visible = summary.pendingVerifyCount > 0,
-                    enter = MotionTokens.badgePopEnter(reducedMotion),
-                    exit = MotionTokens.badgePopExit(reducedMotion)
-                ) {
-                    CartoonChip(
-                        text = "待校验 ${summary.pendingVerifyCount} 项",
-                        containerColor = CrateColors.KraftPaperSurface
-                    )
-                }
-                AnimatedVisibility(
-                    visible = allFilesVerified,
-                    enter = MotionTokens.badgePopEnter(reducedMotion),
-                    exit = MotionTokens.badgePopExit(reducedMotion)
-                ) {
-                    CartoonChip(
-                        text = verifiedChipLabel,
+                        text = "全部文件完好",
                         icon = Icons.Rounded.Verified,
                         containerColor = CrateColors.StampGreenLight,
                         contentColor = CrateColors.StampGreen
-                    )
-                }
-                AnimatedVisibility(
-                    visible = !allFilesVerified &&
-                        summary.verifiedValidCount > 0 &&
-                        (summary.pendingVerifyCount > 0 || summary.corruptedCount > 0),
-                    enter = MotionTokens.badgePopEnter(reducedMotion),
-                    exit = MotionTokens.badgePopExit(reducedMotion)
-                ) {
-                    CartoonChip(
-                        text = "已检文件 ${summary.verifiedValidCount}/${session.archives.size}",
-                        containerColor = CrateColors.StampGreenLight,
-                        contentColor = CrateColors.StampGreen
-                    )
-                }
-                AnimatedVisibility(
-                    visible = summary.brokenDependencyCount > 0,
-                    enter = MotionTokens.badgePopEnter(reducedMotion),
-                    exit = MotionTokens.badgePopExit(reducedMotion)
-                ) {
-                    CartoonChip(
-                        text = "增量依赖异常 (${summary.brokenDependencyCount})",
-                        icon = Icons.Rounded.ErrorOutline,
-                        containerColor = scheme.errorContainer,
-                        contentColor = scheme.onErrorContainer
-                    )
-                }
-                AnimatedVisibility(
-                    visible = summary.brokenDependencyCount == 0 && summary.unverifiedDependencyCount > 0,
-                    enter = MotionTokens.badgePopEnter(reducedMotion),
-                    exit = MotionTokens.badgePopExit(reducedMotion)
-                ) {
-                    CartoonChip(
-                        text = "父链待校验 (${summary.unverifiedDependencyCount})",
-                        containerColor = CrateColors.TapeAmber.copy(alpha = 0.45f)
                     )
                 }
             }

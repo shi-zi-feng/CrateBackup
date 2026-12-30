@@ -60,25 +60,6 @@ class BackupFailureDetailsTest {
         assertTrue(BackupFailureDetails.possibleCauseForReason("unexpected io error").contains("请按错误信息检查"))
     }
 
-    /** 验证新旧原生引擎的源文件变化提示均归为应用仍在写入，防止误报应用已卸载。 */
-    @Test
-    fun possibleCauseForReason_explainsChangingBackupSources() {
-        for (reason in listOf("备份期间源文件发生变化：data_ce/000259.log", "file changed between scan and pack")) {
-            val cause = BackupFailureDetails.possibleCauseForReason(reason)
-            assertTrue(cause.contains("写入或轮换文件"))
-            assertFalse(cause.contains("卸载"))
-        }
-    }
-
-    /** 验证系统拉起进程的提示保留手动停止路径，防止把系统重启应用误报为权限故障。 */
-    @Test
-    fun possibleCauseForReason_explainsManuallyStoppingRestartedApp() {
-        val cause = BackupFailureDetails.possibleCauseForReason("应用强停后仍在运行或被系统重新拉起")
-        assertTrue(cause.contains("应用信息"))
-        assertTrue(cause.contains("强行停止"))
-        assertFalse(cause.contains("授权"))
-    }
-
     /**
      * 验证通知栏摘要在空列表、少量失败、超出上限与重复名称场景下的文本拼装符合预期。
      */

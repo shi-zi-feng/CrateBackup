@@ -73,7 +73,7 @@ import kotlin.math.sin
  * @param vignetteColor 四周柔和暗角色。
  * @return 挂载静态背景缓存层的 [Modifier]。
  */
-internal fun Modifier.workshopStaticBackdrop(
+private fun Modifier.workshopStaticBackdrop(
     wallTop: Color,
     wallBottom: Color,
     floorBottom: Color,
@@ -151,7 +151,6 @@ internal fun Modifier.workshopStaticBackdrop(
 
 /**
  * 三模式合一（正向打包 / 反向拆箱恢复 / BLAKE3 X 光质检）2.5D 多工位流水线工厂舞台。
- * 正向打包保留原有体素绘制顺序，舞台帧循环由 Compose 生命周期管理。
  *
  * 核心视觉与工程特性：
  * - **单主箱聚焦布局**：左侧保留 4×4×4 亚克力立方体底座，右侧居中呈现唯一一只活跃主纸箱（移除冗余静置候场箱）；
@@ -176,8 +175,6 @@ internal fun Modifier.workshopStaticBackdrop(
  * @param onVisualStateChanged 视觉活跃项键、已完成数量（打包模式仅统计成功封箱数）与视觉是否全部结束的回调。
  * @param modifier 外部布局修饰符。
  * @param liveActiveFastKeys 后端快车道线程池当前正在并发打包的小应用键集合（可选）。
- * @param neutralTerminalKeys 已结束但仍待安装或无校验结论的归档键，只参与视觉收尾。
- * @param showBatchResult 恢复或校验结束时是否允许用终态纸箱表现整批结果，取消或依赖待核查时使用中性纸箱。
  */
 @Composable
 fun BackupStageCanvas(
@@ -192,9 +189,7 @@ fun BackupStageCanvas(
     statusMessage: String,
     onVisualStateChanged: (activeKey: String?, visuallyCompleted: Int, isVisuallyFinished: Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    liveActiveFastKeys: Set<String> = emptySet(),
-    neutralTerminalKeys: Set<String> = emptySet(),
-    showBatchResult: Boolean = true
+    liveActiveFastKeys: Set<String> = emptySet()
 ) {
     val isMd3 = LocalAppThemeStyle.current == AppThemeStyle.MATERIAL_YOU
     val colorScheme = MaterialTheme.colorScheme
@@ -204,13 +199,6 @@ fun BackupStageCanvas(
     val latestItems by rememberUpdatedState(items)
     val latestCompleted by rememberUpdatedState(completedKeys)
     val latestFailed by rememberUpdatedState(failedKeys)
-    val latestNeutral by rememberUpdatedState(neutralTerminalKeys)
-    val batchSucceeded = remember(direction, items, completedKeys, isEngineFinished, showBatchResult) {
-        direction != ChoreographyDirection.BACKUP && isEngineFinished && showBatchResult &&
-            items.isNotEmpty() && items.all { it.key in completedKeys }
-    }
-    val batchHasDamage = direction == ChoreographyDirection.VERIFY &&
-        isEngineFinished && showBatchResult && failedKeys.isNotEmpty()
     val latestChunk by rememberUpdatedState(liveChunkIndex)
     val latestLiveKey by rememberUpdatedState(liveActiveKey)
     val latestLiveFastKeys by rememberUpdatedState(liveActiveFastKeys)
@@ -237,7 +225,6 @@ fun BackupStageCanvas(
         liveActiveKey,
         completedKeys.size,
         failedKeys.size,
-        neutralTerminalKeys.size,
         isEngineFinished,
         skipAnimation
     ) {
@@ -253,8 +240,7 @@ fun BackupStageCanvas(
             liveActiveKey = latestLiveKey,
             isEngineFinished = latestEngineDone,
             skipRequested = shouldFinish,
-            liveActiveFastKeys = latestLiveFastKeys,
-            neutralTerminalKeys = latestNeutral
+            liveActiveFastKeys = latestLiveFastKeys
         )
         if (!shouldFinish && latestItems.isNotEmpty()) {
             syncReducedMotionStageSnapshot(
@@ -272,8 +258,8 @@ fun BackupStageCanvas(
             }
         } else {
             val succeeded = latestItems.count { it.key in latestCompleted && it.key !in latestFailed }
-            val otherTerminal = latestItems.count { it.key in latestFailed || it.key in latestNeutral }
-            if (direction == ChoreographyDirection.BACKUP) succeeded else (succeeded + otherTerminal)
+            val failed = latestItems.count { it.key in latestFailed }
+            if (direction == ChoreographyDirection.BACKUP) succeeded else (succeeded + failed)
         }
         val activeKey = if (queue.phase == ChoreographyPhase.ALL_DONE) {
             null
@@ -311,8 +297,7 @@ fun BackupStageCanvas(
             liveActiveKey = latestLiveKey,
             isEngineFinished = latestEngineDone,
             skipRequested = latestSkip,
-            liveActiveFastKeys = latestLiveFastKeys,
-            neutralTerminalKeys = latestNeutral
+            liveActiveFastKeys = latestLiveFastKeys
         )
         val initialCount = if (direction == ChoreographyDirection.BACKUP) {
             queue.visuallySucceededCount
@@ -353,8 +338,7 @@ fun BackupStageCanvas(
                         liveActiveKey = latestLiveKey,
                         isEngineFinished = latestEngineDone,
                         skipRequested = latestSkip,
-                        liveActiveFastKeys = latestLiveFastKeys,
-                        neutralTerminalKeys = latestNeutral
+                        liveActiveFastKeys = latestLiveFastKeys
                     )
                     frameTick++
 
@@ -459,7 +443,7 @@ fun BackupStageCanvas(
             // 3. 顶部 4×4 真实应用图标像素切片网格与激光扫描光束（打包切片 / 恢复重建阶段显示）。
             val showIconGrid = phase == ChoreographyPhase.BACKUP_SLICE ||
                 phase == ChoreographyPhase.RESTORE_RECONSTRUCT ||
-                (direction == ChoreographyDirection.RESTORE && phase == ChoreographyPhase.ALL_DONE && batchSucceeded)
+                (direction == ChoreographyDirection.RESTORE && phase == ChoreographyPhase.ALL_DONE)
             if (showIconGrid) {
                 val iconCenterX = if (hasFastLane) w * 0.24f else w * 0.46f
                 drawLiveIconPixelGrid(
@@ -521,8 +505,6 @@ fun BackupStageCanvas(
             val scaleX = 1f + impactWave * 0.16f
             val scaleY = 1f - impactWave * 0.16f
 
-            val showVerifyStamp = phase == ChoreographyPhase.VERIFY_STAMP_DISPATCH &&
-                (queue.currentItemCorrupted || queue.currentVisualKey(latestItems)?.let { it in latestCompleted } == true)
             val mainBoxPose = computeMainBoxPose(
                 direction = direction,
                 phase = phase,
@@ -537,13 +519,7 @@ fun BackupStageCanvas(
                 scaleX = scaleX,
                 scaleY = scaleY,
                 elapsedSec = queue.elapsedSec,
-                isCorrupted = if (phase == ChoreographyPhase.ALL_DONE && direction == ChoreographyDirection.VERIFY) {
-                    batchHasDamage
-                } else {
-                    queue.currentItemCorrupted
-                },
-                showVerifyStamp = showVerifyStamp,
-                batchSucceeded = batchSucceeded,
+                isCorrupted = queue.currentItemCorrupted,
                 xrayScanProgress = queue.xrayScanProgress,
                 reducedMotion = reducedMotion
             )
@@ -582,8 +558,7 @@ fun BackupStageCanvas(
                         voxelUnit = voxelUnit * flyScale,
                         scratch = scratch,
                         drawFloorShadow = false,
-                        alphaScale = alpha,
-                        cullOccludedVoxels = false
+                        alphaScale = alpha
                     )
                 }
 
@@ -602,8 +577,7 @@ fun BackupStageCanvas(
                         voxelUnit = voxelUnit * flyScale,
                         scratch = scratch,
                         drawFloorShadow = false,
-                        alphaScale = 1f,
-                        cullOccludedVoxels = false
+                        alphaScale = 1f
                     )
                 }
 
@@ -616,8 +590,7 @@ fun BackupStageCanvas(
                         originY = cubeOriginY,
                         voxelUnit = voxelUnit,
                         scratch = scratch,
-                        drawFloorShadow = true,
-                        cullOccludedVoxels = false
+                        drawFloorShadow = true
                     )
                 }
 
@@ -696,7 +669,7 @@ fun BackupStageCanvas(
                     backFlapsClose = if (queue.outgoingBox.sealed) 1f else 0f,
                     frontFlapsClose = if (queue.outgoingBox.sealed) 1f else 0f,
                     tapeProgress = if (queue.outgoingBox.sealed) 1f else 0f,
-                    stampProgress = if (queue.outgoingBox.sealed && queue.outgoingBox.showStamp) 1f else 0f,
+                    stampProgress = if (queue.outgoingBox.sealed) 1f else 0f,
                     stampIsCorrupted = queue.outgoingBox.stampIsCorrupted,
                     mood = if (queue.outgoingBox.stampIsCorrupted) BoxMood.CORRUPTED_ALERT else BoxMood.DISPATCH_ZOOM,
                     dispatchSpeedFactor = (1f - outEase * 0.6f).coerceIn(0f, 1f)
@@ -954,21 +927,6 @@ private fun drawParallelFastLaneBoxes(
     }
 }
 
-/** X 光扫描门架立柱复用描边对象，避免多工位逐帧堆分配。 */
-private val PORTAL_PILLAR_STROKE = Stroke(width = 2.2f)
-
-/** X 光扫描门架顶梁复用描边对象。 */
-private val PORTAL_BEAM_STROKE = Stroke(width = 2.4f)
-
-/** 预览框内部 4×4 缩略图网格线复用描边对象，避免每帧 16 次分配。 */
-private val ICON_GRID_SLICE_STROKE = Stroke(width = 1.1f)
-
-/** 预览框角标复用描边对象。 */
-private val ICON_GRID_BADGE_STROKE = Stroke(width = 1.6f)
-
-/** 预览框外边框复用描边对象。 */
-private val ICON_GRID_BORDER_STROKE = Stroke(width = 2.2f)
-
 /**
  * 绘制 BLAKE3 X 光质检扫描门架的后层立柱与半透明蓝青色扫描光幕。
  *
@@ -979,7 +937,7 @@ private val ICON_GRID_BORDER_STROKE = Stroke(width = 2.2f)
  * @param isScanning 当前是否正在扫描纸箱。
  * @param isCorruptedAlert 当前是否触发损坏红灯告警。
  */
-internal fun drawXrayPortalBack(
+private fun drawXrayPortalBack(
     drawScope: DrawScope,
     portalCenterX: Float,
     beltY: Float,
@@ -1017,7 +975,7 @@ internal fun drawXrayPortalBack(
         topLeft = Offset(portalCenterX - halfSpan, archTop),
         size = Size(14f, archH),
         cornerRadius = CornerRadius(5f, 5f),
-        style = PORTAL_PILLAR_STROKE
+        style = Stroke(width = 2.2f)
     )
 }
 
@@ -1033,7 +991,7 @@ internal fun drawXrayPortalBack(
  * @param elapsedSec 舞台累计秒数（用于未完成时的扫描呼吸波动）。
  * @param isCorruptedAlert 当前是否触发损坏红灯告警。
  */
-internal fun drawXrayPortalFront(
+private fun drawXrayPortalFront(
     drawScope: DrawScope,
     portalCenterX: Float,
     beltY: Float,
@@ -1060,7 +1018,7 @@ internal fun drawXrayPortalFront(
         topLeft = Offset(portalCenterX + halfSpan - 14f, archTop),
         size = Size(14f, archH),
         cornerRadius = CornerRadius(5f, 5f),
-        style = PORTAL_PILLAR_STROKE
+        style = Stroke(width = 2.2f)
     )
 
     // 顶部扫描门横梁。
@@ -1076,7 +1034,7 @@ internal fun drawXrayPortalFront(
         topLeft = Offset(portalCenterX - halfSpan - 6f, archTop - 4f),
         size = Size(halfSpan * 2f + 12f, beamH),
         cornerRadius = CornerRadius(8f, 8f),
-        style = PORTAL_BEAM_STROKE
+        style = Stroke(width = 2.4f)
     )
 
     // 顶部三枚工业状态指示灯（扫描中亮蓝青光，损坏亮警示红光）。
@@ -1155,7 +1113,7 @@ internal fun drawXrayPortalFront(
  * @param previewClipPath 复用的缩略图圆角裁剪路径（避免逐帧分配）。
  * @param playBadgePath 复用的视频播放三角路径（避免逐帧分配）。
  */
-internal fun drawLiveIconPixelGrid(
+private fun drawLiveIconPixelGrid(
     drawScope: DrawScope,
     centerX: Float,
     centerY: Float,
@@ -1230,7 +1188,7 @@ internal fun drawLiveIconPixelGrid(
                         color = Color.White.copy(alpha = 0.28f * alpha),
                         topLeft = Offset(cx, cy),
                         size = Size(sliceStep, sliceStep),
-                        style = ICON_GRID_SLICE_STROKE
+                        style = Stroke(width = 1.1f)
                     )
                 }
             }
@@ -1270,7 +1228,7 @@ internal fun drawLiveIconPixelGrid(
         topLeft = Offset(left - 4f, top - 4f),
         size = Size(gridSize + 8f, gridSize + 8f),
         cornerRadius = CornerRadius(12f, 12f),
-        style = ICON_GRID_BORDER_STROKE
+        style = Stroke(width = 2.2f)
     )
 
     // 视频类型在预览框右下角叠加精致播放三角角标；非视频扩展数据（无图时）叠加专属色徽标点。
@@ -1287,7 +1245,7 @@ internal fun drawLiveIconPixelGrid(
             color = Color.White.copy(alpha = 0.92f),
             radius = badgeRadius,
             center = Offset(badgeCenterX, badgeCenterY),
-            style = ICON_GRID_BADGE_STROKE
+            style = Stroke(width = 1.6f)
         )
         val triR = badgeRadius * 0.48f
         playBadgePath.reset()
@@ -1312,7 +1270,7 @@ internal fun drawLiveIconPixelGrid(
             color = cardBorder,
             radius = dotRadius,
             center = dotCenter,
-            style = ICON_GRID_BADGE_STROKE
+            style = Stroke(width = 1.6f)
         )
     }
 
@@ -1359,11 +1317,8 @@ internal fun drawLiveIconPixelGrid(
  * @param scaleX 果冻冲击水平缩放系数。
  * @param scaleY 果冻冲击垂直缩放系数。
  * @param elapsedSec 舞台累计活跃秒数（用于周期性眨眼）。
- * @param isCorrupted 当前项是否损坏；校验终态时表示整批中存在确认损坏的项。
- * @param showVerifyStamp 单项校验是否得出了可以盖章的结论。
- * @param batchSucceeded 恢复或校验整批是否确认成功，控制终态开箱或通过印章。
+ * @param isCorrupted 当前项是否为失败/损坏归档。
  * @param xrayScanProgress 质检 X 光扫描进度（`0f..1f`）。
- * @param reducedMotion 是否使用系统减弱动效的静态构图。
  * @return 主工位纸箱的 2.5D 渲染姿态快照。
  */
 private fun computeMainBoxPose(
@@ -1381,8 +1336,6 @@ private fun computeMainBoxPose(
     scaleY: Float,
     elapsedSec: Float,
     isCorrupted: Boolean,
-    showVerifyStamp: Boolean,
-    batchSucceeded: Boolean,
     xrayScanProgress: Float,
     reducedMotion: Boolean = false
 ): CardboardBoxPose {
@@ -1563,33 +1516,28 @@ private fun computeMainBoxPose(
                 backFlapsClose = 1f,
                 frontFlapsClose = 1f,
                 tapeProgress = 1f,
-                stampProgress = if (showVerifyStamp) stampProg else 0f,
+                stampProgress = stampProg,
                 stampIsCorrupted = isCorrupted,
                 mood = if (isCorrupted) BoxMood.CORRUPTED_ALERT else BoxMood.SEALED_WINK,
                 dispatchSpeedFactor = dispatchT
             )
         }
 
-        ChoreographyPhase.ALL_DONE -> {
-            val opened = direction == ChoreographyDirection.RESTORE && batchSucceeded
-            val hasStamp = direction == ChoreographyDirection.BACKUP ||
-                (direction == ChoreographyDirection.VERIFY && (batchSucceeded || isCorrupted))
-            CardboardBoxPose(
-                originX = baseBoxX,
-                originY = baseBoxY,
-                boxUnit = boxUnit,
-                backFlapsClose = if (opened) 0f else 1f,
-                frontFlapsClose = if (opened) 0f else 1f,
-                tapeProgress = if (opened) 0f else 1f,
-                stampProgress = if (hasStamp) 1f else 0f,
-                stampIsCorrupted = direction == ChoreographyDirection.VERIFY && isCorrupted,
-                mood = when {
-                    direction == ChoreographyDirection.VERIFY && isCorrupted -> BoxMood.CORRUPTED_ALERT
-                    hasStamp || opened -> BoxMood.SEALED_WINK
-                    else -> BoxMood.IDLE
-                }
-            )
-        }
+        ChoreographyPhase.ALL_DONE -> CardboardBoxPose(
+            originX = baseBoxX,
+            originY = baseBoxY,
+            boxUnit = boxUnit,
+            backFlapsClose = if (direction == ChoreographyDirection.RESTORE) 0f else 1f,
+            frontFlapsClose = if (direction == ChoreographyDirection.RESTORE) 0f else 1f,
+            tapeProgress = if (direction == ChoreographyDirection.RESTORE) 0f else 1f,
+            stampProgress = if (direction == ChoreographyDirection.RESTORE) 0f else 1f,
+            stampIsCorrupted = direction == ChoreographyDirection.VERIFY && isCorrupted,
+            mood = if (direction == ChoreographyDirection.VERIFY && isCorrupted) {
+                BoxMood.CORRUPTED_ALERT
+            } else {
+                BoxMood.SEALED_WINK
+            }
+        )
 
         ChoreographyPhase.IDLE -> CardboardBoxPose(
             originX = baseBoxX,
