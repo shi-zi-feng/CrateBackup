@@ -105,35 +105,6 @@ object CartoonCardboardBoxRenderer {
     /** 折耳逻辑长度（合拢时正好覆盖半箱宽度）。 */
     private const val FLAP_LEN = 1.02f
 
-    /** 复用常用等轴测圆角描边对象，消除多工位每帧重复分配 Stroke 的 GC 开销。 */
-    private val ISO_STROKE_1_8 = Stroke(width = 1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val ISO_STROKE_2_0 = Stroke(width = 2.0f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val ISO_STROKE_2_6 = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val ISO_STROKE_2_8 = Stroke(width = 2.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val ISO_STROKE_3_2 = Stroke(width = 3.2f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val STAMP_MARK_STROKE = Stroke(width = 3.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    private val RING_STROKE_2_2 = Stroke(width = 2.2f)
-    private val RING_STROKE_2_4 = Stroke(width = 2.4f)
-    private val FACE_STROKE_2_6 = Stroke(width = 2.6f)
-    private val FACE_STROKE_2_8 = Stroke(width = 2.8f)
-    private val STAMP_RING_3_0 = Stroke(width = 3.0f)
-    private val STAMP_RING_3_2 = Stroke(width = 3.2f)
-
-    /**
-     * 按线宽返回预分配的圆角等轴测 [Stroke]，常见线宽走零分配快速路径。
-     *
-     * @param width 描边线宽（像素）。
-     * @return 对应线宽的 [Stroke] 实例。
-     */
-    private fun cachedIsoStroke(width: Float): Stroke = when (width) {
-        1.8f -> ISO_STROKE_1_8
-        2.0f -> ISO_STROKE_2_0
-        2.6f -> ISO_STROKE_2_6
-        2.8f -> ISO_STROKE_2_8
-        3.2f -> ISO_STROKE_3_2
-        else -> Stroke(width = width, cap = StrokeCap.Round, join = StrokeJoin.Round)
-    }
-
     /**
      * 在纸箱底部绘制柔和的工坊地面椭圆接触阴影（双层叠影，零额外分配）。
      *
@@ -477,7 +448,7 @@ object CartoonCardboardBoxRenderer {
                     color = CrateColors.InkOutline,
                     radius = u * 0.10f,
                     center = mouth,
-                    style = FACE_STROKE_2_6
+                    style = Stroke(width = 2.6f)
                 )
             }
 
@@ -509,7 +480,7 @@ object CartoonCardboardBoxRenderer {
                     color = CrateColors.DangerRed,
                     radius = u * 0.11f,
                     center = mouth,
-                    style = FACE_STROKE_2_8
+                    style = Stroke(width = 2.8f)
                 )
             }
 
@@ -749,7 +720,7 @@ object CartoonCardboardBoxRenderer {
                 color = CrateColors.StampGreen.copy(alpha = ringAlpha),
                 radius = u * (0.38f + stampProgress * 0.55f),
                 center = center,
-                style = RING_STROKE_2_2
+                style = Stroke(width = 2.2f)
             )
         }
 
@@ -763,7 +734,7 @@ object CartoonCardboardBoxRenderer {
             color = CrateColors.StampGreen,
             radius = radius,
             center = center,
-            style = STAMP_RING_3_0
+            style = Stroke(width = 3.0f)
         )
 
         // 印章内部对勾符号 `✓`。
@@ -775,7 +746,7 @@ object CartoonCardboardBoxRenderer {
         drawScope.drawPath(
             path = path,
             color = CrateColors.StampGreen,
-            style = STAMP_MARK_STROKE
+            style = Stroke(width = 3.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
     }
 
@@ -809,7 +780,7 @@ object CartoonCardboardBoxRenderer {
                 color = CrateColors.DangerRed.copy(alpha = ringAlpha),
                 radius = u * (0.40f + stampProgress * 0.58f),
                 center = center,
-                style = RING_STROKE_2_4
+                style = Stroke(width = 2.4f)
             )
         }
 
@@ -823,7 +794,7 @@ object CartoonCardboardBoxRenderer {
             color = CrateColors.DangerRed,
             radius = radius,
             center = center,
-            style = STAMP_RING_3_2
+            style = Stroke(width = 3.2f)
         )
 
         // 印章内部交叉警示符号 `✕`（零分配复用 scratch.pathB）。
@@ -837,7 +808,7 @@ object CartoonCardboardBoxRenderer {
         drawScope.drawPath(
             path = path,
             color = CrateColors.DangerRed,
-            style = STAMP_MARK_STROKE
+            style = Stroke(width = 3.4f, cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
     }
 
@@ -929,7 +900,7 @@ object CartoonCardboardBoxRenderer {
         drawScope.drawPath(
             path = path,
             color = stroke,
-            style = cachedIsoStroke(strokeWidth)
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
         )
     }
 }

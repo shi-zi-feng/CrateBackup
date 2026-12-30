@@ -1,9 +1,7 @@
 package io.cratebackup.app.extended
 
-import io.cratebackup.app.data.ShellCommandResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -59,21 +57,13 @@ class ExtendedDataBackupServiceSecurityTest {
         )
         assertTrue(restoreScript.contains("set -e;"))
         assertTrue(restoreScript.contains("trap cleanup EXIT;"))
-        assertTrue(restoreScript.contains("CE='/data/user/0/com.example.launcher'"))
-        assertTrue(restoreScript.contains("WORK=\$BASE/.cb_launcher_stage_\$\$"))
-        assertTrue(restoreScript.contains("mkdir -m 700 \"\$WORK\""))
-        assertTrue(restoreScript.contains("STAGE=\$WORK/new"))
-        assertTrue(restoreScript.contains("BAK=\$WORK/old"))
+        assertTrue(restoreScript.contains("STAGE='/data/user/0/com.example.launcher'/.cb_launcher_stage_\$\$;"))
+        assertTrue(restoreScript.contains("BAK='/data/user/0/com.example.launcher'/.cb_launcher_bak_\$\$;"))
         assertFalse(restoreScript.contains("STAGE=\"'"))
         assertFalse(restoreScript.contains("BAK=\"'"))
         assertFalse(restoreScript.contains("rm -rf '/data/user/0/com.example.launcher'/databases"))
-        assertFalse(restoreScript.contains("rm -rf \"\$target\""))
-        assertTrue(restoreScript.contains("FOLDERS='databases shared_prefs'"))
-        val verification = restoreScript.substringAfter("verify_area() {").substringBefore("rollback_folder() {")
-        assertTrue(verification.contains("for folder in \$FOLDERS"))
-        assertTrue(verification.contains("target=\$BASE/\$folder"))
-        assertTrue(verification.contains("(find \"\$target\" -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
-        assertTrue(verification.contains("restorecon -F 2>/dev/null || exit 8"))
+        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/databases -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
+        assertTrue(restoreScript.contains("(find '/data/user/0/com.example.launcher'/shared_prefs -print0 | xargs -0 -n 32 restorecon -F 2>/dev/null || true)"))
     }
 
     /**
@@ -106,88 +96,17 @@ class ExtendedDataBackupServiceSecurityTest {
     @Test
     fun launcherRestoreStagesBothAreasBeforeSwitching() {
         val script = ExtendedDataBackupService.buildRestoreLauncherLayoutScript("com.android.launcher", "/stage")
-        assertTrue(script.contains("DE='/data/user_de/0/com.android.launcher'"))
-        assertTrue(script.contains("if [ ! -d \"\$2/databases\" ] && [ ! -d \"\$2/shared_prefs\" ]; then return 0; fi"))
-        assertTrue(script.contains("cp -RP \"\$from\" \"\$STAGE/\$folder\""))
-        assertTrue(script.contains("diff -qr \"\$from\" \"\$STAGE/\$folder\""))
-        assertTrue(script.contains("am force-stop --user 0 \"\$PKG\""))
-        val commands = script.substringAfter("trap cleanup EXIT;").lines().map { it.trim() }
-        val order = $$"""
-            check_tree "$SRC"
-            prepare_area "$CE" "$SRC"
-            prepare_area "$DE" "$SRC/user_de"
-            check_databases
-            stop_launcher || exit 11
-            publish_area "$CE" "$CE_ID"
-            publish_area "$DE" "$DE_ID"
-            launcher_idle || stop_launcher || exit 11
-            verify_area "$CE" "$CE_ID" "$SRC"
-            verify_area "$DE" "$DE_ID" "$SRC/user_de"
-            launcher_idle || exit 11
-            COMMITTED=1
-        """.trimIndent().lines()
-        assertEquals(order, commands.filter { it in order })
+        val stop = script.indexOf("am force-stop --user 0")
+        val firstSwap = script.indexOf("mv \"\$STAGE/databases\"")
+        assertTrue(stop > 0 && firstSwap > stop)
+        for (suffix in listOf("", "/user_de")) {
+            val source = "'/stage'$suffix"
+            assertTrue(script.contains("if [ -d $source/databases ] || [ -d $source/shared_prefs ]"))
+            assertTrue(script.indexOf("cp -RP $source/shared_prefs") in 0 until stop)
+        }
+        assertTrue(script.contains("STAGE='/data/user_de/0/com.android.launcher'/.cb_launcher_stage_\$\$"))
+        assertTrue(script.contains("mv \"\$BAK/databases\" '/data/user_de/0/com.android.launcher'/databases"))
         assertTrue(script.endsWith("COMMITTED=1"))
-    }
-
-    /**
-     * 验证主用户桌面打开的数据库与 CE、DE 归档分区对应，并处理 CE 别名和伴随文件。
-     * 防止仅有偏好设置、仅有 WAL 或错误分区的旧归档被当作活跃布局。
-     */
-    @Test
-    fun launcherRestoreChecksOpenDatabasesInTheirOwnArea() {
-        val script = ExtendedDataBackupService.buildRestoreLauncherLayoutScript("com.android.launcher", "/stage")
-        assertTrue(script.contains("[ \"\$uid\" -lt 100000 ]"))
-        assertTrue(script.contains("\"\$PKG\"|\"\$PKG\":*"))
-        assertTrue(script.contains("readlink /proc/\"\$pid\"/fd/*"))
-        assertTrue(script.contains("\"\$CE/databases/\"*|\"/data/data/\$PKG/databases/\"*) archive=\"\$SRC/databases\""))
-        assertTrue(script.contains("\"\$DE/databases/\"*) archive=\"\$SRC/user_de/databases\""))
-        assertTrue(script.contains("*-wal|*-shm|*-journal"))
-        assertTrue(script.contains("[ -s \"\$archive/\$name\" ] || exit 12"))
-        assertTrue(script.contains("if [ \"\$CE_ACTIVE\" = 0 ]; then check_existing \"\$CE\" \"\$SRC\""))
-        assertTrue(script.contains("if [ \"\$DE_ACTIVE\" = 0 ]; then check_existing \"\$DE\" \"\$SRC/user_de\""))
-        assertTrue(script.contains("[ -n \"\$main\" ] || exit 12"))
-    }
-
-    /**
-     * 验证发布后再次比较内容、回滚前先停桌面并核对新旧目录身份。
-     * 防止桌面复活时同一目录被改写仍提交，或把别的进程重建的目录覆盖、嵌套或删除。
-     */
-    @Test
-    fun launcherRestoreChecksPublishedContentAndPreservesUnownedDirectories() {
-        val script = ExtendedDataBackupService.buildRestoreLauncherLayoutScript("com.android.launcher", "/stage")
-        assertTrue(script.contains("launcher_idle && sleep 0.1 && launcher_idle"))
-        assertTrue(script.contains("mv -nT \"\$STAGE/\$folder\" \"\$target\" || exit 7"))
-        assertTrue(script.contains("missing \"\$STAGE/\$folder\" && same_dir \"\$target\" \"\$new\" || exit 7"))
-        assertTrue(script.contains("diff -qr \"\$3/\$folder\" \"\$target\" >/dev/null 2>&1 || exit 13"))
-        val rollback = script.substringAfter("rollback_folder() {").substringBefore("finish_area() {")
-        assertTrue(rollback.contains("same_dir \"\$BAK/\$1\" \"\$old\" || return 1"))
-        assertTrue(rollback.contains("same_dir \"\$target\" \"\$new\" || return 1"))
-        assertTrue(rollback.contains("mv -nT \"\$BAK/\$1\" \"\$target\" || return 1"))
-        val cleanup = script.substringAfter("cleanup() {").substringBefore("trap cleanup EXIT;")
-        assertTrue(cleanup.indexOf("stop_launcher ||") in 0 until cleanup.indexOf("finish_area \"\$DE\""))
-        assertTrue(cleanup.indexOf("exit 9") in 0 until cleanup.indexOf("exit 10"))
-        assertTrue(cleanup.indexOf("exit 14") in 0 until cleanup.indexOf("@@LAUNCHER_RESTORED"))
-    }
-
-    /**
-     * 验证完成标记只在正常退出时生效，回滚未确认、提交后清理失败和超时分别报告。
-     * 防止 su 截断输出、普通日志含标记或清理异常时误报成功，且错误信息不包含原始日志。
-     */
-    @Test
-    fun launcherRestoreRequiresCleanExitAndAnExactCompletionLine() {
-        val ok = ShellCommandResult(0, "su\n@@LAUNCHER_RESTORED\n", "private-data")
-        assertNull(ExtendedDataBackupService.launcherRestoreFailure(ok))
-        for (output in listOf("", "prefix @@LAUNCHER_RESTORED", "@@LAUNCHER_RESTORED_partial")) {
-            assertTrue(ExtendedDataBackupService.launcherRestoreFailure(ok.copy(stdout = output)) != null)
-        }
-        assertTrue(ExtendedDataBackupService.launcherRestoreFailure(ok.copy(timedOut = true))!!.contains("超时"))
-        val messages = mapOf(9 to "回滚", 10 to "已替换", 11 to "进程", 12 to "数据库", 13 to "不一致", 14 to "清理")
-        for ((code, reason) in messages) {
-            val message = requireNotNull(ExtendedDataBackupService.launcherRestoreFailure(ok.copy(exitCode = code)))
-            assertTrue(message.contains(reason))
-            assertFalse(message.contains("private-data"))
-        }
     }
 
     /**

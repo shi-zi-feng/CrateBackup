@@ -10,7 +10,6 @@ import androidx.work.WorkerParameters
 import io.cratebackup.app.R
 import io.cratebackup.app.data.ArchiveCatalogStore
 import io.cratebackup.app.data.ArchiveOperationGate
-import io.cratebackup.app.data.BackupDirectoryAccess
 import io.cratebackup.app.data.BackupFailureStore
 import io.cratebackup.app.data.BackupPipelineRepository
 import io.cratebackup.app.data.BatchConcurrency
@@ -25,17 +24,30 @@ import io.cratebackup.app.domain.ArchiveRecord
 import io.cratebackup.app.domain.BackupFailureDetails
 import io.cratebackup.app.domain.BackupFailureRecord
 import io.cratebackup.app.domain.BackupMode
+import io.cratebackup.app.domain.BackupSettings
 import io.cratebackup.app.nativebridge.DefaultRustNativeEngine
 import io.cratebackup.app.service.KeepAliveForegroundService
 import io.cratebackup.app.shizuku.ShizukuShellHelper
 import io.cratebackup.app.widget.CrateBackupWidgetProvider
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 定时自动增量备份与版本保留清理后台 Worker。
@@ -44,7 +56,7 @@ import kotlinx.coroutines.flow.first
  * 1. 校验触发条件：若非强制执行（[ScheduleBackupManager.INPUT_FORCE_RUN]），则检查定时开关与夜间时段（`00:00..05:59`）；
  * 2. 尝试通过 [setForeground] 提升为 `dataSync` 前台任务以绕过 WorkManager 10 分钟限制（Android 12+ 后台受限时安全降级）；
  * 3. 确定目标应用集合：优先对历史已备份应用执行增量更新，若仓库为空则备份全部第三方用户应用；
- * 4. 复核所选模式的权限状态和加密凭据，按前台共用的设备并发额度执行增量打包。
+ * 4. 复核所选模式的权限与加密凭据，按前台共用的设备并发额度执行增量打包。
  * 5. 全部目标完成才允许清理，保护锁定记录及所有保留版本依赖的增量链；
  *    在仓库索引与磁盘快照一致时允许回收孤立数据块；
  * 6. 在 `finally` 中释放临时取消标记、刷新桌面小组件统计并恢复后台守护通知文案。
@@ -60,13 +72,19 @@ class ScheduledBackupWorker(
     /**
      * 执行定时或一键触发的后台增量备份与过期快照清理。
      *
+     * 结构化协程等待在途备份与取消标记写入结束后才清理。Shizuku 授权失效时沿用可访问内容的备份降级。
      * @return Root 模式缺少授权、缺少加密凭据、备份未全部完成（含镜像失败）或出现异常时返回 [Result.failure]，条件不满足时跳过，取消时传播取消异常。
      */
     override suspend fun doWork(): Result {
         val forceRun = inputData.getBoolean(ScheduleBackupManager.INPUT_FORCE_RUN, false)
         val settingsRepository = SettingsRepository(applicationContext)
-        val settings = runCatching { settingsRepository.settingsFlow.first() }.getOrNull()
-            ?: return Result.success()
+        val settings = try {
+            settingsRepository.settingsFlow.first()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return Result.success()
+        }
 
         if (!forceRun) {
             if (!settings.scheduleConfig.enabled) {
@@ -104,17 +122,17 @@ class ScheduledBackupWorker(
 
         val cancelFlagFile = File(
             applicationContext.cacheDir,
-            "cancel_scheduled_${System.currentTimeMillis()}.flag"
+            "cancel_scheduled_${UUID.randomUUID()}.flag"
         )
-
-        CrateBackupWidgetProvider.requestUpdate(
-            applicationContext,
-            statusOverride = CrateBackupWidgetProvider.STATUS_RUNNING_INCREMENTAL
-        )
-        KeepAliveForegroundService.updateStatus(applicationContext, "正在执行后台自动增量备份...")
-        tryPromoteToForeground("正在准备后台自动增量备份...")
 
         try {
+            CrateBackupWidgetProvider.requestUpdate(
+                applicationContext,
+                statusOverride = CrateBackupWidgetProvider.STATUS_RUNNING_INCREMENTAL
+            )
+            KeepAliveForegroundService.updateStatus(applicationContext, "正在执行后台自动增量备份...")
+            tryPromoteToForeground("正在准备后台自动增量备份...")
+
             val rootAvailable = settings.mode == BackupMode.ROOT && rootShellHelper.isRootAvailable()
             // ColorOS 可能在任务排队期间回收授权；此时不能继续生成缺失私有数据的备份。
             if (settings.mode == BackupMode.ROOT && !rootAvailable) {
@@ -122,16 +140,15 @@ class ScheduledBackupWorker(
                 return Result.failure()
             }
             if (settings.mode == BackupMode.SHIZUKU && !shizukuShellHelper.hasShizukuPermission()) {
-                // Shizuku 不可用时沿用本地定时备份的降级行为，只尝试当前权限可访问的内容。
-                Log.w(TAG, "当前为 Shizuku 模式但服务未就绪或未授权，本次定时备份仅尝试可用部分")
+                Log.w(TAG, "Shizuku 服务未就绪或未授权，本次后台备份仅尝试可用内容")
             }
             if (settings.encryptionEnabled && settings.defaultPassphrase.isEmpty()) {
                 Log.w(TAG, "后台备份已停止，请重新设置加密口令")
                 return Result.failure()
             }
 
-            if (!BackupDirectoryAccess.ready(applicationContext, rootShellHelper, settings)) {
-                Log.w(TAG, BackupDirectoryAccess.UNAVAILABLE)
+            if (!isBackupDirectoryReady(settings, settingsRepository, rootShellHelper)) {
+                Log.w(TAG, "备份目录不可用，请检查存储挂载和目录授权")
                 return Result.failure()
             }
             val scanResult = appScanner.scanInstalledApps(
@@ -157,78 +174,89 @@ class ScheduledBackupWorker(
             }
 
             val scheduler = DualTrackBackupScheduler(policy = BatchConcurrency(applicationContext, effectiveSettings))
-            val result = scheduler.execute(
-                apps = targetApps,
-                cancelCheck = { isStopped || cancelFlagFile.exists() },
-                onProgress = { snapshot ->
-                    // 仅任务边界刷新通知，多个原生回调不再争抢同一通知栏。
-                    if (snapshot.latestState == null && KeepAliveForegroundService.isRunning) {
-                        val done = snapshot.completedKeys.size + snapshot.failedKeys.size
-                        KeepAliveForegroundService.updateStatus(
-                            applicationContext,
-                            "后台增量备份 · 已完成 $done/${targetApps.size} · 运行中 ${snapshot.activeKeys.size}"
-                        )
-                    }
-                },
-                onItemFinished = { app, _, outcome ->
-                    if (outcome.cancelled || isStopped) {
-                        runCatching { cancelFlagFile.createNewFile() }
-                    } else if (outcome.record == null) {
-                        val safeReason = BackupFailureDetails.sanitizeFailureReason(outcome.error ?: "备份未完成")
-                        try {
-                            failureStore.upsert(
-                                BackupFailureRecord(
-                                    appKey = app.appKey,
-                                    packageName = app.packageName,
-                                    appName = app.appName,
-                                    userId = app.userId,
-                                    userLabel = app.userLabel,
-                                    sessionId = sessionId,
-                                    sessionLabel = sessionLabel,
-                                    createdAtEpochMs = System.currentTimeMillis(),
-                                    backupMode = effectiveSettings.mode,
-                                    reason = safeReason,
-                                    possibleCause = BackupFailureDetails.possibleCauseForReason(safeReason)
-                                )
+            val result = withWorkerCancellationFlag(cancelFlagFile) {
+                scheduler.execute(
+                    apps = targetApps,
+                    cancelCheck = { isStopped || cancelFlagFile.exists() },
+                    onProgress = { snapshot ->
+                        // 仅任务边界刷新通知，多个原生回调不再争抢同一通知栏。
+                        if (snapshot.latestState == null && KeepAliveForegroundService.isRunning) {
+                            val done = snapshot.completedKeys.size + snapshot.failedKeys.size
+                            KeepAliveForegroundService.updateStatus(
+                                applicationContext,
+                                "后台增量备份 · 已完成 $done/${targetApps.size} · 运行中 ${snapshot.activeKeys.size}"
                             )
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            Log.w(TAG, "写入定时备份失败明细异常")
+                        }
+                    },
+                    onItemFinished = { app, _, outcome ->
+                        if (outcome.cancelled || isStopped) {
+                            runCatching { cancelFlagFile.createNewFile() }
+                        } else if (outcome.record == null) {
+                            val safeReason = BackupFailureDetails.sanitizeFailureReason(outcome.error ?: "备份未完成")
+                            try {
+                                failureStore.upsert(
+                                    BackupFailureRecord(
+                                        appKey = app.appKey,
+                                        packageName = app.packageName,
+                                        appName = app.appName,
+                                        userId = app.userId,
+                                        userLabel = app.userLabel,
+                                        sessionId = sessionId,
+                                        sessionLabel = sessionLabel,
+                                        createdAtEpochMs = System.currentTimeMillis(),
+                                        backupMode = effectiveSettings.mode,
+                                        reason = safeReason,
+                                        possibleCause = BackupFailureDetails.possibleCauseForReason(safeReason)
+                                    )
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                Log.w(TAG, "写入定时备份失败明细异常")
+                            }
                         }
                     }
+                ) { app, index, _, progress ->
+                    pipelineRepository.backupSingleApp(
+                        app = app,
+                        index = index,
+                        totalApps = targetApps.size,
+                        settings = effectiveSettings,
+                        effectivePassphrase = passphrase,
+                        cancelFlagFile = cancelFlagFile,
+                        completedPackages = emptySet(),
+                        failedPackages = emptyMap(),
+                        sessionId = sessionId,
+                        sessionLabel = sessionLabel,
+                        onStateUpdate = progress
+                    )
                 }
-            ) { app, index, _, progress ->
-                pipelineRepository.backupSingleApp(
-                    app = app,
-                    index = index,
-                    totalApps = targetApps.size,
-                    settings = effectiveSettings,
-                    effectivePassphrase = passphrase,
-                    cancelFlagFile = cancelFlagFile,
-                    completedPackages = emptySet(),
-                    failedPackages = emptyMap(),
-                    sessionId = sessionId,
-                    sessionLabel = sessionLabel,
-                    onStateUpdate = progress
-                )
             }
 
             // 等待所有工作协程退出，部分成功或取消的批次绝不触发清理。
-            if (!isStopped && !result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size) {
+            currentCoroutineContext().ensureActive()
+            val allCompleted = !result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size
+            if (!isStopped && allCompleted) {
                 val maxRetained = settings.scheduleConfig.maxRetainedSnapshots.coerceAtLeast(1)
-                pruneExpiredUnlockedSessions(
-                    catalogStore = catalogStore,
-                    maxRetainedSnapshots = maxRetained,
-                    backupDirPath = settings.backupDirPath,
-                    rootShellHelper = rootShellHelper,
-                    rootAvailable = rootAvailable
-                )
-                if (!isStopped && File(settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME).isDirectory) {
-                    pipelineRepository.pruneCdcVault(
-                        settings.backupDirPath,
-                        appOwnedDirectory = !rootAvailable && settings.backupDirPath == settingsRepository.defaultBackupDirPath()
+                currentCoroutineContext().ensureActive()
+                if (!isStopped) {
+                    pruneExpiredUnlockedSessions(
+                        catalogStore = catalogStore,
+                        maxRetainedSnapshots = maxRetained,
+                        backupDirPath = settings.backupDirPath,
+                        rootShellHelper = rootShellHelper,
+                        rootAvailable = rootAvailable
                     )
+                }
+                if (!isStopped && File(settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME).isDirectory) {
+                    currentCoroutineContext().ensureActive()
+                    if (!isStopped) {
+                        pipelineRepository.pruneCdcVault(
+                            backupDirPath = settings.backupDirPath,
+                            appOwnedDirectory = !rootAvailable &&
+                                settings.backupDirPath == settingsRepository.defaultBackupDirPath()
+                        )
+                    }
                 }
             }
 
@@ -236,14 +264,13 @@ class ScheduledBackupWorker(
                 TAG,
                 "后台自动增量备份结束，成功 ${result.completedKeys.size}，失败 ${result.failedKeys.size}，总目标 ${targetApps.size}"
             )
-            return if (!result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size) {
+            return if (!isStopped && allCompleted) {
                 Result.success()
             } else {
                 Result.failure()
             }
-        } catch (ce: CancellationException) {
-            runCatching { cancelFlagFile.createNewFile() }
-            throw ce
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
             Log.w(TAG, "后台自动增量备份异常: ${t.javaClass.simpleName}")
             return Result.failure()
@@ -254,6 +281,62 @@ class ScheduledBackupWorker(
                 applicationContext,
                 KeepAliveForegroundService.DEFAULT_STATUS_TEXT
             )
+        }
+    }
+
+    /**
+     * 在 IO 协程中按归档管线的身份选择检查目标目录，每批仅执行一次。
+     * @param settings 批次的目录、授权和运行模式快照。
+     * @param repository 用于识别并创建应用默认目录的设置仓库。
+     * @param rootShellHelper 在原生打包所用的挂载视图检查共享卷的 Root 助手。
+     * @return 目录存在且当前写入身份具有所需权限时返回 `true`。权限异常由 Worker 报告，取消向上传播。
+     */
+    private suspend fun isBackupDirectoryReady(
+        settings: BackupSettings,
+        repository: SettingsRepository,
+        rootShellHelper: RootShellHelper
+    ): Boolean = withContext(Dispatchers.IO) {
+        val directory = File(settings.backupDirPath)
+        val treeUri = settings.backupDirTreeUri
+        val isRootDirect = settings.mode == BackupMode.ROOT &&
+            directory.absolutePath != repository.defaultBackupDirPath() &&
+            RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
+            (treeUri.isNullOrBlank() || RootStoragePathResolver.resolve(treeUri) == settings.backupDirPath)
+        if (isRootDirect) {
+            // 应用 UID 在部分外置卷只能看到目录名，用与打包相同的挂载视图检查访问权限。
+            val path = RootShellHelper.quoteShellArg(settings.backupDirPath)
+            rootShellHelper.execSu("test -d $path && test -r $path && test -w $path && test -x $path").isSuccess
+        } else {
+            directory.isDirectory && directory.canWrite()
+        }
+    }
+
+    /**
+     * 在独立 IO 协程感知 WorkManager 停止信号，让正在执行 JNI 或 Root 命令的任务及时看到取消标记。
+     * 标记写入协程随批次退出，外层在所有子协程退出后再删除标记。
+     * @param cancelFlagFile 本批独有的取消标记文件。
+     * @param execute 执行并等待全部在途任务的结构化批处理。
+     * @return 批次结果，协程取消向上传播，标记写入失败时保留协程取消行为。
+     */
+    private suspend fun <T> withWorkerCancellationFlag(
+        cancelFlagFile: File,
+        execute: suspend () -> T
+    ): T = coroutineScope {
+        val batchJob = coroutineContext[Job]
+        // 先进入监听协程才启动工作线程，防止停止信号在 JNI 开始和监听启动之间丢失。
+        val monitor = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+            try {
+                while (!isStopped) delay(100L)
+            } finally {
+                if (isStopped || batchJob?.isActive == false) {
+                    runCatching { cancelFlagFile.createNewFile() }
+                }
+            }
+        }
+        try {
+            execute()
+        } finally {
+            monitor.cancel()
         }
     }
 
@@ -320,12 +403,15 @@ class ScheduledBackupWorker(
         }
         val toDelete = selectRecordsToPrune(local, maxRetainedSnapshots)
         for (record in toDelete) {
+            currentCoroutineContext().ensureActive()
             if (isStopped) break
             // 子归档删除失败、跨卷引用或清理期间用户锁定时，必须保留当前基线。
             val latest = catalogStore.loadRecords(pruneMissing = false)
             if (latest.none { it.id == record.id && it.archivePath == record.archivePath && !it.isLocked } ||
                 latest.any { it.parentArchiveId == record.id }
             ) continue
+            currentCoroutineContext().ensureActive()
+            if (isStopped) break
 
             val archiveDeleted = deleteManagedPath(
                 path = record.archivePath,
@@ -352,7 +438,8 @@ class ScheduledBackupWorker(
     }
 
     /**
-     * 安全删除普通本地路径或 Root 托管外置卷路径。
+     * 先用应用权限删除可见归档，再为已授权的 Root 托管路径检查特权删除。
+     * 任一可挂起的 Root 操作取消时向上传播，访问异常时保留索引以便复核。
      *
      * @param path 待删除的绝对路径。
      * @param rootShellHelper Root 命令执行助手。
@@ -365,23 +452,22 @@ class ScheduledBackupWorker(
         rootAvailable: Boolean
     ): Boolean {
         val file = File(path)
-        if (runCatching { file.delete() }.getOrDefault(false)) return true
-        if (RootStoragePathResolver.isRootManagedPath(path)) {
-            if (!rootAvailable) {
-                Log.w(TAG, "缺乏 Root 权限，跳过删除受管路径")
-                return false
+        return try {
+            if (file.delete()) {
+                true
+            } else if (rootAvailable && RootStoragePathResolver.isRootManagedPath(path)) {
+                // 外置卷的应用视图可能隐藏真实文件，需在 Root 视图确认删除结果。
+                rootShellHelper.deleteRootPath(path)
+            } else {
+                // 普通模式也可使用 /storage 下的应用专属目录，未知状态时保留索引。
+                Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)
             }
-            return runCatching { rootShellHelper.deleteRootPath(path) }
-                .onFailure { err ->
-                    Log.w(TAG, "Root 删除受管路径异常: ${err.javaClass.simpleName}")
-                }
-                .getOrDefault(false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "删除归档文件异常: ${error.javaClass.simpleName}")
+            false
         }
-        return runCatching {
-            !file.exists()
-        }.onFailure { err ->
-            Log.w(TAG, "删除本地文件异常: ${err.javaClass.simpleName}")
-        }.getOrDefault(false)
     }
 
     companion object {

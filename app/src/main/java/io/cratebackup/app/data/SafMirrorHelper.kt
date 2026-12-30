@@ -98,12 +98,12 @@ class SafMirrorHelper(private val context: Context) {
      * 将本地归档文件安全镜像复制到指定的 SAF 目录树 URI 中。
      *
      * 采用“先写临时文档并校验字节数 -> 将旧镜像重命名为备份 -> 重命名临时文档为目标名 -> 删除旧备份”的两阶段替换流程，
-     * 确保中途写入失败、空间不足、OOM 或协程取消时均保留原有完好镜像且清理半成品文档。
+     * 流式复制和文档更新在 IO 协程执行，发布前发生读写失败或取消时回滚旧镜像并清理临时文档。
      *
      * @param localArchiveFile 已生成的本地归档文件。
      * @param treeUriString 用户授权的 SAF 目录树 URI 字符串。
-     * @param cancelCheck IO 线程轮询取消请求，发布前取消时清理临时文档并保留旧镜像。
-     * @return 复制且替换成功返回 `true`；URI 无效、权限过期或写入/重命名失败返回 `false`。
+     * @param cancelCheck IO 线程轮询的取消信号，用于同步 JNI 或 Root 的协作取消状态。
+     * @return 复制并替换成功返回 `true`，文件无效、权限过期、镜像发布前检测到取消标记或 I/O 失败时返回 `false`，协程取消向上传播。
      */
     suspend fun mirrorArchiveToTree(
         localArchiveFile: File,
@@ -149,14 +149,15 @@ class SafMirrorHelper(private val context: Context) {
                     stream.flush()
                 }
             }
-            activeContext.ensureActive()
-            if (cancelCheck() || totalWritten != expectedSize) {
+            if (totalWritten != expectedSize) {
                 return@withContext false
             }
             val reportedSize = created.length()
-            if (expectedSize > 0L && reportedSize > 0L && reportedSize != expectedSize) {
+            if (reportedSize > 0L && reportedSize != expectedSize) {
                 return@withContext false
             }
+            activeContext.ensureActive()
+            if (cancelCheck()) return@withContext false
 
             // 先把旧镜像改名留作回滚备份，再把已校验的临时文档改名为正式目标名，避免提前删除导致数据丢失。
             val oldDoc = existingDoc
@@ -167,7 +168,9 @@ class SafMirrorHelper(private val context: Context) {
                 }
                 existingRenamedToBackup = true
             }
-            if (!created.renameTo(targetName) || created.name != targetName) {
+            // 提供方可能在旧文档改名期间收到取消，也可能自动调整新文档名称。
+            activeContext.ensureActive()
+            if (cancelCheck() || !created.renameTo(targetName) || created.name != targetName) {
                 return@withContext false
             }
             succeeded = true
@@ -181,7 +184,7 @@ class SafMirrorHelper(private val context: Context) {
             false
         } finally {
             if (!succeeded) {
-                // 先腾出目标名称，避免提供方已改名但回报失败导致旧镜像无法回滚。
+                // 先腾出目标名，避免提供方在文件改名后报告失败阻塞旧镜像回滚。
                 runCatching { tempDoc?.delete() }
                 if (existingRenamedToBackup) {
                     runCatching { existingDoc?.renameTo(targetName) }

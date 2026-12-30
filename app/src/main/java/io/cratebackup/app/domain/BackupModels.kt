@@ -644,7 +644,6 @@ data class AppItem(
  * @property cloudConfig 云端 / NAS（WebDAV / SFTP / SMB）远程备份配置。
  * @property showMediaThumbnailsInAnimation 打包/解包动画中是否显示隐私模糊处理后的真实照片/视频缩略图（默认开启，零落盘）。
  * @property performance 应用备份和批量校验的调度偏好。
- * @property workshop 备份及校验动画的独立偏好，不影响恢复流程。
  */
 data class BackupSettings(
     val oobeCompleted: Boolean = false,
@@ -1026,7 +1025,7 @@ data class BackupFailureRecord(
  * @property totalCount 本次批量还原选中的归档总数。
  * @property progressFraction 总体或当前归档的还原进度比例（0.0f..1.0f）。
  * @property message 面向用户的还原状态说明。
- * @property completedIds 本批次已完成恢复流程或已移交系统安装器的归档 ID。
+ * @property completedIds 本批次已成功还原的归档 ID 集合。
  * @property failedIds 本批次还原失败的归档 ID 到错误原因的映射。
  * @property bytesRestored 已成功还原的归档大小之和，不计入失败和正在解包的项目。
  * @property totalBytes 本批次选中归档的总字节数。
@@ -1035,7 +1034,6 @@ data class BackupFailureRecord(
  * @property batchArchives 启动时的有序归档列表，不因仓库刷新改变正在展示的队列。
  * @property activeFractions 按归档 ID 记录实时进度，只包含正在运行的项。
  * @property isCancelling 是否已停止派发并等待正在执行的事务收尾。
- * @property awaitingInstallerIds 已移交系统安装器并等待用户确认的归档 ID，属于已处理项。
  */
 data class RestoreUiState(
     val stage: RestoreStage = RestoreStage.IDLE,
@@ -1054,6 +1052,5 @@ data class RestoreUiState(
     val extendedVisualFrames: Map<String, List<ExtendedVisualFrame>> = emptyMap(),
     val batchArchives: List<ArchiveRecord> = emptyList(),
     val activeFractions: Map<String, Float> = emptyMap(),
-    val isCancelling: Boolean = false,
-    val awaitingInstallerIds: Set<String> = emptySet()
+    val isCancelling: Boolean = false
 )

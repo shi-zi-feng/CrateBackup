@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.dp
 import androidx.documentfile.provider.DocumentFile
 import io.cratebackup.app.data.ExtendedDataSourceStore
 import io.cratebackup.app.domain.AppThemeStyle
+import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.ExtendedDataEstimate
 import io.cratebackup.app.domain.ExtendedDataType
 import io.cratebackup.app.domain.MediaFolderBucket
@@ -174,7 +175,7 @@ fun ExtendedBackupScreen(
     var videosExpanded by rememberSaveable { mutableStateOf(false) }
 
     val selectableTypes = remember { ExtendedDataType.selectableEntries }
-    val useRootMediaBypass = uiState.rootAvailable
+    val useRootMediaBypass = uiState.rootAvailable || uiState.settings.mode == BackupMode.ROOT
 
     /**
      * 刷新单项扩展数据的异步预计大小与媒体文件夹列表。
@@ -262,6 +263,7 @@ fun ExtendedBackupScreen(
         }
     }
 
+    /** 接收笔记或录音来源目录授权并持久化目录名称。 */
     val directoryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -778,13 +780,13 @@ fun ExtendedBackupScreen(
  * @param rootAvailable 设备是否具备可用 Root 权限。
  * @param isEstimating 是否正在异步估算本项大小。
  * @param estimate 异步估算结果（未完成时为 `null`）。
- * @param selectedSourceFolder 笔记、录音或文件备份已选的 SAF 来源目录名称。
+ * @param selectedSourceFolder 笔记、录音、文件来源名或相册媒体统计用 SAF 目录名。
  * @param excludedMediaFolders 相册类卡片当前被取消勾选的文件夹相对路径集合。
  * @param mediaExclusionCorrupt 相册类卡片持久化排除集是否损坏（为 `true` 时锁定卡片并禁止展开勾选）。
  * @param isFolderDropdownExpanded 相册文件夹下拉列表是否处于展开状态。
  * @param reducedMotion 是否启用减弱动效。
  * @param onToggleCard 切换卡片勾选状态回调。
- * @param onSelectSourceFolder 选择或更换笔记/录音来源文件夹回调。
+ * @param onSelectSourceFolder 选择或更换用户文件、笔记/录音来源或相册媒体统计目录回调。
  * @param onToggleFolderDropdown 展开或收起相册文件夹下拉列表回调。
  * @param onToggleMediaFolder 切换单个相册文件夹勾选状态回调。
  * @param onResetCorruptMediaExclusion 点击检查并重置已损坏排除配置回调。

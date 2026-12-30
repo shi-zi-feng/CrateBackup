@@ -160,7 +160,7 @@ private enum class SubFlowRoute(val depth: Int) {
  * - 主框架与子流程之间采用 [MotionTokens.directionalHorizontalSlideSpec] 方向性水平滑动；
  * - 顶层三标签切换采用 [MotionTokens.directionalTabSwitchSpec] 轻量方向性微移。
  *
- * @param viewModel 应用主状态管理 ViewModel，负责异步复核所选运行模式、保存引导设置及管理任务生命周期。
+ * @param viewModel 应用主状态管理 ViewModel。
  */
 @Composable
 fun CrateBackupApp(
@@ -255,7 +255,7 @@ fun CrateBackupApp(
                         onRequestShizukuPermission = viewModel::requestShizukuPermission,
                         onVerifyModePermission = viewModel::verifyOobeModePermission,
                         onRefreshBatteryOptimization = viewModel::refreshBatteryOptimizationStatus,
-                        onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onFailure ->
+                        onCompleteOobe = { mode, customDirPath, treeUri, themeStyle, keepAlive, autoSchedule, onPermissionDenied ->
                             viewModel.completeOobe(
                                 mode = mode,
                                 customDirPath = customDirPath,
@@ -263,7 +263,7 @@ fun CrateBackupApp(
                                 themeStyle = themeStyle,
                                 keepAliveEnabled = keepAlive,
                                 enableAutoSchedule = autoSchedule,
-                                onFailure = onFailure
+                                onPermissionDenied = onPermissionDenied
                             )
                         }
                     )

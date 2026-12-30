@@ -1,7 +1,8 @@
 package io.cratebackup.app.ui.screens
 
+import android.content.Intent
 import android.net.Uri
-import io.cratebackup.app.data.RootStoragePathResolver
+import androidx.documentfile.provider.DocumentFile
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -87,8 +88,8 @@ import kotlinx.coroutines.launch
  * 首次启动四步式 OOBE 引导页。
  *
  * - **第 1 步（1/4 视觉主题）**：卡通纸箱工坊 / Material Design 3，点选实时热切换预览。
- * - **第 2 步（2/4 运行模式）**：选择 Root、Shizuku 或无 Root，并复核该模式所需权限。
- * - **第 3 步（3/4 备份目录）**：使用系统选择器、在 Root 模式下浏览内部共享目录，或使用默认目录。
+ * - **第 2 步（2/4 运行模式）**：Root 全量模式 / Shizuku 增强模式 / 无 Root 轻享模式；必须校验通过真实权限后才允许进入下一步。
+ * - **第 3 步（3/4 备份目录）**：选择并授权备份目录（进入下一步前会复核自定义目录可写性），或沿用默认目录。
  * - **第 4 步（4/4 后台守护 · 可选）**：电池优化白名单、后台保活通知与夜间自动增量备份；完成前再次复核运行模式权限。
  *
  * @param uiState 当前全局 UI 状态。
@@ -96,9 +97,9 @@ import kotlinx.coroutines.launch
  * @param onCheckRoot 重新检测设备 Root 权限回调。
  * @param onCheckShizuku 重新检测 Shizuku 服务状态回调。
  * @param onRequestShizukuPermission 请求 Shizuku 授权回调。
- * @param onVerifyModePermission 在进入目录步骤前挂起复核所选模式的权限，由调用方调度系统 I/O。
- * @param onRefreshBatteryOptimization 返回前台时刷新电池优化白名单状态。
- * @param onCompleteOobe 提交所选模式、目录、主题、保活和计划配置；保存失败时在主线程回传原因及是否返回目录步骤。
+ * @param onVerifyModePermission 实时复核指定运行模式是否真正拥有所需权限的挂起回调。
+ * @param onRefreshBatteryOptimization 从系统设置页返回后静默刷新电池优化白名单状态的回调。
+ * @param onCompleteOobe 完成引导进入主界面回调；最后一个参数用于落盘前二次复核失败时回退到模式选择步并提示原因。
  */
 @Composable
 fun OobeScreen(
@@ -116,7 +117,7 @@ fun OobeScreen(
         themeStyle: AppThemeStyle,
         keepAliveEnabled: Boolean,
         enableAutoSchedule: Boolean,
-        onFailure: (String, Boolean) -> Unit
+        onPermissionDenied: (String) -> Unit
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -137,8 +138,6 @@ fun OobeScreen(
     var modeValidationError by rememberSaveable { mutableStateOf<String?>(null) }
     var isVerifyingMode by remember { mutableStateOf(false) }
     var selectedTreeUri by rememberSaveable { mutableStateOf(uiState.settings.backupDirTreeUri) }
-    var rootDirectory by rememberSaveable { mutableStateOf<String?>(null) }
-    var showRootPicker by rememberSaveable { mutableStateOf(false) }
     var directoryError by rememberSaveable { mutableStateOf<String?>(null) }
     var lastDirectoryError by remember { mutableStateOf("") }
     var keepAliveChecked by rememberSaveable { mutableStateOf(false) }
@@ -169,7 +168,7 @@ fun OobeScreen(
 
     // 仅在用户尚未手动点选模式时，随异步权限探测结果更新推荐模式，避免覆盖用户显式选择。
     LaunchedEffect(uiState.rootAvailable, uiState.shizukuAvailable, uiState.shizukuGranted) {
-        if (currentStep <= 2 && !userHasManuallySelectedMode) {
+        if (!userHasManuallySelectedMode) {
             selectedMode = resolveInitialOobeMode(
                 rootAvailable = uiState.rootAvailable,
                 shizukuAvailable = uiState.shizukuAvailable,
@@ -201,28 +200,35 @@ fun OobeScreen(
     }
 
     /**
-     * 将确认后的引导配置交给 ViewModel 异步复核与保存，等待期间禁用完成按钮。
-     * 保存失败时回到需要修复的步骤，成功后由持久化状态切换到主界面。
+     * 在完成引导进入主界面前执行权限复核，防止在后续步骤停留期间权限被回收仍带病进入。
      *
      * @param keepAlive 是否开启后台保活通知。
      * @param autoSchedule 是否开启夜间自动增量备份。
      */
     fun finishOobeWithValidation(keepAlive: Boolean, autoSchedule: Boolean) {
         if (isVerifyingMode) return
-        isVerifyingMode = true
-        onCompleteOobe(
-            selectedMode,
-            rootDirectory.takeIf { selectedMode == BackupMode.ROOT },
-            selectedTreeUri,
-            selectedTheme,
-            keepAlive,
-            autoSchedule
-        ) { reason, directoryFailure ->
-            isVerifyingMode = false
-            if (directoryFailure) {
-                directoryError = reason
-                currentStep = 3
-            } else {
+        scope.launch {
+            if (selectedMode != BackupMode.NON_ROOT) {
+                isVerifyingMode = true
+                val check = try {
+                    onVerifyModePermission(selectedMode)
+                } finally {
+                    isVerifyingMode = false
+                }
+                if (!check.isAllowed) {
+                    modeValidationError = check.reason ?: "当前所选模式缺少必要权限，请重新授权或切换模式"
+                    currentStep = 2
+                    return@launch
+                }
+            }
+            onCompleteOobe(
+                selectedMode,
+                uiState.settings.backupDirPath.ifBlank { null },
+                selectedTreeUri,
+                selectedTheme,
+                keepAlive,
+                autoSchedule
+            ) { reason ->
                 modeValidationError = reason
                 currentStep = 2
             }
@@ -233,17 +239,20 @@ fun OobeScreen(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            rootDirectory = null
-            selectedTreeUri = uri.toString()
-            directoryError = null
-        }
-    }
-    if (showRootPicker && selectedMode == BackupMode.ROOT && uiState.rootAvailable) {
-        RootBackupDirectoryDialog(onDismiss = { showRootPicker = false }) { path ->
-            showRootPicker = false
-            rootDirectory = path
-            selectedTreeUri = null
-            directoryError = null
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+                check(DocumentFile.fromTreeUri(context, uri)?.canWrite() == true) {
+                    "所选目录不可写，请重新选择并授予读写权限"
+                }
+            }.onSuccess {
+                selectedTreeUri = uri.toString()
+                directoryError = null
+            }.onFailure {
+                directoryError = "无法访问所选目录，请重新选择并授予读写权限"
+            }
         }
     }
 
@@ -396,7 +405,6 @@ fun OobeScreen(
                     selected = selectedMode == BackupMode.ROOT,
                     icon = Icons.Rounded.AdminPanelSettings,
                     onClick = {
-                        if (isVerifyingMode) return@OobeOptionCard
                         userHasManuallySelectedMode = true
                         selectedMode = BackupMode.ROOT
                         modeValidationError = null
@@ -415,7 +423,6 @@ fun OobeScreen(
                     selected = selectedMode == BackupMode.SHIZUKU,
                     icon = Icons.Rounded.Bolt,
                     onClick = {
-                        if (isVerifyingMode) return@OobeOptionCard
                         userHasManuallySelectedMode = true
                         selectedMode = BackupMode.SHIZUKU
                         modeValidationError = null
@@ -430,7 +437,6 @@ fun OobeScreen(
                     selected = selectedMode == BackupMode.NON_ROOT,
                     icon = Icons.Rounded.VerifiedUser,
                     onClick = {
-                        if (isVerifyingMode) return@OobeOptionCard
                         userHasManuallySelectedMode = true
                         selectedMode = BackupMode.NON_ROOT
                         modeValidationError = null
@@ -478,11 +484,9 @@ fun OobeScreen(
                         enabled = modePermissionCheck.isAllowed && !isVerifyingMode,
                         onClick = {
                             if (isVerifyingMode) return@CartoonButton
-                            // 固定待校验的模式，避免异步权限结果改变当前确认对象。
-                            userHasManuallySelectedMode = true
-                            isVerifyingMode = true
                             scope.launch {
                                 // 进入下一步前再执行一次实时复核，防止选择后权限恰好被撤销或服务断开。
+                                isVerifyingMode = true
                                 val check = try {
                                     onVerifyModePermission(selectedMode)
                                 } finally {
@@ -490,11 +494,6 @@ fun OobeScreen(
                                 }
                                 if (check.isAllowed) {
                                     modeValidationError = null
-                                    if (selectedMode != BackupMode.ROOT) {
-                                        rootDirectory = null
-                                        showRootPicker = false
-                                    }
-                                    directoryError = null
                                     currentStep = 3
                                 } else {
                                     modeValidationError = check.reason ?: "当前所选模式尚未获得所需权限"
@@ -529,15 +528,19 @@ fun OobeScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (selectedTreeUri == null && rootDirectory == null) "默认备份目录" else "已选择备份目录",
+                                text = if (selectedTreeUri == null) "默认备份目录" else "已选择备份目录",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = rootDirectory ?: selectedTreeUri?.let { tree ->
-                                    RootStoragePathResolver.resolve(tree) ?: Uri.decode(tree.substringAfterLast('/'))
-                                } ?: uiState.settings.backupDirPath.ifBlank { "默认应用专属目录" },
+                                text = selectedTreeUri?.let { tree ->
+                                    runCatching {
+                                        DocumentFile.fromTreeUri(context, Uri.parse(tree))?.name
+                                    }.getOrNull() ?: Uri.decode(tree.substringAfterLast('/'))
+                                } ?: uiState.settings.backupDirPath.ifBlank {
+                                    "默认应用专属目录（无需额外授权）"
+                                },
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 3,
@@ -546,7 +549,7 @@ fun OobeScreen(
                         }
                         Spacer(modifier = Modifier.size(10.dp))
                         CartoonButton(
-                            text = "系统选择",
+                            text = "选择目录",
                             leadingIcon = Icons.Rounded.FolderOpen,
                             containerColor = CrateColors.KraftPaperSurface,
                             onClick = { directoryPicker.launch(selectedTreeUri?.let(Uri::parse)) }
@@ -554,15 +557,6 @@ fun OobeScreen(
                     }
                 }
 
-                if (selectedMode == BackupMode.ROOT) {
-                    CartoonButton(
-                        text = "使用 Root 浏览内部存储",
-                        containerColor = CrateColors.KraftPaperSurface,
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = uiState.rootAvailable,
-                        onClick = { showRootPicker = true }
-                    )
-                }
                 AnimatedVisibility(
                     visible = directoryError != null,
                     enter = MotionTokens.expandCollapseEnter(reducedMotion),
@@ -575,18 +569,14 @@ fun OobeScreen(
                     )
                 }
                 AnimatedVisibility(
-                    visible = selectedTreeUri != null || rootDirectory != null,
+                    visible = selectedTreeUri != null,
                     enter = MotionTokens.expandCollapseEnter(reducedMotion),
                     exit = MotionTokens.expandCollapseExit(reducedMotion)
                 ) {
                     CartoonButton(
                         text = "改用默认目录",
                         containerColor = CrateColors.KraftPaperSurface,
-                        onClick = {
-                            rootDirectory = null
-                            selectedTreeUri = null
-                            directoryError = null
-                        }
+                        onClick = { selectedTreeUri = null; directoryError = null }
                     )
                 }
 
@@ -607,6 +597,17 @@ fun OobeScreen(
                         containerColor = CrateColors.TapeAmber,
                         modifier = Modifier.weight(0.58f),
                         onClick = {
+                            val tree = selectedTreeUri
+                            if (tree != null) {
+                                // 若用户沿用了先前保存或已选择的 SAF 目录，推进前再次确认读写权限仍然有效。
+                                val writable = runCatching {
+                                    DocumentFile.fromTreeUri(context, Uri.parse(tree))?.canWrite() == true
+                                }.getOrDefault(false)
+                                if (!writable) {
+                                    directoryError = "所选目录当前不可写或权限已失效，请重新选择目录或改用默认目录"
+                                    return@CartoonButton
+                                }
+                            }
                             directoryError = null
                             currentStep = 4
                         }

@@ -11,7 +11,7 @@ import org.json.JSONArray
 import org.json.JSONException
 
 /**
- * 存储用户通过 SAF 选择的笔记/录音来源文件夹配置，以及相册照片/视频的文件夹勾选过滤配置。
+ * 存储用户通过 SAF 选择的笔记/录音来源目录，以及相册媒体文件夹排除配置。
  *
  * 相册文件夹过滤采用「默认全选、持久化排除集」策略：
  * - 用户未手动取消任何文件夹时，自动包含全部新发现与已有相册文件夹；
@@ -225,4 +225,5 @@ object ExtendedDataSourceStore {
      * @return 键名。
      */
     private fun excludedFoldersKey(kind: MediaKind) = "media_${kind.archiveSubDir}_excluded_folders_json"
+
 }

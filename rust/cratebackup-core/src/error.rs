@@ -13,8 +13,6 @@ pub type CoreResult<T> = Result<T, CoreError>;
 pub enum CoreError {
     /// 文件系统或流式 I/O 错误。
     Io(String),
-    /// 已观察到的备份源发生变化。保存完整归档键供重扫核对，面向用户展示时才脱敏。
-    SourceUnstable(String),
     /// 调用方传入了无效参数（例如空路径或数组长度不匹配）。
     InvalidArgument(String),
     /// 归档头魔数、帧格式、压缩流或 tar 结构损坏。
@@ -41,21 +39,6 @@ pub enum CoreError {
 }
 
 impl CoreError {
-    /// 保存已观察源的归档相对路径，用于重扫时精确核对；不访问磁盘，不修改调用方的路径。
-    pub(crate) fn source_unstable(archive_path: &str) -> Self {
-        Self::SourceUnstable(archive_path.to_owned())
-    }
-
-    /// 分类已观察源路径的查询错误：明确路径的缺失允许重扫，其他 I/O 或取消错误按原语义返回。
-    /// 参数为该源的归档键和文件系统错误，此函数不接收输出侧或首次打开显式输入的错误。
-    pub(crate) fn observed_source_io(archive_path: &str, err: std::io::Error) -> Self {
-        if !archive_path.is_empty() && err.kind() == std::io::ErrorKind::NotFound {
-            Self::source_unstable(archive_path)
-        } else {
-            Self::io_with_path(archive_path, err)
-        }
-    }
-
     /// 判断当前错误是否由用户取消任务触发。
     ///
     /// 返回 `true` 表示任务被主动取消，调用方应据此设置返回 JSON 中的 `cancelled: true`。
@@ -104,9 +87,6 @@ impl fmt::Display for CoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoreError::Io(msg) => write!(f, "I/O error: {}", msg),
-            CoreError::SourceUnstable(path) => {
-                write!(f, "备份期间源文件发生变化：{}", sanitize_error_path(path))
-            }
             CoreError::InvalidArgument(msg) => write!(f, "Invalid argument: {}", msg),
             CoreError::InvalidArchive(msg) => write!(f, "Invalid archive: {}", msg),
             CoreError::AuthFailed(msg) => write!(f, "Authentication failed: {}", msg),
