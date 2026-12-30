@@ -138,6 +138,27 @@ class RootShellHelperTest {
     }
 
     /**
+     * 验证运行时权限 Root 脚本在单项授予失败后仍继续执行后续权限，并以非零终态和受控标记暴露失败。
+     *
+     * 该回归保护恢复结果不再把 `pm grant` 失败吞掉后伪装成权限全部还原成功。
+     * @return 无；脚本结构不满足失败传播契约时由 JUnit 报告。
+     */
+    @Test
+    fun buildRegrantRuntimePermissionsScript_reportsFailuresWithoutSkippingLaterPermissions() {
+        val script = RootShellHelper.buildRegrantRuntimePermissionsScript(
+            userId = 10,
+            packageName = "com.example.app",
+            permissions = listOf("android.permission.CAMERA", "android.permission.RECORD_AUDIO")
+        )
+
+        assertTrue(script.contains("if ! pm grant --user 10 'com.example.app' 'android.permission.CAMERA'"))
+        assertTrue(script.contains("@@PERMISSION_FAILED:android.permission.CAMERA"))
+        assertTrue(script.contains("@@PERMISSION_FAILED:android.permission.RECORD_AUDIO"))
+        assertTrue(script.contains("exit \$failed"))
+        assertFalse(script.contains("|| true"))
+    }
+
+    /**
      * 验证明文 XML `settings_ssaid.xml` 可正确提取 SSAID，而 Android 12+ ABX 二进制内容安全返回 `null`。
      */
     @Test

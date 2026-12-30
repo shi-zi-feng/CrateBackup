@@ -236,7 +236,7 @@ class ScheduledBackupWorker(
             // 等待所有工作协程退出，部分成功或取消的批次绝不触发清理。
             currentCoroutineContext().ensureActive()
             val allCompleted = !result.cancelled && result.failedKeys.isEmpty() && result.completedKeys.size == targetApps.size
-            if (!isStopped && allCompleted) {
+            if (!isStopped && allCompleted && shouldRunAutomaticRetention(forceRun)) {
                 val maxRetained = settings.scheduleConfig.maxRetainedSnapshots.coerceAtLeast(1)
                 currentCoroutineContext().ensureActive()
                 if (!isStopped) {
@@ -248,6 +248,11 @@ class ScheduledBackupWorker(
                         rootAvailable = rootAvailable
                     )
                 }
+            } else if (!isStopped && allCompleted && forceRun) {
+                // 一键备份是用户显式触发的创建操作，不能顺带清理同卷内来源不明的旧归档。
+                Log.i(TAG, "一键增量备份完成，跳过自动留存清理以保护现有归档")
+            }
+            if (!isStopped && allCompleted) {
                 if (!isStopped && File(settings.backupDirPath, BackupPipelineRepository.CDC_VAULT_DIR_NAME).isDirectory) {
                     currentCoroutineContext().ensureActive()
                     if (!isStopped) {
@@ -477,6 +482,15 @@ class ScheduledBackupWorker(
         private const val FAILURES_FILE_NAME = "cratebackup_failures.json"
         /** WorkManager 前台通知独立 ID，避免与 [KeepAliveForegroundService.NOTIFICATION_ID] 冲突。 */
         private const val WORKER_NOTIFICATION_ID = 4104
+
+        /**
+         * 判断成功的一键备份是否可以运行自动留存删除。
+         *
+         * 一键操作仅代表用户要求创建备份，当前记录模型无法区分旧手动归档和自动归档，因此必须跳过会话删除。
+         * @param forceRun 是否为绕过定时条件的一键手动触发。
+         * @return 自动定时任务返回 `true`，一键手动触发返回 `false`。
+         */
+        internal fun shouldRunAutomaticRetention(forceRun: Boolean): Boolean = !forceRun
 
         /**
          * 判断本地小时（24 小时制 `0..23`）是否处于夜间静默窗口 `00:00..05:59`（含 `0` 点至 `5` 点整小时段，不含 `6` 点及以后）。

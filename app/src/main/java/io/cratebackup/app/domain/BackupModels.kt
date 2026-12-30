@@ -562,7 +562,17 @@ enum class RestoreStage {
     /**
      * 还原流程执行失败。
      */
-    FAILED
+    FAILED,
+
+    /**
+     * 主要数据步骤已完成，但部分附属内容未能恢复。
+     */
+    PARTIAL,
+
+    /**
+     * 归档已交给系统安装器，等待用户在系统界面确认安装。
+     */
+    WAITING_FOR_INSTALLER
 }
 
 /**
@@ -1027,6 +1037,8 @@ data class BackupFailureRecord(
  * @property message 面向用户的还原状态说明。
  * @property completedIds 本批次已成功还原的归档 ID 集合。
  * @property failedIds 本批次还原失败的归档 ID 到错误原因的映射。
+ * @property warningIds 主恢复步骤完成但附属内容未完成的归档 ID 到说明的映射。
+ * @property awaitingInstallerIds 已移交系统安装器、尚无最终安装结果的归档 ID 到提示的映射。
  * @property bytesRestored 已成功还原的归档大小之和，不计入失败和正在解包的项目。
  * @property totalBytes 本批次选中归档的总字节数。
  * @property isEngineFinished 后台还原引擎是否已全部结束（用于提示前端可跳过剩余追赶动画）。
@@ -1046,6 +1058,8 @@ data class RestoreUiState(
     val message: String = "",
     val completedIds: Set<String> = emptySet(),
     val failedIds: Map<String, String> = emptyMap(),
+    val warningIds: Map<String, String> = emptyMap(),
+    val awaitingInstallerIds: Map<String, String> = emptyMap(),
     val bytesRestored: Long = 0L,
     val totalBytes: Long = 0L,
     val isEngineFinished: Boolean = false,

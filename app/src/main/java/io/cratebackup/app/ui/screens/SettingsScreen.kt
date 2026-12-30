@@ -100,6 +100,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.cratebackup.app.BuildConfig
+import io.cratebackup.app.data.RootStoragePathResolver
 import io.cratebackup.app.domain.AppThemeStyle
 import io.cratebackup.app.domain.BackupMode
 import io.cratebackup.app.domain.BackupSettings
@@ -154,7 +155,7 @@ private fun ConcurrencySlider(title: String, value: Int, onCommit: (Int) -> Unit
  * 分组结构：
  * 1. **外观与体验**：界面主题风格实时切换（卡通纸箱工坊 / Material Design 3）与双色预览胶囊。
  * 2. **权限与备份模式**：Root / Shizuku / 无 Root 模式切换、权限状态检测与 Shizuku 授权入口。
- * 3. **存储与压缩引擎**：性能与并发、Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像。
+ * 3. **存储与压缩引擎**：性能与并发、Zstandard 压缩等级、BLAKE3 智能增量备份、CDC 块级去重仓与冗余清理、系统应用显示开关、备份目录与 SAF 镜像，并提示未加密 CDC 与 SAF 镜像的限制。
  * 4. **安全与自动化**：归档密码保护与默认口令、定时自动增量备份策略、后台保活守护与电池优化白名单。
  * 5. **传输与高级工具**：局域网互传 / FTP / 性能压测实验室统一入口卡片。
  *
@@ -642,6 +643,11 @@ fun SettingsScreen(
                         SettingsGroupDivider()
 
                         // 3.3 CDC 块级去重仓与冗余清理。
+                        val cdcSafMirrorWarningVisible = settings.cdcDedupeEnabled &&
+                            !settings.backupDirTreeUri.isNullOrBlank() &&
+                            !(settings.mode == BackupMode.ROOT &&
+                                RootStoragePathResolver.isRootManagedPath(settings.backupDirPath) &&
+                                RootStoragePathResolver.resolve(settings.backupDirTreeUri) == settings.backupDirPath)
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SettingsSwitchRow(
                                 title = "省空间块级去重仓 (CDC)",
@@ -649,6 +655,13 @@ fun SettingsScreen(
                                 checked = settings.cdcDedupeEnabled,
                                 onCheckedChange = onUpdateCdcDedupeEnabled
                             )
+                            if (cdcSafMirrorWarningVisible) {
+                                Text(
+                                    text = "未加密 CDC 快照不能单独镜像到 SAF。触发备份时，本地快照会保留并锁定，但该项会报告镜像失败。Root 直接写入与 SAF 选择相同的外置目录时不受此限制。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = scheme.error
+                                )
+                            }
                             CartoonButton(
                                 text = "清理冗余数据块",
                                 leadingIcon = Icons.Rounded.CleaningServices,

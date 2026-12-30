@@ -1,6 +1,8 @@
 package io.cratebackup.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -8,8 +10,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import io.cratebackup.app.service.RuntimePermissionHelper
 import io.cratebackup.app.ui.CrateBackupApp
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * CrateBackup（高级备份）应用主入口 Activity。
@@ -75,6 +83,13 @@ class MainActivity : ComponentActivity() {
         callbacks.forEach { it(allGranted) }
     }
 
+    /** 系统安装器返回后完成挂起的恢复项，静态持有可跨 Activity 配置变更交付结果。 */
+    private val systemApkInstallerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        pendingSystemApkInstall.getAndSet(null)?.complete(result.resultCode == Activity.RESULT_OK)
+    }
+
     /**
      * 初始化沉浸式边到边显示并挂载 [CrateBackupApp]，随后在首次启动时自动申请缺失的通知与
      * 应用列表权限（每项权限仅自动弹窗一次，避免每次冷启动反复打扰用户）。
@@ -85,7 +100,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            CrateBackupApp()
+            CrateBackupApp(
+                onInstallApk = ::installApkWithSystemInstaller
+            )
         }
         // 在首帧挂载后检查缺失的通知/应用列表权限，确保平板等新装设备也能立即弹出授权引导。
         window.decorView.post {
@@ -228,7 +245,46 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * 使用系统安装器恢复单个 APK，并在系统返回成功或取消结果后结束挂起调用。
+     *
+     * Activity Result 启动在主线程执行，恢复协程可在后台线程等待，不阻塞界面；共享挂起结果
+     * 允许系统页面期间发生的 Activity 重建仍把结果交给原恢复任务。一次只允许一个系统安装流程。
+     *
+     * @param apkFile 已解包并由 FileProvider 授权读取的 APK。
+     * @return 仅系统返回 `RESULT_OK` 时为真；启动失败、安装失败或用户取消均为假。
+     */
+    @Suppress("DEPRECATION")
+    suspend fun installApkWithSystemInstaller(apkFile: File): Boolean {
+        val result = CompletableDeferred<Boolean>()
+        val started = withContext(Dispatchers.Main.immediate) {
+            if (!pendingSystemApkInstall.compareAndSet(null, result)) return@withContext false
+            runCatching {
+                val contentUri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "${packageName}.fileprovider",
+                    apkFile
+                )
+                // 通过返回结果确认安装是否完成，单凭启动系统安装页无法判定用户是否取消。
+                val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                    setDataAndType(contentUri, "application/vnd.android.package-archive")
+                    putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                systemApkInstallerLauncher.launch(intent)
+                true
+            }.getOrElse {
+                pendingSystemApkInstall.compareAndSet(result, null)
+                false
+            }
+        }
+        if (!started) return false
+        return result.await()
+    }
+
     private companion object {
+        /** 等待系统安装器最终结果的单槽协调器，避免并行弹出多个安装确认界面。 */
+        val pendingSystemApkInstall = AtomicReference<CompletableDeferred<Boolean>?>(null)
         const val TAG = "CrateBackup.Perms"
         const val PREFERENCES_NAME = "cratebackup_runtime_permissions"
         const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "post_notifications_requested"

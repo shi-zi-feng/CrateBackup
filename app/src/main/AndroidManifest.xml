@@ -130,6 +130,15 @@
             </intent-filter>
         </service>
 
+        <!-- Shizuku 在应用进程启动时通过此 Provider 投递 Binder，供授权检测与特权命令使用 -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
         <!-- 提供临时解包 APK 的安全内容 URI 给系统安装器 -->
         <provider
             android:name="androidx.core.content.FileProvider"

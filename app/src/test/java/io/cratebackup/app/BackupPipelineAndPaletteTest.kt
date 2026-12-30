@@ -268,7 +268,7 @@ class BackupPipelineAndPaletteTest {
     }
 
     /**
-     * 验证校验与非 Root 还原流程：归档解包后能正确定位 `base.apk` 并调用系统安装器回调。
+     * 验证非 Root 还原等待系统安装结果：确认安装才报告成功，取消或失败不会计作完整恢复。
      */
     @Test
     fun verifyAndNonRootRestore_launchesInstallerWithUnpackedApk() = runTest {
@@ -279,9 +279,10 @@ class BackupPipelineAndPaletteTest {
         val cancelFlag = File(tempFolder.root, "cancel_restore.flag")
 
         var launchedApk: File? = null
+        val fakeEngine = FakeBackupNativeEngine()
         val repo = BackupPipelineRepository(
             workCacheDir = workCache,
-            nativeEngine = FakeBackupNativeEngine(),
+            nativeEngine = fakeEngine,
             rootShellHelper = RootShellHelper(),
             catalogStore = catalogStore,
             apkInstallerLauncher = { apk ->
@@ -326,6 +327,23 @@ class BackupPipelineAndPaletteTest {
         assertTrue(restoreOutcome.success)
         assertNotNull(launchedApk)
         assertEquals("base.apk", launchedApk?.name)
+
+        val cancelledRepo = BackupPipelineRepository(
+            workCacheDir = workCache,
+            nativeEngine = fakeEngine,
+            rootShellHelper = RootShellHelper(),
+            catalogStore = catalogStore,
+            apkInstallerLauncher = { false },
+            pacing = StagePacingConfig(0L, 0L, 0L, 0L, 0L)
+        )
+        val cancelledRestore = cancelledRepo.restoreArchive(
+            archive = record,
+            activeMode = BackupMode.NON_ROOT,
+            passphrase = null,
+            onProgress = { _, _ -> }
+        )
+        assertFalse(cancelledRestore.success)
+        assertTrue(cancelledRestore.message, cancelledRestore.message.contains("安装未完成"))
     }
 
     /**
@@ -482,7 +500,8 @@ class BackupPipelineAndPaletteTest {
      * 验证 [AppBackupScope] 细粒度备份内容控制：
      * 1. 仅数据模式（`includeApk = false, includeData = true`）不打包 `apks/`，设置 `includesApk = false`，
      *    且 Root 还原时跳过 `pm install` 直接恢复私有数据与权限；
-     * 2. 仅本体模式（`includeApk = true, includeData = false`）仅打包 `apks/`，不触发 Root 数据暂存。
+     * 2. 当旧清单低报但解包结果实际包含 APK 时，Root 还原以归档实物为准安装 APK；
+     * 3. 仅本体模式（`includeApk = true, includeData = false`）仅打包 `apks/`，不触发 Root 数据暂存。
      */
     @Test
     fun appBackupScope_dataOnlyAndApkOnly_behaveCleanly() = runTest {
@@ -493,7 +512,7 @@ class BackupPipelineAndPaletteTest {
         val cancelFlag = File(tempFolder.root, "cancel_scope.flag")
 
         val fakeRoot = FakeRootShellHelper(failApkInstall = false)
-        val fakeEngine = FakeBackupNativeEngine()
+        val fakeEngine = FakeBackupNativeEngine(restoreEntries = listOf("data_ce/state", "data_de/state"))
         val repo = BackupPipelineRepository(
             workCacheDir = workCache,
             nativeEngine = fakeEngine,
@@ -550,7 +569,37 @@ class BackupPipelineAndPaletteTest {
         assertEquals(0, fakeRoot.apkInstallCalls)
         assertTrue(fakeRoot.restoredCeDeUsers.contains(0 to "com.demo.scope"))
 
-        // 2. 仅本体备份
+        val legacyEngine = FakeBackupNativeEngine(restoreEntries = listOf("apks/base.apk", "data_ce/state"))
+        legacyEngine.lastManifestJson = ArchiveManifest(
+            packageName = dataRecord.packageName,
+            appName = dataRecord.appName,
+            versionName = dataRecord.versionName,
+            versionCode = 20L,
+            backupMode = BackupMode.ROOT,
+            compressionLevel = CompressionLevel.BALANCED,
+            encrypted = false,
+            createdAtEpochMs = dataRecord.createdAtEpochMs,
+            apkEntryNames = emptyList(),
+            includesPrivateData = true,
+            includesApk = false
+        ).toJsonString()
+        val legacyRepo = BackupPipelineRepository(
+            workCacheDir = workCache,
+            nativeEngine = legacyEngine,
+            rootShellHelper = fakeRoot,
+            catalogStore = catalogStore
+        )
+        val legacyRestore = legacyRepo.restoreArchive(
+            archive = dataRecord.copy(id = "legacy_manifest_underreports_apk"),
+            activeMode = BackupMode.ROOT,
+            passphrase = null,
+            onProgress = { _, _ -> }
+        )
+        assertTrue(legacyRestore.message, legacyRestore.success)
+        assertTrue(legacyRestore.message.contains("APK 已安装"))
+        assertEquals(1, fakeRoot.apkInstallCalls)
+
+        // 3. 仅本体备份
         val stagedCountBefore = fakeRoot.batchedStagedUsers.size
         val apkOnlyOutcome = repo.backupSingleApp(
             app = app,

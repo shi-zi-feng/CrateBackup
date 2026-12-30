@@ -1,11 +1,8 @@
 ﻿package io.cratebackup.app.data
 
-import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Process
-import androidx.core.content.FileProvider
 import io.cratebackup.app.domain.ActiveBackupState
 import io.cratebackup.app.domain.AppBackupScope
 import io.cratebackup.app.domain.AppItem
@@ -135,14 +132,16 @@ data class VerifyOutcome(
 /**
  * 单个归档还原后的业务结果。
  *
- * @property success 还原流程是否成功完成（非 Root 模式成功拉起系统安装器即视为成功）。
+ * @property success 本应用可执行的还原步骤是否成功；移交安装器时需结合 [awaitingInstaller] 判断。
  * @property message 面向用户的可读结果说明。
  * @property awaitingInstaller 是否已移交系统安装器并等待用户确认；该状态不代表安装已最终完成。
+ * @property warningMessage 主恢复步骤成功但 APK 或附属权限未完全恢复时的补充说明。
  */
 data class RestoreOutcome(
     val success: Boolean,
     val message: String,
-    val awaitingInstaller: Boolean = false
+    val awaitingInstaller: Boolean = false,
+    val warningMessage: String? = null
 )
 
 /**
@@ -159,7 +158,7 @@ data class RestoreOutcome(
  * @property safMirrorHelper 可选的 SAF 目录镜像同步助手。
  * @property shizukuShellHelper 可选的 Shizuku 外部目录访问和安装助手。
  * @property extendedDataBackupService 可选的扩展数据采集与恢复服务。
- * @property apkInstallerLauncher 非 Root 模式下将解包后的 APK 移交系统安装器的回调。
+ * @property apkInstallerLauncher 非 Root 模式下启动系统安装器并挂起等待最终结果的回调。
  * @property pacing 阶段动画节拍配置。
  * @property nativeLibraryDir 已安装的原生工具目录，未提供时使用普通 JNI 路径。
  */
@@ -170,7 +169,7 @@ class BackupPipelineRepository(
     private val catalogStore: ArchiveCatalogStore,
     private val safMirrorHelper: SafMirrorHelper? = null,
     private val extendedDataBackupService: ExtendedDataBackupService? = null,
-    private val apkInstallerLauncher: ((File) -> Boolean)? = null,
+    private val apkInstallerLauncher: (suspend (File) -> Boolean)? = null,
     private val pacing: StagePacingConfig = StagePacingConfig(),
     private val nativeLibraryDir: File? = null,
     private val shizukuShellHelper: ShizukuShellHelper? = null
@@ -2044,7 +2043,6 @@ class BackupPipelineRepository(
         }
         val ownsCancelFlag = externalCancelFlag == null
         val cancelFlag = externalCancelFlag ?: File(workspace, "cancel.flag")
-        var keepDirForSystemInstaller = false
         try {
             val chain = restoreDependencies(archive)
             if (chain.isEmpty()) return@withContext RestoreOutcome(false, "增量依赖缺失、重复或不匹配，已停止恢复")
@@ -2307,8 +2305,8 @@ class BackupPipelineRepository(
                     deDir?.let { put("de", it) }
                     putAll(external)
                 }
-                // 旧版归档的分区标记或 APK 列表可能与解包结果不一致。只恢复实际存在的内容，缺失分区不传入事务。
-                if (sources.isEmpty() && (!includesApk || apkFiles.isEmpty())) {
+                // 旧版清单可能低报 APK 或数据内容。解包实物是兼容恢复依据，缺失内容仍按实际范围说明。
+                if (sources.isEmpty() && apkFiles.isEmpty()) {
                     return@withContext RestoreOutcome(false, "归档中没有可恢复的 APK 或应用数据")
                 }
                 val transaction = AppDataRestoreTransaction(rootShellHelper, targetUserId, archive.packageName)
@@ -2317,7 +2315,12 @@ class BackupPipelineRepository(
                 }
                 currentCoroutineContext().ensureActive()
                 if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
-                if (includesApk && apkFiles.isNotEmpty()) {
+                var apkRestoreSummary = when {
+                    apkFiles.isNotEmpty() -> "APK 尚未安装"
+                    includesApk -> "清单声明含 APK，但未找到实际 APK"
+                    else -> "归档未包含 APK"
+                }
+                if (apkFiles.isNotEmpty()) {
                     val installRes = installerMutex.withLock {
                         // 等待系统安装队列时可能已取消，必须在持锁后再次检查。
                         if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
@@ -2327,22 +2330,55 @@ class BackupPipelineRepository(
                     if (!installRes.isSuccess && (!isSystemApp || sources.isEmpty())) {
                         return@withContext RestoreOutcome(false, "Root 安装 APK 失败，请检查签名、版本和剩余空间")
                     }
+                    apkRestoreSummary = if (installRes.isSuccess) {
+                        "APK 已安装"
+                    } else {
+                        "APK 安装失败，已继续恢复数据"
+                    }
                 }
                 if (sources.isNotEmpty()) {
                     onProgress(0.80f, "正在准备并切换应用数据...")
                     val dataRes = transaction.execute(sources) { cancelFlag.exists() }
                     if (!dataRes.isSuccess) return@withContext RestoreOutcome(false, dataRes.stderr)
                 }
+                var permissionsRestoreSummary: String? = null
                 val recordedPerms = manifest.grantedPermissions
                 if (recordedPerms.isNotEmpty()) {
                     onProgress(0.95f, "正在恢复应用权限...")
-                    rootShellHelper.regrantRuntimePermissions(targetUserId, archive.packageName, recordedPerms)
+                    val permissionResult = rootShellHelper.regrantRuntimePermissions(
+                        targetUserId,
+                        archive.packageName,
+                        recordedPerms
+                    )
+                    if (!permissionResult.isSuccess) {
+                        val failedCount = permissionResult.stdout.lineSequence()
+                            .count { it.startsWith("@@PERMISSION_FAILED:") }
+                        permissionsRestoreSummary = if (failedCount > 0) {
+                            "${failedCount} 项运行时权限未恢复"
+                        } else {
+                            "运行时权限未能全部恢复"
+                        }
+                    }
                 }
 
-                onProgress(1f, "应用与数据已还原完成")
+                val restoredAreas = sources.keys.joinToString("、").ifEmpty { "无应用数据" }
+                val completionMessage = buildList {
+                    add("数据范围：$restoredAreas")
+                    add(apkRestoreSummary)
+                    permissionsRestoreSummary?.let(::add)
+                }.joinToString("；")
+                val apkWarning = when {
+                    apkFiles.isEmpty() && includesApk -> "清单声明包含 APK，但归档中未找到实际 APK"
+                    apkFiles.isNotEmpty() && apkRestoreSummary != "APK 已安装" -> apkRestoreSummary
+                    else -> null
+                }
+                val warningMessage = listOfNotNull(apkWarning, permissionsRestoreSummary).joinToString("；")
+                    .ifBlank { null }
+                onProgress(1f, completionMessage)
                 RestoreOutcome(
                     success = true,
-                    message = "${archive.appName} (${archive.userLabel}) 应用与数据已还原完成"
+                    message = "${archive.appName}（${archive.userLabel}）$completionMessage",
+                    warningMessage = warningMessage
                 )
             } else if (activeMode == BackupMode.SHIZUKU) {
                 val helper = shizukuShellHelper
@@ -2375,29 +2411,35 @@ class BackupPipelineRepository(
                 onProgress(1f, "应用与外部数据已还原完成")
                 RestoreOutcome(true, "${archive.appName} 已通过 Shizuku 静默还原完成")
             } else {
-                val baseApk = apkFiles.firstOrNull()
+                val baseApk = apkFiles.firstOrNull { it.name.equals("base.apk", ignoreCase = true) }
+                    ?: apkFiles.firstOrNull()
                     ?: return@withContext RestoreOutcome(
                         success = false,
                         message = "归档内未找到可安装的 APK 文件"
                     )
 
-                onProgress(0.85f, "正在拉起系统安装器...")
-                val launched = installerMutex.withLock {
+                onProgress(0.85f, "正在准备系统安装器...")
+                val installed = installerMutex.withLock {
                     if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                    onProgress(0.90f, "等待系统安装器确认 ${archive.appName}...")
                     apkInstallerLauncher?.invoke(baseApk) ?: false
                 }
-                if (!launched) {
+                if (cancelFlag.exists()) return@withContext RestoreOutcome(false, "已取消还原")
+                if (!installed) {
                     return@withContext RestoreOutcome(
                         success = false,
-                        message = "无法启动系统安装器，请检查安装未知应用权限"
+                        message = "系统 APK 安装未完成，可能已取消或安装失败"
                     )
                 }
-                keepDirForSystemInstaller = true
-                onProgress(1f, "已拉起系统安装器，请在系统弹窗中确认安装")
+                val splitWarning = (apkFiles.size - 1).takeIf { it > 0 }?.let {
+                    "；归档另含 $it 个 Split APK，本次只移交基础 APK，安装结果可能不完整"
+                }.orEmpty()
+                val installerMessage = "APK 安装已确认$splitWarning"
+                onProgress(1f, installerMessage)
                 RestoreOutcome(
                     success = true,
-                    message = "已为 ${archive.appName} 拉起系统安装器",
-                    awaitingInstaller = true
+                    message = "${archive.appName}：$installerMessage",
+                    warningMessage = splitWarning.takeIf { it.isNotBlank() }
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -2411,9 +2453,7 @@ class BackupPipelineRepository(
             if (ownsCancelFlag) {
                 cancelFlag.delete()
             }
-            if (!keepDirForSystemInstaller) {
-                workspace.deleteRecursively()
-            }
+            workspace.deleteRecursively()
         }
     }
 
@@ -2599,25 +2639,6 @@ class BackupPipelineRepository(
     }
 
     companion object {
-        /**
-         * 创建通过 [FileProvider] 移交 APK 的免 Root 安装回调，在调用线程启动系统页面。
-         * @param context 用于取得应用授权标识和启动页面的应用上下文。
-         * @return 接收已解包的 APK 文件，成功启动时返回真，授权或启动失败时返回假。
-         */
-        fun createSystemApkInstaller(context: Context): (File) -> Boolean = { apkFile ->
-            try {
-                val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(contentUri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                context.startActivity(intent)
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
-
         /**
          * 默认逻辑分片数（对应 4×4×4 亚克力体素立方体）。
          */

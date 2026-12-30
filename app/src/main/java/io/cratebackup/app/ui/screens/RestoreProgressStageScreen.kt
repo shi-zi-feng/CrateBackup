@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -217,6 +218,8 @@ fun RestoreProgressStageScreen(
                 val titleText = when {
                     !isEngineFinished -> "正在拆箱恢复中"
                     restore.stage == RestoreStage.SUCCESS -> "批量恢复已完成"
+                    restore.stage == RestoreStage.WAITING_FOR_INSTALLER -> "等待系统安装确认"
+                    restore.stage == RestoreStage.PARTIAL -> "恢复完成，部分内容未恢复"
                     restore.stage == RestoreStage.FAILED -> "恢复部分或全部失败"
                     else -> "拆箱恢复舞台"
                 }
@@ -272,6 +275,7 @@ fun RestoreProgressStageScreen(
                     val isCurrent = !isVisuallyFinished && highlightId == archive.id
                     val isDone = archive.id in restore.completedIds
                     val isFailed = archive.id in restore.failedIds
+                    val isAwaitingInstaller = archive.id in restore.awaitingInstallerIds
 
                     RestoreQueueCard(
                         archive = archive,
@@ -279,7 +283,8 @@ fun RestoreProgressStageScreen(
                         showMediaThumbnails = showMediaThumbnails,
                         isCurrent = isCurrent,
                         isCompleted = isDone,
-                        isFailed = isFailed
+                        isFailed = isFailed,
+                        isAwaitingInstaller = isAwaitingInstaller
                     )
                 }
             }
@@ -354,8 +359,8 @@ fun RestoreProgressStageScreen(
                         value = "${restore.completedIds.size}/${batchArchives.size.coerceAtLeast(restore.totalCount)}"
                     )
                     RestoreStatColumn(
-                        label = "失败数",
-                        value = "${restore.failedIds.size}"
+                        label = "失败 / 待装 / 提示",
+                        value = "${restore.failedIds.size} / ${restore.awaitingInstallerIds.size} / ${restore.warningIds.size}"
                     )
                     RestoreCapacityStatColumn(
                         label = "已恢复 / 总计",
@@ -371,12 +376,13 @@ fun RestoreProgressStageScreen(
                 ) {
                     val semantics = LocalCrateSemanticColors.current
                     val displayMessage = restore.message.ifBlank { lastNonBlankMessage }
-                    val targetColor = if (restore.stage == RestoreStage.SUCCESS) {
-                        semantics.onSuccessContainer
-                    } else if (restore.stage == RestoreStage.FAILED) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                    val targetColor = when (restore.stage) {
+                        RestoreStage.SUCCESS -> semantics.onSuccessContainer
+                        RestoreStage.FAILED -> MaterialTheme.colorScheme.error
+                        RestoreStage.PARTIAL, RestoreStage.WAITING_FOR_INSTALLER ->
+                            MaterialTheme.colorScheme.tertiary
+
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     val messageColor by animateColorAsState(
                         targetValue = targetColor,
@@ -478,6 +484,7 @@ private fun resolveArchiveExtendedType(archive: ArchiveRecord): ExtendedDataType
  * @param isCurrent 是否为当前视觉活跃项。
  * @param isCompleted 后端是否已恢复完成。
  * @param isFailed 后端是否恢复失败。
+ * @param isAwaitingInstaller 是否已交给系统安装器并等待用户确认。
  */
 @Composable
 private fun RestoreQueueCard(
@@ -486,7 +493,8 @@ private fun RestoreQueueCard(
     showMediaThumbnails: Boolean,
     isCurrent: Boolean,
     isCompleted: Boolean,
-    isFailed: Boolean
+    isFailed: Boolean,
+    isAwaitingInstaller: Boolean
 ) {
     val reducedMotion = rememberReducedMotionEnabled()
     val colorSpec = MotionTokens.colorSpec(reducedMotion = reducedMotion)
@@ -514,6 +522,7 @@ private fun RestoreQueueCard(
     val targetBg = when {
         isCurrent -> semantics.successContainer
         isFailed -> scheme.errorContainer
+        isAwaitingInstaller -> scheme.tertiaryContainer
         isCompleted -> semantics.successContainer
         else -> scheme.surfaceContainerLow
     }
@@ -656,6 +665,28 @@ private fun RestoreQueueCard(
                         imageVector = Icons.Rounded.DoneAll,
                         contentDescription = "已恢复",
                         tint = Color.White,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = isAwaitingInstaller && !isFailed,
+                enter = MotionTokens.badgePopEnter(reducedMotion = reducedMotion),
+                exit = MotionTokens.badgePopExit(reducedMotion = reducedMotion),
+                modifier = Modifier.align(Alignment.TopEnd)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(scheme.tertiary)
+                        .border(1.5.dp, semantics.borderColor, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = "等待系统安装确认",
+                        tint = scheme.onTertiary,
                         modifier = Modifier.size(11.dp)
                     )
                 }

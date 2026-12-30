@@ -130,6 +130,9 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
     private val catalogStore = ArchiveCatalogStore(
         File(application.filesDir, "cratebackup_catalog.json")
     )
+    /** 由宿主 Activity 提供的挂起安装器，避免应用上下文只能启动页面却拿不到安装结果。 */
+    @Volatile
+    private var systemApkInstallAwaiter: (suspend (File) -> Boolean)? = null
     private val failureStore = BackupFailureStore(
         File(application.filesDir, "cratebackup_failures.json")
     )
@@ -144,7 +147,7 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
         safMirrorHelper = safMirrorHelper,
         shizukuShellHelper = shizukuShellHelper,
         extendedDataBackupService = extendedDataBackupService,
-        apkInstallerLauncher = BackupPipelineRepository.createSystemApkInstaller(application),
+        apkInstallerLauncher = { apkFile -> systemApkInstallAwaiter?.invoke(apkFile) ?: false },
         nativeLibraryDir = application.applicationInfo.nativeLibraryDir?.let(::File)
     )
 
@@ -289,6 +292,18 @@ class CrateBackupViewModel(application: Application) : AndroidViewModel(applicat
                     }
                 }
         }
+    }
+
+    /**
+     * 绑定或解除宿主 Activity 的系统 APK 安装结果回调。
+     *
+     * 回调由 Compose 生命周期安装和清理，恢复协程在 IO 调度器中挂起等待，字段使用可见性保证
+     * 主线程绑定后工作线程可读取最新宿主回调。
+     *
+     * @param launcher 当前宿主 Activity 的安装器回调，空值表示页面暂未绑定。
+     */
+    fun setSystemApkInstallerLauncher(launcher: (suspend (File) -> Boolean)?) {
+        systemApkInstallAwaiter = launcher
     }
 
     /**

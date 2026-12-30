@@ -217,4 +217,13 @@ class ScheduleBackupManagerTest {
         assertFalse(ScheduledBackupWorker.isNightHour(12))
         assertFalse(ScheduledBackupWorker.isNightHour(23))
     }
+
+    /**
+     * 验证定时备份保留原有自动留存行为，而小组件一键备份不会删除来源不明的旧手动归档。
+     */
+    @Test
+    fun shouldRunAutomaticRetention_skipsOneTimeManualBackup() {
+        assertTrue(ScheduledBackupWorker.shouldRunAutomaticRetention(forceRun = false))
+        assertFalse(ScheduledBackupWorker.shouldRunAutomaticRetention(forceRun = true))
+    }
 }

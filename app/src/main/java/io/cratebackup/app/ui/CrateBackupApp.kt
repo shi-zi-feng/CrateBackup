@@ -94,6 +94,7 @@ import io.cratebackup.app.ui.theme.MotionTokens
 import io.cratebackup.app.ui.theme.rememberReducedMotionEnabled
 import io.cratebackup.app.viewmodel.CrateBackupViewModel
 import io.cratebackup.app.viewmodel.VerificationUiState
+import java.io.File
 
 /**
  * 顶层底部导航栏标签枚举。
@@ -161,9 +162,11 @@ private enum class SubFlowRoute(val depth: Int) {
  * - 顶层三标签切换采用 [MotionTokens.directionalTabSwitchSpec] 轻量方向性微移。
  *
  * @param viewModel 应用主状态管理 ViewModel。
+ * @param onInstallApk 通过宿主 Activity 启动系统安装器，并挂起等待最终安装结果。
  */
 @Composable
 fun CrateBackupApp(
+    onInstallApk: suspend (File) -> Boolean,
     viewModel: CrateBackupViewModel = viewModel()
 ) {
     BackupProgressNotificationEffect(viewModel)
@@ -181,6 +184,13 @@ fun CrateBackupApp(
         }
         onDispose {
             activity?.setOnInstalledAppsPermissionGrantedListener(null)
+        }
+    }
+
+    DisposableEffect(viewModel, onInstallApk) {
+        viewModel.setSystemApkInstallerLauncher(onInstallApk)
+        onDispose {
+            viewModel.setSystemApkInstallerLauncher(null)
         }
     }
 

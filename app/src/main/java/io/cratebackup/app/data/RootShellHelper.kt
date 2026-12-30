@@ -785,7 +785,7 @@ open class RootShellHelper {
     /**
      * 在还原完成后为目标用户空间重新授予归档清单中记录的运行时权限。
      *
-     * 单条权限授予失败不会中断整体流程（部分系统版本可能已移除旧权限）。设备日志访问权限由系统单独确认，旧归档中的 `READ_LOGS` 也会在此过滤。
+     * 单条权限授予失败不会中断其余权限尝试，但最终返回非零退出码供还原结果提示部分失败。设备日志访问权限由系统单独确认，旧归档中的 `READ_LOGS` 也会在此过滤。
      *
      * @param userId 目标用户 ID。
      * @param packageName 目标应用包名。
@@ -800,14 +800,7 @@ open class RootShellHelper {
         if (userId < 0 || !isValidPackageName(packageName) || permissions.isEmpty()) {
             return ShellCommandResult(exitCode = 0, stdout = "", stderr = "")
         }
-        val validPerms = filterRestorableRuntimePermissions(permissions)
-        if (validPerms.isEmpty()) {
-            return ShellCommandResult(exitCode = 0, stdout = "", stderr = "")
-        }
-        val qPkg = quoteShellArg(packageName)
-        val script = validPerms.joinToString(" ; ") { perm ->
-            "pm grant --user $userId $qPkg ${quoteShellArg(perm)} 2>/dev/null || true"
-        }
+        val script = buildRegrantRuntimePermissionsScript(userId, packageName, permissions)
         return execSu(script, timeoutMs = 30_000L)
     }
 
@@ -1778,6 +1771,36 @@ open class RootShellHelper {
                     append("pm install-write -S $size \"\$SESSION\" $entryName $qFile && ")
                 }
                 append("pm install-commit \"\$SESSION\"")
+            }
+        }
+
+        /**
+         * 构造逐项授予运行时权限并汇总失败的 Root Shell 脚本。
+         *
+         * 单项授予失败时继续尝试其余权限，最终用非零退出码报告部分失败，并以受控标记提供失败数量。
+         *
+         * @param userId 目标 Android 用户 ID。
+         * @param packageName 目标应用包名。
+         * @param permissions 归档记录的权限列表，非法项和不可恢复项会被过滤。
+         * @return 可交给 Root Shell 执行的脚本文本；没有可授予权限时返回成功退出脚本。
+         */
+        internal fun buildRegrantRuntimePermissionsScript(
+            userId: Int,
+            packageName: String,
+            permissions: List<String>
+        ): String {
+            if (userId < 0 || !isValidPackageName(packageName)) return "exit 1"
+            val restorablePermissions = filterRestorableRuntimePermissions(permissions)
+            if (restorablePermissions.isEmpty()) return "exit 0"
+
+            val quotedPackageName = quoteShellArg(packageName)
+            return buildString {
+                append("failed=0; ")
+                restorablePermissions.forEach { permission ->
+                    append("if ! pm grant --user $userId $quotedPackageName ${quoteShellArg(permission)} 2>/dev/null; then ")
+                    append("echo ${quoteShellArg("@@PERMISSION_FAILED:$permission")}; failed=1; fi; ")
+                }
+                append("exit \$failed")
             }
         }
 
